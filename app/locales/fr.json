@@ -1892,5 +1892,7 @@
   "setupConnect": "Connecter une banque",
   "nameYou": "{name} (vous)",
   "transferMovedTo": "Virement vers",
-  "transferMovedFrom": "Virement depuis"
+  "transferMovedFrom": "Virement depuis",
+  "budgetCellLeft": "{amount} restants",
+  "budgetCellOver": "{amount} de trop"
 }

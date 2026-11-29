@@ -1892,5 +1892,7 @@
   "setupConnect": "Bank verbinden",
   "nameYou": "{name} (du)",
   "transferMovedTo": "Umgebucht auf",
-  "transferMovedFrom": "Umgebucht von"
+  "transferMovedFrom": "Umgebucht von",
+  "budgetCellLeft": "{amount} übrig",
+  "budgetCellOver": "{amount} drüber"
 }
