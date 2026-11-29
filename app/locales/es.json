@@ -1892,5 +1892,7 @@
   "setupConnect": "Conectar un banco",
   "nameYou": "{name} (tú)",
   "transferMovedTo": "Traspaso a",
-  "transferMovedFrom": "Traspaso desde"
+  "transferMovedFrom": "Traspaso desde",
+  "budgetCellLeft": "Quedan {amount}",
+  "budgetCellOver": "{amount} de más"
 }

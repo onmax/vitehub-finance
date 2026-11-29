@@ -189,6 +189,7 @@ const monthQuery = computed(() => ({ from: `${month.value}-01`, to: addDays(`${a
             :color="totals.share > 1 ? 'error' : totals.share >= 0.85 ? 'warning' : 'primary'"
             :aria-label="$t('ofAllBudgetsSpent', { value1: Math.round(totals.share * 100) })"
           />
+          <BudgetCells v-if="route.query.cells !== 'off'" class="mt-6" :budgets="household.length ? household : personal" :currency="currency" :month="month" />
           <p v-if="totals.carried > 0" class="mt-2 text-sm text-muted">{{ $t('budgetTotalCarry', { amount: format(totals.carried, currency) }) }}</p>
           <p v-if="month > currentMonth() && data.items.some((item) => item.carryEnabled)" class="mt-2 text-sm text-muted">{{ $t('budgetFutureCarryEstimate') }}</p>
           <div v-if="isCurrent" class="mt-4 rounded-lg border border-default p-3 text-sm">

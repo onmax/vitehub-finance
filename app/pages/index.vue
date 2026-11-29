@@ -11,6 +11,9 @@ const greeting = computed(() => {
   return name ? `${part}, ${name}` : part
 })
 const empty = computed(() => overview.value && overview.value.accountCount === 0)
+// Prototype: ?cells=card (default) puts the cell chart in the spending card, ?cells=wide gives it a row, ?cells=off is main.
+const route = useRoute()
+const cells = computed(() => (["wide", "off"].includes(String(route.query.cells)) ? String(route.query.cells) : "card"))
 </script>
 
 <template>
@@ -35,9 +38,11 @@ const empty = computed(() => overview.value && overview.value.accountCount === 0
           <div class="grid gap-x-10 gap-y-12 lg:grid-cols-3">
             <OverviewNetWorth :overview="overview" class="lg:col-span-3" />
             <OverviewSetup class="lg:col-span-3" />
+            <OverviewSpendingCells v-if="cells === 'wide'" :overview="overview" wide class="lg:col-span-3" />
             <OverviewFlow id="money-flow" class="lg:col-span-3" />
             <div class="flex flex-col gap-12">
-              <OverviewSpending :overview="overview" />
+              <OverviewSpendingCells v-if="cells === 'card'" :overview="overview" />
+              <OverviewSpending v-else-if="cells === 'off'" :overview="overview" />
               <OverviewUpcoming :overview="overview" />
               <OverviewStaking v-if="overview.staking?.length" :overview="overview" />
             </div>
