@@ -21,7 +21,7 @@ const morph = ref<{ split?: { from: string; into: string[] }; merge?: { from: st
 const openCategory = computed(() => categories.value.find((item) => keyOf(item.categoryId) === open.value))
 
 const items = computed<CellItem[]>(() =>
-  categories.value.flatMap((item) => {
+  categories.value.flatMap((item): CellItem[] => {
     const id = keyOf(item.categoryId)
     const tone = cellTone(item.categoryId ? item.color : "neutral")
     const name = item.categoryId ? item.name : translate("uncategorized")
