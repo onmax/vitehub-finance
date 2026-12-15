@@ -11,6 +11,8 @@ import { detectRecurring } from "./recurring"
 import { backfillSnapshots } from "./snapshots"
 import { householdRules, insertTransactions } from "./sync"
 import { detectTransfers } from "./transfers"
+import type { Agent } from "whoacted"
+import type { Member } from "./identity"
 import type { AccountRow } from "./accounts"
 
 const ImportRow = v.object({
@@ -30,13 +32,13 @@ export const ImportRows = v.pipe(v.array(ImportRow), v.minLength(1, "No rows to 
  * are skipped, so bringing the same statement twice adds nothing. What runs after only refines the rows, so a failed
  * step is a warning, not a failed import.
  */
-export async function importRows(account: AccountRow, rows: Array<v.InferOutput<typeof ImportRow>>, log: RequestLogger) {
+export async function importRows(account: AccountRow, rows: Array<v.InferOutput<typeof ImportRow>>, log: RequestLogger, who: Member, agent?: Agent) {
   const mapped = rows.map((row) => {
     const amountMinor = decimalToMinor(row.amount, account.currency)
     if (amountMinor === null || !Number.isSafeInteger(amountMinor)) throw fail(400, "Couldn't read one of the amounts. Check the amount column and try again.")
     return { date: row.date, amountMinor, currency: account.currency, description: row.description, counterparty: row.counterparty || null }
   })
-  const added = await insertTransactions(account, mapped, await householdRules(account.householdId))
+  const added = await insertTransactions(account, mapped, await householdRules(account.householdId), undefined, { who, agent })
   log.set({ import: { accountId: account.id, rows: rows.length, added } })
   const step = (name: string, run: () => Promise<unknown>) =>
     run().catch((error) => log.warn(`${name} failed`, { import: { failedStep: name, stepError: errorMessage(error) } }))

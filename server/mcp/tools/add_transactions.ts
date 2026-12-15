@@ -10,6 +10,7 @@ import { ImportRows, importRows } from "../../utils/import"
 import { Currency, Name } from "../../utils/input"
 import { createManualAccount } from "../../utils/manual-accounts"
 import { money, text } from "../format"
+import { WriterAgent } from "../../utils/transaction-author"
 import { toolInput } from "../schema"
 
 // Bounded per call so one request stays small; call again for more.
@@ -38,6 +39,7 @@ export default defineMcpTool({
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
   input: toolInput(
     v.object({
+      agent: WriterAgent,
       account: v.optional(v.pipe(v.string(), v.description("Account id from get_finances view accounts. Leave out with newAccount."))),
       newAccount: v.optional(v.pipe(NewAccount, v.description("Create a manual account owned by the user and add the rows to it."), Checked)),
       rows: v.pipe(
@@ -49,7 +51,7 @@ export default defineMcpTool({
       ),
     }),
   ),
-  handler: async ({ account: accountId, newAccount, rows }, { event }) => {
+  handler: async ({ agent, account: accountId, newAccount, rows }, { event }) => {
     const who = await requireMember(event)
     // The demo is read-only for its people (server/demo/read-only.ts); /mcp isn't under /api/, so the tool checks.
     refuseDemoPerson(who)
@@ -59,7 +61,7 @@ export default defineMcpTool({
     const account = await requireAccount(who, id!, "edit")
     const log = useLogger(event)
     log.set({ action: "agent-import" })
-    const { added, skipped } = await importRows(account, rows, log)
+    const { added, skipped } = await importRows(account, rows, log, who, agent ?? {})
     const summary = (await accountSummary(who, id!))!
     return {
       content: text(

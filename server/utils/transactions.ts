@@ -5,7 +5,9 @@ import { db } from "vite-hub/database"
 import { kv } from "vite-hub/kv"
 import * as v from "valibot"
 import type { TransactionBulkResult } from "#shared/review"
-import { transactionReview } from "../databases/default/review"
+import type { Agent } from "whoacted"
+import { transactionEvent } from "./transaction-author"
+import { transactionActivity, transactionReview } from "../databases/default/review"
 import { Minor } from "./input"
 import type { Transaction, TransactionPage } from "#shared/api"
 import { canEdit, canHide, canSeeTransaction } from "#shared/access"
@@ -219,6 +221,10 @@ export async function getTransaction(who: Member, id: string, scope: Scope = "ho
   return result
 }
 
+function activityWrite(who: Member, transactionId: string, action: "edited" | "undone", agent?: Agent) {
+  return db.insert(transactionActivity).values({ transactionId, userId: who.userId, event: transactionEvent(who, action, transactionId, agent) })
+}
+
 export const TransactionChangeSchema = v.object({
   categoryId: v.optional(v.nullable(v.string())),
   note: v.optional(v.nullable(v.pipe(v.string(), v.maxLength(1000)))),
@@ -238,7 +244,7 @@ export type TransactionChange = v.InferOutput<typeof TransactionChangeSchema>
  * Hiding it from the household (`hidden`) is the account owner's call, made in the browser: agents and API keys act
  * for the person but never decide who sees what. Someone else's hidden transaction is a 404, like a private account's.
  */
-export async function updateTransaction(who: Member, id: string, change: TransactionChange) {
+export async function updateTransaction(who: Member, id: string, change: TransactionChange, agent?: Agent) {
   const [row] = await db
     .select()
     .from(transaction)
@@ -270,7 +276,7 @@ export async function updateTransaction(who: Member, id: string, change: Transac
   if (change.hidden !== undefined) set.hidden = change.hidden
   const nextReview = reviewValues(who, row.id, review, change)
   const reviewWrite = db.insert(transactionReview).values(nextReview).onConflictDoUpdate({ target: transactionReview.transactionId, set: nextReview })
-  const writes = [reviewWrite]
+  const writes = [reviewWrite, activityWrite(who, id, "edited", agent)]
   const originals = new Set<string>()
   if (change.reimbursementOf !== undefined) {
     if (change.reimbursementOf) originals.add(change.reimbursementOf)
@@ -683,6 +689,7 @@ export async function bulkUpdateTransactions(who: Member, input: v.InferOutput<t
     const after = input.change.categoryId === undefined ? entry.row : { ...entry.row, categoryId: input.change.categoryId, categoryLocked: true, categorySource: input.change.categoryId ? "manual" : null, aiGuessId: null } satisfies typeof transaction.$inferSelect
     snapshots.push({ after: transactionState(after), id, categoryId: entry.row.categoryId, categoryLocked: entry.row.categoryLocked, categorySource: entry.row.categorySource, aiGuessId: entry.row.aiGuessId, review: entry.review ? { ...entry.review, reviewedAt: entry.review.reviewedAt?.toISOString() ?? null } : null, revision: next.revision })
     if (input.change.categoryId !== undefined) writes.push(db.update(transaction).set({ categoryId: input.change.categoryId, categoryLocked: true, categorySource: input.change.categoryId ? "manual" : null, aiGuessId: null }).where(eq(transaction.id, id)))
+    writes.push(activityWrite(who, id, "edited"))
     writes.push(db.insert(transactionReview).values(next).onConflictDoUpdate({ target: transactionReview.transactionId, set: next }))
   }
   const undoToken = crypto.randomUUID()
@@ -716,6 +723,7 @@ export async function undoTransactionBulk(who: Member, token: string) {
     writes.push(db.update(transaction).set({ categoryId: snapshot.categoryId, categoryLocked: snapshot.categoryLocked, categorySource: snapshot.categorySource, aiGuessId: snapshot.aiGuessId }).where(eq(transaction.id, snapshot.id)))
     const previous = snapshot.review
     const restored = { transactionId: snapshot.id, reviewedAt: previous?.reviewedAt ? new Date(previous.reviewedAt) : null, reviewedBy: previous?.reviewedBy ?? null, assignedTo: previous?.assignedTo ?? null, splits: previous?.splits ?? null, reimbursementOf: previous?.reimbursementOf ?? null, revision: crypto.randomUUID() }
+    writes.push(activityWrite(who, snapshot.id, "undone"))
     writes.push(db.insert(transactionReview).values(restored).onConflictDoUpdate({ target: transactionReview.transactionId, set: restored }))
   }
   const [first, ...rest] = writes

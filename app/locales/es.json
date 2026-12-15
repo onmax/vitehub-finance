@@ -1,4 +1,9 @@
 {
+  "transactionActivity": "Cambios recientes",
+  "transactionImported": "Importación",
+  "transactionEdited": "Edición",
+  "transactionUndone": "Edición deshecha",
+  "openSession": "Abrir sesión",
   "pageNotFound": "Página no encontrada",
   "somethingWentWrong": "Algo ha fallado",
   "thisPageDoesnTExist": "Esta página no existe",

@@ -1,7 +1,7 @@
 import { and, eq, inArray, ne, sql, type SQL } from "drizzle-orm"
 import { db } from "vite-hub/database"
 import type { ForecastScenario } from "#shared/forecast"
-import { balanceSnapshot, budget, budgetVersion, financeSetup, financialAccount, forecastPlan, goal, holding, recurring, transaction, transactionReview } from "../databases/default"
+import { balanceSnapshot, budget, budgetVersion, financeSetup, financialAccount, forecastPlan, goal, holding, recurring, transaction, transactionActivity, transactionReview } from "../databases/default"
 
 export const chunks = <T>(items: T[], size = 80) => Array.from({ length: Math.ceil(items.length / size) }, (_, index) => items.slice(index * size, (index + 1) * size))
 const planAccounts = (scenario: ForecastScenario) => [scenario.accountId, scenario.oneOff?.accountId, ...(scenario.events ?? []).map(event => event.accountId)].filter((id): id is string => Boolean(id))
@@ -9,6 +9,7 @@ const planAccounts = (scenario: ForecastScenario) => [scenario.accountId, scenar
 export async function eraseTransactionReviews(where: SQL) {
   const ids = db.select({ id: transaction.id }).from(transaction).where(where)
   await db.update(transactionReview).set({ reimbursementOf: null, revision: crypto.randomUUID() }).where(inArray(transactionReview.reimbursementOf, ids))
+  await db.delete(transactionActivity).where(inArray(transactionActivity.transactionId, ids))
   await db.delete(transactionReview).where(inArray(transactionReview.transactionId, ids))
 }
 

@@ -1,5 +1,5 @@
 import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core"
-import type { TransactionSplit } from "../../../shared/review"
+import type { TransactionEvent, TransactionSplit } from "../../../shared/review"
 import { user } from "./auth"
 import { transaction } from "./finance"
 
@@ -12,3 +12,10 @@ export const transactionReview = sqliteTable("transaction_review", {
   reimbursementOf: text("reimbursement_of").references(() => transaction.id, { onDelete: "set null" }),
   revision: text("revision").notNull(),
 }, (table) => [index("transaction_review_assigned_idx").on(table.assignedTo)])
+
+export const transactionActivity = sqliteTable("transaction_activity", {
+  id: integer("id").primaryKey(),
+  transactionId: text("transaction_id").notNull().references(() => transaction.id, { onDelete: "cascade" }),
+  userId: text("user_id").notNull().references(() => user.id, { onDelete: "cascade" }),
+  event: text("event", { mode: "json" }).notNull().$type<TransactionEvent>(),
+}, table => [index("transaction_activity_subject").on(table.transactionId, table.id)])

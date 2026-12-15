@@ -17,5 +17,5 @@ export default defineHandler(async (event) => {
   const { rows } = await readValid(event, Body)
   const log = useLogger(event)
   log.set({ action: "csv-import" })
-  return importRows(account, rows, log)
+  return importRows(account, rows, log, who)
 })

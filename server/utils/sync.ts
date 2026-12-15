@@ -1,12 +1,15 @@
-import { and, eq, inArray, min } from "drizzle-orm"
+import { and, eq, inArray, min, sql } from "drizzle-orm"
 import { createLogger, type RequestLogger } from "evlog"
 import { db, useLeases } from "vite-hub/database"
-import { balanceSnapshot, connection, financialAccount, householdSettings, rule, syncRun, transaction } from "../databases/default"
+import { balanceSnapshot, connection, financialAccount, householdSettings, rule, syncRun, transaction, transactionActivity } from "../databases/default"
 import { dedupeKeys, isDate, ruleActions, type Rule } from "../providers/dedupe"
 import { sessionDigest, type EnableBankingCredentials } from "../providers/enable-banking"
 import { providerFor, WALLET_PROVIDERS } from "../providers/index"
 import { providerMessageCode, ProviderError, type ProviderAccount, type ProviderHolding, type ProviderTransaction } from "../providers/types"
 import { categorizeWithAi, SYNC_LIMIT } from "./ai-categorize"
+import { transactionEvent } from "./transaction-author"
+import type { Agent } from "whoacted"
+import type { Member } from "./identity"
 import type { CoinHistory } from "./holdings-history"
 import { bankConfig, englishError, errorMessage } from "./connections"
 import { errorCode } from "./error-codes"
@@ -42,6 +45,7 @@ export async function insertTransactions(
   rows: ProviderTransaction[],
   rules: Rule[],
   transferCategoryId?: string,
+  writer?: { who: Member; agent?: Agent },
 ) {
   const valid = rows.filter((row) => isDate(row.date) && Number.isSafeInteger(row.amountMinor))
   const computed = await dedupeKeys(valid)
@@ -73,11 +77,19 @@ export async function insertTransactions(
         excludeSource: ruled.exclude ? ("rule" as const) : undefined,
       }
     })
-    const inserted = await db
+    const insert = db
       .insert(transaction)
       .values(values)
       .onConflictDoNothing({ target: [transaction.accountId, transaction.dedupeKey] })
       .returning({ dedupeKey: transaction.dedupeKey })
+    // Only the fresh ids that survived deduplication exist when the next statement in the batch runs.
+    const inserted = writer
+      ? (await db.batch([insert, db.insert(transactionActivity).select(sql`
+          select null, t.id, ${writer.who.userId}, e.value
+          from json_each(${JSON.stringify(values.map(row => transactionEvent(writer.who, "imported", row.id, writer.agent)))}) e
+          join ${transaction} t on t.id = json_extract(e.value, '$.subject')
+        `)]))[0]
+      : await insert
     added += inserted.length
     const newKeys = new Set(inserted.map((row) => row.dedupeKey))
     // A processor owns its ledger metadata and settlement state. Categories, notes, exclusions, and privacy stay with

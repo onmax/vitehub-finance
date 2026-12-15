@@ -1,4 +1,9 @@
 {
+  "transactionActivity": "Modifications récentes",
+  "transactionImported": "Importation",
+  "transactionEdited": "Modification",
+  "transactionUndone": "Modification annulée",
+  "openSession": "Ouvrir la session",
   "pageNotFound": "Page introuvable",
   "somethingWentWrong": "Une erreur est survenue",
   "thisPageDoesnTExist": "Cette page n’existe pas",
