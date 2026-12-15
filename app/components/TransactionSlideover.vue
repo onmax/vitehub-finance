@@ -198,6 +198,7 @@ const guess = computed(() => (props.transaction && !props.transaction.categoryId
         <dt class="text-muted">{{ $t(transaction.payment ? 'description' : 'bankDescription') }}</dt>
         <dd class="text-right font-mono text-xs break-all text-toned">{{ transaction.description }}</dd>
       </dl>
+      <TransactionActivity :key="transaction.id + transaction.review?.revision" :id="transaction.id" />
     </template>
   </USlideover>
 </template>

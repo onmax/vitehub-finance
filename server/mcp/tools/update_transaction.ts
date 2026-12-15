@@ -6,6 +6,7 @@ import { requireMember } from "../../utils/identity"
 import { getTransaction, updateTransaction, type TransactionChange } from "../../utils/transactions"
 import { categoryNames, resolveCategory } from "../categories"
 import { ScopeInput, text, transactionLine } from "../format"
+import { WriterAgent } from "../../utils/transaction-author"
 import { toolInput } from "../schema"
 
 export default defineMcpTool({
@@ -15,6 +16,7 @@ export default defineMcpTool({
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
   input: toolInput(
     v.object({
+      agent: WriterAgent,
       id: v.pipe(v.string(), v.description("Transaction id from search_transactions.")),
       category: v.optional(v.pipe(v.string(), v.description("Category id, or its name (\"Groceries\")."))),
       note: v.optional(v.pipe(v.string(), v.maxLength(1000), v.description("A note to keep with the transaction; \"\" removes it."))),
@@ -22,7 +24,7 @@ export default defineMcpTool({
       scope: ScopeInput,
     }),
   ),
-  handler: async ({ id, category, note, applyToSimilar, scope }, { event }) => {
+  handler: async ({ agent, id, category, note, applyToSimilar, scope }, { event }) => {
     const who = await requireMember(event)
     // The demo is read-only for its people (server/demo/read-only.ts); /mcp isn't under /api/, so the tool checks.
     refuseDemoPerson(who)
@@ -36,7 +38,7 @@ export default defineMcpTool({
       Object.assign(change, { categoryId: resolved, applyToSimilar: applyToSimilar ?? false })
     }
     if (note !== undefined) change.note = note.trim() || null
-    const updated = await updateTransaction(who, id, change)
+    const updated = await updateTransaction(who, id, change, agent ?? {})
     const done = [
       ...(change.categoryId ? [`categorized as ${names.get(change.categoryId)}${applyToSimilar ? ", with a rule for similar ones" : ""}`] : []),
       ...(note !== undefined ? [change.note ? "note saved" : "note removed"] : []),

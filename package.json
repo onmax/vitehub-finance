@@ -51,7 +51,8 @@
     "vite-hub": "https://pkg.pr.new/vite-hub/vitehub/vite-hub@df62e6d",
     "vue": "3.5.44",
     "vue-i18n": "^11.4.16",
-    "vue-router": "5.4.0"
+    "vue-router": "5.4.0",
+    "whoacted": "0.1.0"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "5.20261029.1",

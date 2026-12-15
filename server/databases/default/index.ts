@@ -3,7 +3,7 @@ import { defineDatabase } from "vite-hub/database"
 import { financeSetup } from "./setup"
 import { budgetVersion } from "./budget-planning"
 import { forecastPlan } from "./planning"
-import { transactionReview } from "./review"
+import { transactionActivity, transactionReview } from "./review"
 import {
   account,
   apikey,
@@ -59,6 +59,7 @@ export default defineDatabase({
     financeSetup,
     budgetVersion,
     forecastPlan,
+    transactionActivity,
     transactionReview,
     account,
     apikey,

@@ -1,4 +1,9 @@
 {
+  "transactionActivity": "Letzte Änderungen",
+  "transactionImported": "Importiert",
+  "transactionEdited": "Bearbeitet",
+  "transactionUndone": "Änderung rückgängig gemacht",
+  "openSession": "Sitzung öffnen",
   "pageNotFound": "Seite nicht gefunden",
   "somethingWentWrong": "Etwas ist schiefgelaufen",
   "thisPageDoesnTExist": "Diese Seite gibt es nicht",

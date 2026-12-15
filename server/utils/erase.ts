@@ -23,6 +23,7 @@ import {
   session,
   syncRun,
   transaction,
+  transactionActivity,
   transactionReview,
   twoFactor,
   user as users,
@@ -84,6 +85,7 @@ export async function erasePeople(userIds: string[], options: { keepLogin?: bool
   await eraseHouseholds(alone)
   await db.delete(forecastPlan).where(inArray(forecastPlan.ownerId, userIds))
   await db.delete(financeSetup).where(inArray(financeSetup.userId, userIds))
+  await db.delete(transactionActivity).where(inArray(transactionActivity.userId, userIds))
   await db.update(transactionReview).set({ reviewedBy: null, revision: crypto.randomUUID() }).where(inArray(transactionReview.reviewedBy, userIds))
   await db.update(transactionReview).set({ assignedTo: null, revision: crypto.randomUUID() }).where(inArray(transactionReview.assignedTo, userIds))
   if (options.keepLogin) return
