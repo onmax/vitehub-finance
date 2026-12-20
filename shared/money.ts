@@ -25,9 +25,10 @@ export function convertWithRates(rates: Record<string, number>, minor: number, f
 
 /**
  * Parses "1.234,56", "1,234.56", "-12.5", "€ 3,00", "(4.20)" into a number, or null. With both separators the last one
- * is decimal. With one kind, it is a thousands separator when it repeats or has exactly three digits after it ("1.234").
+ * is decimal. A repeated separator groups thousands. A single one before three digits also groups thousands
+ * unless the currency itself uses three decimals.
  */
-export function parseAmount(input: string): number | null {
+export function parseAmount(input: string, digitsAfterDecimal = 2): number | null {
   const trimmed = input.trim().replaceAll("−", "-")
   const cleaned = trimmed.replace(/[^\d,.\-]/g, "")
   if (!/\d/.test(cleaned)) return null
@@ -39,7 +40,7 @@ export function parseAmount(input: string): number | null {
     const sep = digits[lastSep]!
     const other = sep === "," ? "." : ","
     const after = digits.slice(lastSep + 1)
-    isDecimal = digits.includes(other) || (digits.indexOf(sep) === lastSep && after.length !== 3)
+    isDecimal = digits.includes(other) || (digits.indexOf(sep) === lastSep && (after.length !== 3 || digitsAfterDecimal === 3))
   }
   const integer = (isDecimal ? digits.slice(0, lastSep) : digits).replace(/[,.]/g, "")
   const value = Number(isDecimal ? `${integer}.${digits.slice(lastSep + 1)}` : integer)
