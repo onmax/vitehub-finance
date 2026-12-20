@@ -5,6 +5,7 @@ import { formatMoney, parseAmount } from "../shared/money.ts"
 
 const aliases = registerHooks({
   resolve(specifier, context, next) {
+    if (specifier === "@vitehub-finance/banking") return next(new URL("../packages/banking/src/index.ts", import.meta.url).href, context)
     return next(specifier === "#shared/money" ? new URL("../shared/money.ts", import.meta.url).href : specifier, context)
   },
 })
@@ -32,4 +33,21 @@ test("column detection handles a large bank export without a header", () => {
   assert.equal(columns.date, 0)
   assert.equal(columns.amount, 1)
   assert.equal(columns.description, 2)
+})
+
+test("the CSV preview uses the account's minor units for each imported amount", () => {
+  for (const [currency, input, minor] of [["JPY", "-500", -500], ["JPY", "-1.5", -2], ["EUR", "1.005", 101], ["KWD", "12.345", 12345]]) {
+    const { rows, mapping } = suggestCsvMapping(`Date;Amount;Description\n2026-03-01;${input};Bus`)
+    const [entry] = mapCsvRows(rows, { ...mapping, decimal: "." }, currency)
+    assert.equal(entry.amountMinor, minor, currency)
+    assert.equal(entry.row.amount, Number(input))
+  }
+})
+
+test("auto detection keeps a third decimal for dinars and grouping for euros", () => {
+  const { rows, mapping } = suggestCsvMapping("Date;Debit;Credit;Description\n2026-03-01;0,007;;Bus\n2026-03-02;;12,345;Refund")
+  const dinars = mapCsvRows(rows, mapping, "BHD")
+  assert.deepEqual(dinars.map((entry) => entry.row.amount), [-0.007, 12.345])
+  assert.deepEqual(dinars.map((entry) => entry.amountMinor), [-7, 12345])
+  assert.deepEqual(mapCsvRows(rows, mapping, "EUR").map((entry) => entry.row.amount), [-7, 12345])
 })

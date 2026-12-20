@@ -1,6 +1,6 @@
 // What makes a transaction "the same one" across fetches, and the rules that categorize new ones. Pure logic, so the
 // sync engine, the CSV import, and the tests share it.
-import { currencyDigits } from "../../shared/money"
+export { decimalToMinor } from "@vitehub-finance/banking"
 
 const toHex = (bytes: Uint8Array) => Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("")
 const sha256 = async (text: string) => new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)))
@@ -28,22 +28,6 @@ export async function dedupeKeys(
     keys.push(`h:${toHex(await sha256(`${base}|${n}`)).slice(0, 32)}`)
   }
   return keys
-}
-
-/**
- * A decimal string ("-12.30", "1234.5") to integer minor units without float rounding surprises. Null when unreadable.
- */
-export function decimalToMinor(value: string | number, currency: string): number | null {
-  const digits = currencyDigits(currency)
-  const text = typeof value === "number" ? value.toFixed(Math.max(digits, 8)) : value.trim()
-  const match = /^([+-])?(\d*)(?:\.(\d*))?$/.exec(text)
-  if (!match || (!match[2] && !match[3])) return null
-  const [, sign, whole = "", fraction = ""] = match
-  const padded = (fraction + "0".repeat(digits + 1)).slice(0, digits + 1)
-  // One extra digit rounds half away from zero.
-  let minor = Number(whole || "0") * 10 ** digits + Number(padded.slice(0, digits) || "0")
-  if (Number(padded[digits]) >= 5) minor += 1
-  return sign === "-" ? -minor : minor
 }
 
 /** `YYYY-MM-DD` and a real calendar day. */

@@ -1,5 +1,6 @@
 // Bank exports as CSV, parsed in the browser: quoted fields (with "" escapes and line breaks inside), `;`, `,`, or
 // tab delimiters, a byte-order mark, and a header row or none. Then dates and amounts in the formats banks use.
+import { currencyDigits, decimalToMinor } from "@vitehub-finance/banking"
 import { parseAmount } from "#shared/money"
 
 export type CsvDelimiter = "," | ";" | "\t" | "|"
@@ -180,10 +181,10 @@ export function parseCsvDate(cell: string, format: DateFormat): string | null {
 }
 
 /** An amount in major units. With a decimal separator chosen, the other one is a thousands separator. */
-export function parseCsvAmount(cell: string, decimal: DecimalSeparator): number | null {
+export function parseCsvAmount(cell: string, decimal: DecimalSeparator, digitsAfterDecimal = 2): number | null {
   const trimmed = cell.trim()
   if (!trimmed) return null
-  if (decimal === "auto") return parseAmount(trimmed)
+  if (decimal === "auto") return parseAmount(trimmed, digitsAfterDecimal)
   const negative = /^\(.*\)$/.test(trimmed) || /^-|-$|^−|−$/.test(trimmed.replace(/[^\d,.\-−()]/g, ""))
   const thousands = decimal === "," ? "." : ","
   const digits = trimmed.replace(/[^\d,.]/g, "").split(thousands).join("").replace(decimal, ".")
@@ -216,10 +217,11 @@ export interface ImportRow {
   counterparty?: string | null
 }
 
-export type ParsedRow = { line: number; cells: string[] } & ({ ok: true; row: ImportRow } | { ok: false; error: string })
+export type ParsedRow = { line: number; cells: string[] } & ({ ok: true; amountMinor: number; row: ImportRow } | { ok: false; error: string })
 
 /** Every data row turned into what /api/accounts/:id/import takes, or the reason it can't be. */
-export function mapCsvRows(rows: string[][], mapping: CsvMapping): ParsedRow[] {
+export function mapCsvRows(rows: string[][], mapping: CsvMapping, currency = "EUR"): ParsedRow[] {
+  const digits = currencyDigits(currency)
   const body = rows.slice(mapping.hasHeader ? 1 : 0)
   const offset = mapping.hasHeader ? 2 : 1
   return body.map((cells, index): ParsedRow => {
@@ -229,12 +231,14 @@ export function mapCsvRows(rows: string[][], mapping: CsvMapping): ParsedRow[] {
     if (!date) return { line, cells, ok: false, error: cell(mapping.date) ? translate('isnTADate', { value1: cell(mapping.date), value2: mapping.dateFormat }) : translate('noDate') }
     let amount: number | null
     if (mapping.amountMode === "split") {
-      const out = parseCsvAmount(cell(mapping.debit), mapping.decimal)
-      const into = parseCsvAmount(cell(mapping.credit), mapping.decimal)
+      const out = parseCsvAmount(cell(mapping.debit), mapping.decimal, digits)
+      const into = parseCsvAmount(cell(mapping.credit), mapping.decimal, digits)
       amount = out === null && into === null ? null : (into ?? 0) - Math.abs(out ?? 0)
-    } else amount = parseCsvAmount(cell(mapping.amount), mapping.decimal)
+    } else amount = parseCsvAmount(cell(mapping.amount), mapping.decimal, digits)
     if (amount === null) return { line, cells, ok: false, error: translate('noAmount') }
     if (mapping.invert) amount = -amount
+    const amountMinor = decimalToMinor(amount, currency)
+    if (amountMinor === null || !Number.isSafeInteger(amountMinor)) return { line, cells, ok: false, error: translate('noAmount') }
     const description = cell(mapping.description) || cell(mapping.counterparty)
     if (!description) return { line, cells, ok: false, error: translate('noDescription') }
     const counterparty = cell(mapping.counterparty) || null
@@ -242,7 +246,8 @@ export function mapCsvRows(rows: string[][], mapping: CsvMapping): ParsedRow[] {
       line,
       cells,
       ok: true,
-      row: { date, amount: Math.round(amount * 100) / 100, description: description.slice(0, 500), counterparty: counterparty?.slice(0, 200) ?? null },
+      amountMinor,
+      row: { date, amount, description: description.slice(0, 500), counterparty: counterparty?.slice(0, 200) ?? null },
     }
   })
 }

@@ -18,7 +18,8 @@ watch(
   { immediate: true },
 )
 const account = computed<AccountSummary | undefined>(() => accounts.value.find((item) => item.id === chosenId.value))
-const currency = computed(() => account.value?.currency)
+const { format, currency: householdCurrency } = useMoney()
+const currency = computed(() => account.value?.currency ?? householdCurrency.value)
 
 type Step = "upload" | "map" | "preview"
 const step = ref<Step>("upload")
@@ -153,7 +154,7 @@ const missing = computed(() => {
 const ready = computed(() => Boolean(text.value) && missing.value.length === 0)
 
 // Step 3: the preview.
-const parsed = computed(() => (ready.value ? mapCsvRows(rows.value, mapping) : []))
+const parsed = computed(() => (ready.value ? mapCsvRows(rows.value, mapping, currency.value) : []))
 const good = computed(() => parsed.value.filter((row) => row.ok))
 const bad = computed(() => parsed.value.filter((row) => !row.ok))
 const preview = computed(() => parsed.value.slice(0, 10))
@@ -165,15 +166,14 @@ const totals = computed(() =>
   good.value.reduce(
     (sum, row) => {
       if (!row.ok) return sum
-      if (row.row.amount >= 0) sum.in += row.row.amount
-      else sum.out += row.row.amount
+      if (row.amountMinor >= 0) sum.in += row.amountMinor
+      else sum.out += row.amountMinor
       return sum
     },
     { in: 0, out: 0 },
   ),
 )
-const { format } = useMoney()
-const money = (amount: number) => format(Math.round(amount * 100), currency.value, { signed: true })
+const money = (minor: number) => format(minor, currency.value, { signed: true })
 
 // Import.
 const importing = ref(false)
@@ -368,8 +368,8 @@ function back() {
                     <p class="truncate text-highlighted" :title="row.row.description">{{ row.row.description }}</p>
                     <p v-if="row.row.counterparty" class="truncate text-xs text-muted">{{ row.row.counterparty }}</p>
                   </td>
-                  <td class="money px-3 py-2 text-right" :class="row.row.amount > 0 ? 'money-in' : 'text-highlighted'">
-                    {{ money(row.row.amount) }}
+                  <td class="money px-3 py-2 text-right" :class="row.amountMinor > 0 ? 'money-in' : 'text-highlighted'">
+                    {{ money(row.amountMinor) }}
                   </td>
                 </template>
                 <td v-else colspan="3" class="px-3 py-2">
