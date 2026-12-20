@@ -1,7 +1,13 @@
+const digitsByCurrency = new Map<string, number>()
+
 /** Digits after the decimal point for a currency: 0 for JPY, 2 for EUR. */
 export function currencyDigits(currency: string) {
+  const cached = digitsByCurrency.get(currency)
+  if (cached !== undefined) return cached
   try {
-    return new Intl.NumberFormat("en", { style: "currency", currency }).resolvedOptions().maximumFractionDigits ?? 2
+    const digits = new Intl.NumberFormat("en", { style: "currency", currency }).resolvedOptions().maximumFractionDigits ?? 2
+    digitsByCurrency.set(currency, digits)
+    return digits
   } catch {
     return 2
   }
