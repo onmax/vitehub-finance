@@ -84,12 +84,13 @@ function mostCommon(values: number[]) {
 export function detectCsvHeader(rows: string[][]) {
   const [first, ...rest] = rows
   if (!first || !rest.length) return false
-  const looksLikeData = (cell: string) => looksLikeDate(cell) || (/\d/.test(cell) && parseAmount(cell) !== null && /^[\s\d.,+\-()€$£]+$/.test(cell))
+  const looksLikeData = (cell: string) => looksLikeDate(cell) || (/\d/.test(cell) && parseAmount(cell) !== null && amountChars.test(cell))
   const firstData = first.filter(looksLikeData).length
   const restData = rest.slice(0, 5).map((row) => row.filter(looksLikeData).length)
   return firstData === 0 && restData.some((count) => count > 0)
 }
 
+const amountChars = /^[\s\d.,+\-−()€$£]+$/
 const looksLikeDate = (cell: string) => /^\d{1,4}[/.\-]\d{1,2}[/.\-]\d{1,4}$/.test(cell.trim())
 
 export interface ColumnGuess {
@@ -133,7 +134,7 @@ export function guessCsvColumns(rows: string[][], hasHeader: boolean): ColumnGue
   if (guess.amount === null && guess.debit === null) {
     for (let index = 0; index < width; index++) {
       if (taken().has(index)) continue
-      if (share(index, (cell) => /\d/.test(cell) && /^[\s\d.,+\-()€$£]+$/.test(cell) && !looksLikeDate(cell)) > 0.8) {
+      if (share(index, (cell) => /\d/.test(cell) && amountChars.test(cell) && !looksLikeDate(cell)) > 0.8) {
         guess.amount = index
         break
       }

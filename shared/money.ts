@@ -28,7 +28,7 @@ export function convertWithRates(rates: Record<string, number>, minor: number, f
  * is decimal. With one kind, it is a thousands separator when it repeats or has exactly three digits after it ("1.234").
  */
 export function parseAmount(input: string): number | null {
-  const trimmed = input.trim()
+  const trimmed = input.trim().replaceAll("−", "-")
   const cleaned = trimmed.replace(/[^\d,.\-]/g, "")
   if (!/\d/.test(cleaned)) return null
   const negative = cleaned.startsWith("-") || cleaned.endsWith("-") || /^\(.*\)$/.test(trimmed)
