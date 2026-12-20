@@ -121,7 +121,7 @@ export function guessCsvColumns(rows: string[][], hasHeader: boolean): ColumnGue
     }
   })
   const body = rows.slice(hasHeader ? 1 : 0, (hasHeader ? 1 : 0) + 10)
-  const width = Math.max(0, ...rows.map((row) => row.length))
+  const width = rows.reduce((max, row) => Math.max(max, row.length), 0)
   const share = (index: number, test: (cell: string) => boolean) =>
     body.filter((row) => test(row[index] ?? "")).length / Math.max(1, body.length)
   const taken = () => new Set(Object.values(guess).filter((value): value is number => value !== null))
