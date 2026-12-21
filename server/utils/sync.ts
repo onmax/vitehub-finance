@@ -30,6 +30,8 @@ const dayString = (time: number) => new Date(time).toISOString().slice(0, 10)
 
 // D1 binds at most 100 parameters per statement; four transaction rows stay below it, including processor metadata.
 const TRANSACTION_CHUNK = 4
+// Group multiple 4-row inserts into one D1 batch round-trip while keeping per-batch memory bounded.
+const INSERT_BATCH_ROWS = TRANSACTION_CHUNK * 20
 
 export async function householdRules(householdId: string): Promise<Rule[]> {
   return db.select({ match: rule.match, categoryId: rule.categoryId, exclude: rule.exclude }).from(rule).where(eq(rule.householdId, householdId))
@@ -53,54 +55,77 @@ export async function insertTransactions(
   // The same key twice in one batch (a bank repeating an id) would abort the whole insert otherwise.
   const unique = [...new Map(keyed.map((row) => [row.dedupeKey, row] as const)).values()]
   let added = 0
-  for (let index = 0; index < unique.length; index += TRANSACTION_CHUNK) {
-    const values = unique.slice(index, index + TRANSACTION_CHUNK).map((row) => {
-      const ruled = ruleActions(rules, row)
-      const categoryId = ruled.categoryId ?? (row.transfer ? transferCategoryId : undefined)
-      return {
-        id: crypto.randomUUID(),
-        householdId: account.householdId,
-        accountId: account.id,
-        // Undefined, not null: drizzle writes a literal NULL instead of binding a parameter.
-        externalId: row.externalId || undefined,
-        dedupeKey: row.dedupeKey,
-        date: row.date,
-        amountMinor: row.amountMinor,
-        payment: row.payment,
-        status: row.payment?.status === "pending" ? ("pending" as const) : ("booked" as const),
-        currency: row.currency,
-        description: row.description.slice(0, 500),
-        counterparty: row.counterparty || undefined,
-        categoryId: categoryId ?? undefined,
-        categorySource: categoryId ? ("rule" as const) : undefined,
-        excluded: ruled.exclude || undefined,
-        excludeSource: ruled.exclude ? ("rule" as const) : undefined,
+  for (let batchStart = 0; batchStart < unique.length; batchStart += INSERT_BATCH_ROWS) {
+    const batchRows = unique.slice(batchStart, batchStart + INSERT_BATCH_ROWS)
+    const statements = []
+    const insertResultIndices: number[] = []
+    for (let index = 0; index < batchRows.length; index += TRANSACTION_CHUNK) {
+      const values = batchRows.slice(index, index + TRANSACTION_CHUNK).map((row) => {
+        const ruled = ruleActions(rules, row)
+        const categoryId = ruled.categoryId ?? (row.transfer ? transferCategoryId : undefined)
+        return {
+          id: crypto.randomUUID(),
+          householdId: account.householdId,
+          accountId: account.id,
+          // Undefined, not null: drizzle writes a literal NULL instead of binding a parameter.
+          externalId: row.externalId || undefined,
+          dedupeKey: row.dedupeKey,
+          date: row.date,
+          amountMinor: row.amountMinor,
+          payment: row.payment,
+          status: row.payment?.status === "pending" ? ("pending" as const) : ("booked" as const),
+          currency: row.currency,
+          description: row.description.slice(0, 500),
+          counterparty: row.counterparty || undefined,
+          categoryId: categoryId ?? undefined,
+          categorySource: categoryId ? ("rule" as const) : undefined,
+          excluded: ruled.exclude || undefined,
+          excludeSource: ruled.exclude ? ("rule" as const) : undefined,
+        }
+      })
+      insertResultIndices.push(statements.length)
+      statements.push(
+        db
+          .insert(transaction)
+          .values(values)
+          .onConflictDoNothing({ target: [transaction.accountId, transaction.dedupeKey] })
+          .returning({ dedupeKey: transaction.dedupeKey }),
+      )
+      // Only the fresh ids that survived deduplication exist when the next statement in the batch runs.
+      if (writer) {
+        statements.push(
+          db.insert(transactionActivity).select(sql`
+            select null, t.id, ${writer.who.userId}, e.value
+            from json_each(${JSON.stringify(values.map((row) => transactionEvent(writer.who, "imported", row.id, writer.agent)))}) e
+            join ${transaction} t on t.id = json_extract(e.value, '$.subject')
+          `),
+        )
       }
-    })
-    const insert = db
-      .insert(transaction)
-      .values(values)
-      .onConflictDoNothing({ target: [transaction.accountId, transaction.dedupeKey] })
-      .returning({ dedupeKey: transaction.dedupeKey })
-    // Only the fresh ids that survived deduplication exist when the next statement in the batch runs.
-    const inserted = writer
-      ? (await db.batch([insert, db.insert(transactionActivity).select(sql`
-          select null, t.id, ${writer.who.userId}, e.value
-          from json_each(${JSON.stringify(values.map(row => transactionEvent(writer.who, "imported", row.id, writer.agent)))}) e
-          join ${transaction} t on t.id = json_extract(e.value, '$.subject')
-        `)]))[0]
-      : await insert
-    added += inserted.length
-    const newKeys = new Set(inserted.map((row) => row.dedupeKey))
+    }
+    const [firstStmt, ...restStmts] = statements
+    if (!firstStmt) continue
+    const results = await db.batch([firstStmt, ...restStmts])
+    const newKeys = new Set<string>()
+    for (const resultIndex of insertResultIndices) {
+      const inserted = results[resultIndex] as Array<{ dedupeKey: string }>
+      added += inserted.length
+      for (const row of inserted) newKeys.add(row.dedupeKey)
+    }
     // A processor owns its ledger metadata and settlement state. Categories, notes, exclusions, and privacy stay with
     // the person; bank rows keep their existing insert-only semantics.
-    for (const row of unique.slice(index, index + TRANSACTION_CHUNK)) {
-      if (!row.payment || newKeys.has(row.dedupeKey)) continue
-      await db.update(transaction).set({
-        payment: row.payment,
-        status: row.payment.status === "pending" ? "pending" : "booked",
-      }).where(and(eq(transaction.accountId, account.id), eq(transaction.dedupeKey, row.dedupeKey)))
-    }
+    const updates = batchRows
+      .filter((row) => row.payment && !newKeys.has(row.dedupeKey))
+      .map((row) =>
+        db
+          .update(transaction)
+          .set({
+            payment: row.payment,
+            status: row.payment!.status === "pending" ? "pending" : "booked",
+          })
+          .where(and(eq(transaction.accountId, account.id), eq(transaction.dedupeKey, row.dedupeKey))),
+      )
+    const [firstUpdate, ...restUpdates] = updates
+    if (firstUpdate) await db.batch([firstUpdate, ...restUpdates])
   }
   return added
 }
@@ -219,8 +244,10 @@ interface AccountFailure {
 
 /** Every account of a run failed. Not a provider's answer about the connection, so the Queue retries it. */
 class AccountsFailed extends Error {
-  constructor(readonly failures: AccountFailure[]) {
+  readonly failures: AccountFailure[]
+  constructor(failures: AccountFailure[]) {
     super(failures.map((failure) => failure.detail).join(" "))
+    this.failures = failures
     this.name = "AccountsFailed"
   }
 
