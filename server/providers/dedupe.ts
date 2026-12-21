@@ -55,16 +55,51 @@ export function sqliteLowerForms(text: string) {
   return capitals === lower ? [lower] : [lower, capitals]
 }
 
+const WORD_CHAR = /[\p{L}\p{N}]/u
+
+export function isWordChar(char: string) {
+  const code = char.charCodeAt(0)
+  if (code < 128) return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
+  return WORD_CHAR.test(char)
+}
+
 /** Whether `needle` starts a word in `haystack` (both lowercase): "fee" matches "Bank fee", not "Coffee". */
 export function startsWord(haystack: string, needle: string) {
   for (let index = haystack.indexOf(needle); index !== -1; index = haystack.indexOf(needle, index + 1))
-    if (index === 0 || !/[\p{L}\p{N}]/u.test(haystack[index - 1]!)) return true
+    if (index === 0 || !isWordChar(haystack[index - 1]!)) return true
   return false
 }
 
-const matches = (rule: Rule, haystack: string) => {
-  const needle = rule.match.toLowerCase()
-  return needle.trim() !== "" && startsWord(haystack, needle)
+export interface CompiledRule {
+  needle: string
+  length: number
+  categoryId: string | null
+  exclude: boolean
+}
+
+export function compileRules(rules: Rule[]): CompiledRule[] {
+  const compiled: CompiledRule[] = []
+  for (const rule of rules) {
+    const needle = rule.match.toLowerCase()
+    if (needle.trim() === "") continue
+    compiled.push({ needle, length: rule.match.length, categoryId: rule.categoryId, exclude: Boolean(rule.exclude) })
+  }
+  return compiled
+}
+
+export function ruleActionsFromHaystack(rules: CompiledRule[], haystack: string) {
+  let categoryId: string | null = null
+  let bestLength = -1
+  let exclude = false
+  for (const rule of rules) {
+    if (!startsWord(haystack, rule.needle)) continue
+    if (rule.exclude) exclude = true
+    if (rule.categoryId && rule.length > bestLength) {
+      categoryId = rule.categoryId
+      bestLength = rule.length
+    }
+  }
+  return { categoryId, exclude }
 }
 
 /**
@@ -77,7 +112,8 @@ export function ruleActions(rules: Rule[], row: { description: string; counterpa
   let filer: Rule | null = null
   let exclude = false
   for (const rule of rules) {
-    if (!matches(rule, haystack)) continue
+    const needle = rule.match.toLowerCase()
+    if (needle.trim() === "" || !startsWord(haystack, needle)) continue
     if (rule.exclude) exclude = true
     if (rule.categoryId && (!filer || rule.match.length > filer.match.length)) filer = rule
   }

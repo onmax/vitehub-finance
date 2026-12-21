@@ -1,6 +1,5 @@
 // Money moved between a household's own accounts is neither spending nor income. Pure logic: which rows are such moves,
 // and which outflow pairs with which inflow. server/utils/transfers.ts reads and writes the database around it.
-import { daysBetween } from "./dates"
 
 interface TransferCandidate {
   id: string
@@ -19,6 +18,7 @@ interface TransferCandidate {
   transfer?: boolean
 }
 
+const DAY_MS = 86_400_000
 /** The same move booked on two accounts can land a few days apart (weekends, card settlement). */
 const PAIR_DAYS = 4
 /** Across currencies the bank's rate differs from today's ECB rate: 5% covers card spreads and months of drift. */
@@ -48,8 +48,7 @@ const words = (text: string) =>
     .filter(Boolean)
 
 /** Every word of the owner's name appears in the text: "Payment from Alex Javier Moreno Ruiz" for Álex Moreno Ruíz. */
-function namesOwner(text: string, ownerName: string | null | undefined) {
-  const name = words(ownerName ?? "")
+function namesOwnerWords(text: string, name: string[]) {
   if (name.length < 2) return false
   const present = new Set(words(text))
   return name.every((word) => present.has(word))
@@ -58,11 +57,33 @@ function namesOwner(text: string, ownerName: string | null | undefined) {
 /** A refund names you as its counterparty, but it is money back from a shop. */
 const REFUND = /^(refund|reembolso|devoluci[oó]n|rückerstattung|återbetalning)\b/i
 
-export function looksLikeTransfer(row: Pick<TransferCandidate, "description" | "counterparty" | "ownerName" | "transfer">) {
+function matchesTransfer(
+  row: Pick<TransferCandidate, "description" | "counterparty" | "ownerName" | "transfer">,
+  ownerWordsCache?: Map<string, string[]>,
+) {
   if (row.transfer) return true
   const text = `${row.description}\n${row.counterparty ?? ""}`
   if (REFUND.test(row.description.trim())) return false
-  return PATTERNS.some((pattern) => pattern.test(text)) || namesOwner(text, row.ownerName)
+  if (PATTERNS.some((pattern) => pattern.test(text))) return true
+  const owner = row.ownerName
+  if (!owner) return false
+  let ownerWords = ownerWordsCache?.get(owner)
+  if (!ownerWords) {
+    ownerWords = words(owner)
+    ownerWordsCache?.set(owner, ownerWords)
+  }
+  return namesOwnerWords(text, ownerWords)
+}
+
+export function looksLikeTransfer(row: Pick<TransferCandidate, "description" | "counterparty" | "ownerName" | "transfer">) {
+  return matchesTransfer(row)
+}
+
+interface IndexedInflow {
+  row: TransferCandidate
+  order: number
+  hinted: boolean
+  base?: number
 }
 
 /**
@@ -72,30 +93,73 @@ export function looksLikeTransfer(row: Pick<TransferCandidate, "description" | "
  * closest amount, then the closest day. `toBase` converts minor units to the household currency.
  */
 export function pairTransfers(rows: TransferCandidate[], toBase: (minor: number, currency: string) => number) {
-  const inflows = rows.filter((row) => row.amountMinor > 0)
-  const outflows = rows.filter((row) => row.amountMinor < 0).sort((a, b) => a.amountMinor - b.amountMinor)
-  const hinted = new Set(rows.filter((row) => looksLikeTransfer(row)).map((row) => row.id))
+  const dayCache = new Map<string, number>()
+  const dayOf = (date: string) => {
+    let day = dayCache.get(date)
+    if (day === undefined) {
+      day = Math.round(Date.parse(`${date}T00:00:00Z`) / DAY_MS)
+      dayCache.set(date, day)
+    }
+    return day
+  }
+
+  const ownerWordsCache = new Map<string, string[]>()
+  const inflowsByDay = new Map<number, IndexedInflow[]>()
+  const outflows: Array<{ row: TransferCandidate; hinted: boolean }> = []
+  let inflowOrder = 0
+
+  for (const row of rows) {
+    if (row.amountMinor === 0) continue
+    const isHinted = matchesTransfer(row, ownerWordsCache)
+    if (row.amountMinor > 0) {
+      const day = dayOf(row.date)
+      let bucket = inflowsByDay.get(day)
+      if (!bucket) {
+        bucket = []
+        inflowsByDay.set(day, bucket)
+      }
+      bucket.push({ row, order: inflowOrder++, hinted: isHinted })
+    } else {
+      outflows.push({ row, hinted: isHinted })
+    }
+  }
+
+  outflows.sort((a, b) => a.row.amountMinor - b.row.amountMinor)
   const used = new Set<string>()
   const pairs: Array<{ out: TransferCandidate; in: TransferCandidate }> = []
-  for (const out of outflows) {
-    const outBase = toBase(-out.amountMinor, out.currency)
-    let best: { row: TransferCandidate; gap: number; days: number } | null = null
-    for (const candidate of inflows) {
-      if (used.has(candidate.id) || candidate.accountId === out.accountId) continue
-      if (!hinted.has(out.id) && !hinted.has(candidate.id)) continue
-      if ((out.private || candidate.private) && out.ownerId !== candidate.ownerId) continue
-      const days = Math.abs(daysBetween(out.date, candidate.date))
-      if (days > PAIR_DAYS) continue
-      let gap: number
-      if (candidate.currency === out.currency) {
-        if (candidate.amountMinor !== -out.amountMinor) continue
-        gap = 0
-      } else {
-        const inBase = toBase(candidate.amountMinor, candidate.currency)
-        gap = Math.abs(inBase - outBase) / Math.max(inBase, outBase, 1)
-        if (gap > FX_TOLERANCE) continue
+
+  for (const { row: out, hinted: outHinted } of outflows) {
+    const outDay = dayOf(out.date)
+    let outBase: number | undefined
+    let best: { row: TransferCandidate; order: number; gap: number; days: number } | null = null
+
+    for (let day = outDay - PAIR_DAYS; day <= outDay + PAIR_DAYS; day++) {
+      const bucket = inflowsByDay.get(day)
+      if (!bucket) continue
+      const days = Math.abs(day - outDay)
+      for (const candidate of bucket) {
+        const inflow = candidate.row
+        if (used.has(inflow.id) || inflow.accountId === out.accountId) continue
+        if (!outHinted && !candidate.hinted) continue
+        if ((out.private || inflow.private) && out.ownerId !== inflow.ownerId) continue
+        let gap: number
+        if (inflow.currency === out.currency) {
+          if (inflow.amountMinor !== -out.amountMinor) continue
+          gap = 0
+        } else {
+          outBase ??= toBase(-out.amountMinor, out.currency)
+          candidate.base ??= toBase(inflow.amountMinor, inflow.currency)
+          gap = Math.abs(candidate.base - outBase) / Math.max(candidate.base, outBase, 1)
+          if (gap > FX_TOLERANCE) continue
+        }
+        if (
+          !best ||
+          gap < best.gap ||
+          (gap === best.gap && (days < best.days || (days === best.days && candidate.order < best.order)))
+        ) {
+          best = { row: inflow, order: candidate.order, gap, days }
+        }
       }
-      if (!best || gap < best.gap || (gap === best.gap && days < best.days)) best = { row: candidate, gap, days }
     }
     if (!best) continue
     used.add(best.row.id)
