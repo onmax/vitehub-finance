@@ -56,7 +56,6 @@
   },
   "devDependencies": {
     "@cloudflare/workers-types": "5.20261029.1",
-    "@iconify-json/ph": "^1.2.2",
     "@types/d3-sankey": "^0.12.5",
     "@types/d3-scale": "^4.0.9",
     "@types/d3-shape": "^3.2.0",
