@@ -681,17 +681,93 @@ type UndoSnapshot = {
 }
 type UndoRecord = { at: number; userId: string; householdId: string; snapshots: UndoSnapshot[] }
 
+async function selectVisibleByIds(who: Pick<Member, "userId" | "householdId">, ids: string[]) {
+  const byId = new Map<string, Joined>()
+  if (!ids.length) return byId
+  const chunks: string[][] = []
+  for (let index = 0; index < ids.length; index += 90) chunks.push(ids.slice(index, index + 90))
+  const batches = await Promise.all(chunks.map((chunk) => selectVisible(who, "household", inArray(transaction.id, chunk))))
+  for (const rows of batches) for (const row of rows) byId.set(row.row.id, row)
+  return byId
+}
+
+async function householdMembers(householdId: string, userIds: string[]) {
+  const unique = [...new Set(userIds)]
+  if (!unique.length) return new Set<string>()
+  const chunks: string[][] = []
+  for (let index = 0; index < unique.length; index += 90) chunks.push(unique.slice(index, index + 90))
+  const batches = await Promise.all(
+    chunks.map((chunk) =>
+      db.select({ id: member.userId }).from(member).where(and(eq(member.organizationId, householdId), inArray(member.userId, chunk))),
+    ),
+  )
+  return new Set(batches.flat().map((row) => row.id))
+}
+
+async function blockedByRefunds(who: Member, entries: Joined[]) {
+  const blocked = new Set<string>()
+  if (!entries.length) return blocked
+  const entryIds = entries.map((entry) => entry.row.id)
+  const originalIds = [...new Set(entries.flatMap((entry) => (entry.review?.reimbursementOf ? [entry.review.reimbursementOf] : [])))]
+  const depChunks: string[][] = []
+  for (let index = 0; index < entryIds.length; index += 90) depChunks.push(entryIds.slice(index, index + 90))
+  const [depBatches, originalsById] = await Promise.all([
+    Promise.all(depChunks.map((chunk) => selectVisible(who, "household", inArray(transactionReview.reimbursementOf, chunk)))),
+    originalIds.length ? selectVisibleByIds(who, originalIds) : Promise.resolve(new Map<string, Joined>()),
+  ])
+  const byId = new Map(entries.map((entry) => [entry.row.id, entry]))
+  for (const batch of depBatches) {
+    for (const refund of batch) {
+      const originalId = refund.review?.reimbursementOf
+      const original = originalId ? byId.get(originalId) : undefined
+      if (original && activeRefund(original, refund)) blocked.add(original.row.id)
+    }
+  }
+  for (const entry of entries) {
+    const original = entry.review?.reimbursementOf ? originalsById.get(entry.review.reimbursementOf) : undefined
+    if (original && activeRefund(original, entry)) blocked.add(entry.row.id)
+  }
+  return blocked
+}
+
 export async function bulkUpdateTransactions(who: Member, input: v.InferOutput<typeof TransactionBulkSchema>): Promise<TransactionBulkResult> {
   if (!Object.keys(input.change).length) throw new HTTPError({ status: 400, statusText: "Choose a change.", data: { code: "transactionChooseChange" } })
   const ids = [...new Set(input.ids)]
+  const [entriesById, categoryError, assignees] = await Promise.all([
+    selectVisibleByIds(who, ids),
+    requireCategory(who.householdId, input.change.categoryId ?? null).then(
+      () => null,
+      (error: unknown) => error,
+    ),
+    input.change.assignedTo ? householdMembers(who.householdId, [input.change.assignedTo]) : Promise.resolve(new Set<string>()),
+  ])
+  const changingCategory =
+    input.change.categoryId !== undefined
+      ? ids.flatMap((id) => {
+          const entry = entriesById.get(id)
+          return entry && entry.row.categoryId !== input.change.categoryId ? [entry] : []
+        })
+      : []
+  const refundBlocked = await blockedByRefunds(who, changingCategory)
   const snapshots: UndoSnapshot[] = []
   const writes = []
   for (const id of ids) {
-    const [entry] = await selectVisible(who, "household", eq(transaction.id, id)).limit(1)
+    const entry = entriesById.get(id)
     if (!entry) throw new HTTPError({ status: 404, statusText: "No such transaction." })
     if (!canEdit(entry, who.userId)) throw new HTTPError({ status: 403, statusText: "You can view this account but not edit it." })
-    await requireCategory(who.householdId, input.change.categoryId ?? null)
-    await validateReviewChange(who, entry.row, await requireAccount(who, entry.row.accountId), entry.review ?? undefined, input.change)
+    if (categoryError) throw categoryError
+    if (
+      input.change.assignedTo &&
+      (!assignees.has(input.change.assignedTo) ||
+        !canSeeTransaction(entry, { hidden: entry.row.hidden }, input.change.assignedTo) ||
+        !canEdit(entry, input.change.assignedTo))
+    ) {
+      throw new HTTPError({ status: 400, statusText: "Choose a household member who can see this transaction.", data: { code: "transactionAssigneeUnavailable" } })
+    }
+    if (input.change.categoryId !== undefined && input.change.categoryId !== entry.row.categoryId && refundBlocked.has(id))
+      throw new HTTPError({ status: 400, statusText: "Unlink refunds before changing the category.", data: { code: "transactionUnlinkRefundFirst" } })
+    if (input.change.categoryId !== undefined && entry.review?.splits?.length)
+      throw new HTTPError({ status: 400, statusText: "Edit or remove the split before changing the category.", data: { code: "transactionEditSplitFirst" } })
     if (input.change.categoryId !== undefined && entry.row.transferId)
       throw new HTTPError({ status: 400, statusText: "Change detected transfers individually.", data: { code: "transactionBulkTransfer" } })
     const next = reviewValues(who, id, entry.review ?? undefined, input.change)
@@ -706,11 +782,13 @@ export async function bulkUpdateTransactions(who: Member, input: v.InferOutput<t
   if (storeError) throw new HTTPError({ status: 503, statusText: "Undo storage is unavailable. No transactions were changed.", data: { code: "transactionUndoUnavailable" } })
   const [first, ...rest] = writes
   if (first) await db.batch([first, ...rest])
-  const items: Transaction[] = []
-  for (const id of ids) {
-    const item = await getTransaction(who, id)
-    if (item) items.push(item)
-  }
+  const updatedById = await selectVisibleByIds(who, ids)
+  const ordered = ids.flatMap((id) => {
+    const found = updatedById.get(id)
+    return found ? [found] : []
+  })
+  const [partnerOf, reimbursements] = await Promise.all([transferPartners(who, ordered), visibleReimbursements(who, ordered)])
+  const items = ordered.map((row) => toTransaction(row, who, partnerOf(row), reimbursements.get(row.row.id) ?? null))
   return { items, undoToken }
 }
 
@@ -719,14 +797,32 @@ export async function undoTransactionBulk(who: Member, token: string) {
   if (storeError) throw new HTTPError({ status: 503, statusText: "Undo storage is unavailable. No transactions were changed.", data: { code: "transactionUndoUnavailable" } })
   if (!record || record.userId !== who.userId || record.householdId !== who.householdId || Date.now() - record.at > 600_000)
     throw new HTTPError({ status: 404, statusText: "This undo has expired.", data: { code: "transactionUndoExpired" } })
+  const [entriesById, assignees] = await Promise.all([
+    selectVisibleByIds(who, record.snapshots.map((snapshot) => snapshot.id)),
+    householdMembers(
+      who.householdId,
+      record.snapshots.flatMap((snapshot) => (snapshot.review?.assignedTo ? [snapshot.review.assignedTo] : [])),
+    ),
+  ])
+  const changingCategory = record.snapshots.flatMap((snapshot) => {
+    const entry = entriesById.get(snapshot.id)
+    return entry && snapshot.categoryId !== entry.row.categoryId ? [entry] : []
+  })
+  const refundBlocked = await blockedByRefunds(who, changingCategory)
   const writes = []
   for (const snapshot of record.snapshots) {
-    const [entry] = await selectVisible(who, "household", eq(transaction.id, snapshot.id)).limit(1)
+    const entry = entriesById.get(snapshot.id)
     if (!entry || !canEdit(entry, who.userId)) throw new HTTPError({ status: 404, statusText: "No such transaction." })
     if (entry.review?.revision !== snapshot.revision || JSON.stringify(transactionState(entry.row)) !== JSON.stringify(snapshot.after)) throw new HTTPError({ status: 409, statusText: "A transaction changed since this edit. Refresh before trying again.", data: { code: "transactionUndoConflict" } })
-    try {
-      await validateReviewChange(who, entry.row, await requireAccount(who, entry.row.accountId), entry.review ?? undefined, { ...(snapshot.categoryId === entry.row.categoryId ? {} : { categoryId: snapshot.categoryId }), assignedTo: snapshot.review?.assignedTo ?? null })
-    } catch {
+    const assignedTo = snapshot.review?.assignedTo ?? null
+    const categoryChanged = snapshot.categoryId !== entry.row.categoryId
+    if (
+      (assignedTo &&
+        (!assignees.has(assignedTo) ||
+          !canSeeTransaction(entry, { hidden: entry.row.hidden }, assignedTo) ||
+          !canEdit(entry, assignedTo))) ||
+      (categoryChanged && (refundBlocked.has(snapshot.id) || Boolean(entry.review?.splits?.length)))
+    ) {
       throw new HTTPError({ status: 409, statusText: "A transaction changed since this edit. Refresh before trying again.", data: { code: "transactionUndoConflict" } })
     }
     writes.push(db.update(transaction).set({ categoryId: snapshot.categoryId, categoryLocked: snapshot.categoryLocked, categorySource: snapshot.categorySource, aiGuessId: snapshot.aiGuessId }).where(eq(transaction.id, snapshot.id)))
