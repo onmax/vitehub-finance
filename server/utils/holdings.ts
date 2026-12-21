@@ -10,7 +10,6 @@ const HOLDING_CHUNK = 12
 
 /** Swaps what an account holds for `holdings`, priced. */
 export async function replaceHoldings(accountId: string, holdings: Array<ProviderHolding & { priceMinor: number | null; valueMinor: number }>) {
-  await db.delete(holding).where(eq(holding.accountId, accountId))
   const values = holdings.map((entry) => ({
     id: crypto.randomUUID(),
     accountId,
@@ -20,8 +19,11 @@ export async function replaceHoldings(accountId: string, holdings: Array<Provide
     priceMinor: entry.priceMinor ?? undefined,
     valueMinor: entry.valueMinor,
   }))
+  const inserts = []
   for (let index = 0; index < values.length; index += HOLDING_CHUNK)
-    await db.insert(holding).values(values.slice(index, index + HOLDING_CHUNK)).onConflictDoNothing()
+    inserts.push(db.insert(holding).values(values.slice(index, index + HOLDING_CHUNK)).onConflictDoNothing())
+  // D1 runs a batch in one transaction, so a failed insert leaves the previous holdings intact.
+  await db.batch([db.delete(holding).where(eq(holding.accountId, accountId)), ...inserts])
 }
 
 const priced = (holdings: Array<{ symbol: string; quantity: number }>, currency: string) =>

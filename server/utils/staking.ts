@@ -37,10 +37,15 @@ export async function saveStaking(accountId: string, ledger: StakingLedger) {
     coverageTo: ledger.to,
     notes: JSON.stringify(ledger.notes),
   }
-  await db.insert(stakingPosition).values({ accountId, ...row }).onConflictDoUpdate({ target: stakingPosition.accountId, set: row })
-  await db.delete(stakingEvent).where(eq(stakingEvent.accountId, accountId))
   const values = events.map((event) => ({ accountId, id: event.id, at: event.at, kind: event.kind, atoms: String(event.atoms), counterparty: event.counterparty, evidence: event.evidence }))
-  for (let index = 0; index < values.length; index += EVENT_CHUNK) await db.insert(stakingEvent).values(values.slice(index, index + EVENT_CHUNK))
+  const inserts = []
+  for (let index = 0; index < values.length; index += EVENT_CHUNK) inserts.push(db.insert(stakingEvent).values(values.slice(index, index + EVENT_CHUNK)))
+  // D1 runs a batch in one transaction, so a failed chunk rolls back the position update and event delete.
+  await db.batch([
+    db.insert(stakingPosition).values({ accountId, ...row }).onConflictDoUpdate({ target: stakingPosition.accountId, set: row }),
+    db.delete(stakingEvent).where(eq(stakingEvent.accountId, accountId)),
+    ...inserts,
+  ])
 }
 
 /**

@@ -1,0 +1,157 @@
+import assert from "node:assert/strict"
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs"
+import { registerHooks } from "node:module"
+import { DatabaseSync } from "node:sqlite"
+import test from "node:test"
+import { fileURLToPath, pathToFileURL } from "node:url"
+
+const root = fileURLToPath(new URL("..", import.meta.url))
+const { drizzle } = await import(pathToFileURL(realpathSync(`${root}/node_modules/drizzle-orm/d1.js`)).href)
+
+const sqlite = new DatabaseSync(":memory:")
+const migrationsDir = `${root}/server/databases/default/migrations`
+for (const entry of readdirSync(migrationsDir).sort()) {
+  const sqlPath = `${migrationsDir}/${entry}/migration.sql`
+  if (!existsSync(sqlPath)) continue
+  for (const stmt of readFileSync(sqlPath, "utf8").split("--> statement-breakpoint")) {
+    if (stmt.trim()) sqlite.exec(stmt.trim())
+  }
+}
+
+let failOnSql = null
+function execStmt(sqlStr, bound) {
+  if (failOnSql && failOnSql(sqlStr)) throw new Error("Simulated D1 write failure")
+  const s = sqlite.prepare(sqlStr)
+  if (s.columns().length > 0) return { results: s.all(...bound), success: true, meta: {} }
+  s.run(...bound)
+  return { results: [], success: true, meta: {} }
+}
+
+function statement(sqlStr, bound = []) {
+  return {
+    _sql: sqlStr,
+    _bound: bound,
+    bind: (...params) => statement(sqlStr, params),
+    raw: async () => { const s = sqlite.prepare(sqlStr); s.setReturnArrays(true); return s.all(...bound) },
+    all: async () => execStmt(sqlStr, bound),
+    first: async () => sqlite.prepare(sqlStr).get(...bound) ?? null,
+    run: async () => execStmt(sqlStr, bound),
+  }
+}
+
+const d1Client = {
+  prepare: (sqlStr) => statement(sqlStr),
+  // Cloudflare D1 runs batch statements inside a single SQLite transaction, rolling back on error.
+  batch: async (stmts) => {
+    sqlite.exec("BEGIN")
+    try {
+      const results = stmts.map((st) => execStmt(st._sql, st._bound))
+      sqlite.exec("COMMIT")
+      return results
+    } catch (error) {
+      sqlite.exec("ROLLBACK")
+      throw error
+    }
+  },
+}
+
+globalThis.__ATOMIC_HOLDINGS_MOCK__ = { db: drizzle(d1Client) }
+
+const mocks = {
+  "vite-hub/database": "export const db = globalThis.__ATOMIC_HOLDINGS_MOCK__.db; export const defineDatabase = (x) => x;",
+  "vite-hub/cache": "export const defineCachedFunction = () => async () => ({ at: Date.now(), rates: { EUR: 1 } });",
+  "vite-hub/env": "export const useServerEnv = () => ({ coingecko: {} });",
+  "evlog": "export const log = { warn() {}, info() {}, error() {} }; export const createLogger = () => log;",
+}
+
+const aliases = registerHooks({
+  resolve(specifier, context, next) {
+    if (specifier in mocks) return { url: `data:text/javascript;base64,${Buffer.from(mocks[specifier]).toString("base64")}`, shortCircuit: true }
+    if (specifier === "../providers/types" || (specifier === "./types" && context.parentURL?.includes("/server/providers/"))) return { url: `data:text/javascript;base64,${Buffer.from('export const USER_AGENT = "test"; export class ProviderError extends Error {}; export const providerMessageCode = () => null; export const asProviderError = (e) => e; export const mapped = (x) => x;').toString("base64")}`, shortCircuit: true }
+    if (specifier === "@vitehub-finance/crypto") return next(new URL("../packages/crypto/src/index.ts", import.meta.url).href, context)
+    if (specifier.startsWith("#shared/")) return next(new URL(`../shared/${specifier.slice(8)}.ts`, import.meta.url).href, context)
+    if ((specifier.startsWith("./") || specifier.startsWith("../")) && !/\.\w+$/.test(specifier) && context.parentURL) {
+      const candidate = new URL(`${specifier}.ts`, context.parentURL)
+      if (existsSync(fileURLToPath(candidate))) return next(candidate.href, context)
+      const idx = new URL(`${specifier}/index.ts`, context.parentURL)
+      if (existsSync(fileURLToPath(idx))) return next(idx.href, context)
+    }
+    return next(specifier, context)
+  },
+})
+
+const { replaceHoldings } = await import("../server/utils/holdings.ts")
+const { saveStaking } = await import("../server/utils/staking.ts")
+aliases.deregister()
+
+const now = Date.now()
+sqlite.prepare("INSERT INTO organization (id, name, slug, created_at) VALUES ('hh', 'Home', 'home', ?)").run(now)
+sqlite.prepare("INSERT INTO user (id, name, email, email_verified, created_at, updated_at) VALUES ('u1', 'Ada', 'ada@example.com', 1, ?, ?)").run(now, now)
+sqlite.prepare("INSERT INTO financial_account (id, household_id, owner_id, name, institution, kind, currency, balance_minor, visibility, household_permission, include_in_net_worth, archived, created_at) VALUES ('acc-1', 'hh', 'u1', 'Crypto', 'Wallet', 'crypto', 'EUR', 100000, 'household', 'edit', 1, 0, ?)").run(now)
+
+const isSimulatedFailure = (err) => /Simulated D1 write failure/.test(String(err?.cause?.message ?? err?.message ?? err))
+
+test("replaceHoldings preserves previous holdings when a chunked insert fails mid-way", async () => {
+  failOnSql = null
+  await replaceHoldings("acc-1", [
+    { symbol: "BTC", name: "Bitcoin", quantity: 1, priceMinor: 5000000, valueMinor: 5000000 },
+    { symbol: "ETH", name: "Ethereum", quantity: 2, priceMinor: 250000, valueMinor: 500000 },
+  ])
+
+  const nextHoldings = Array.from({ length: 15 }, (_, i) => ({
+    symbol: `COIN${i}`,
+    name: `Coin ${i}`,
+    quantity: 1,
+    priceMinor: 1000,
+    valueMinor: 1000,
+  }))
+  let inserts = 0
+  failOnSql = (sqlStr) => sqlStr.includes('insert into "holding"') && ++inserts === 2
+  await assert.rejects(() => replaceHoldings("acc-1", nextHoldings), isSimulatedFailure)
+  failOnSql = null
+
+  const rows = sqlite.prepare("SELECT symbol, value_minor FROM holding WHERE account_id = 'acc-1' ORDER BY symbol").all()
+  assert.deepEqual(rows.map((r) => ({ symbol: r.symbol, valueMinor: r.value_minor })), [
+    { symbol: "BTC", valueMinor: 5000000 },
+    { symbol: "ETH", valueMinor: 500000 },
+  ])
+})
+
+test("saveStaking preserves previous position and events when an event chunk insert fails", async () => {
+  failOnSql = null
+  const makeLedger = (validator, count) => ({
+    asset: { chain: "solana", symbol: "SOL", decimals: 9 },
+    validatorListed: true,
+    from: "2026-01-01",
+    to: "2026-02-01",
+    notes: [],
+    position: {
+      validator,
+      liquid: 1000n,
+      active: 5000n,
+      inactive: 0n,
+      retired: 0n,
+      observedAt: "2026-02-01T00:00:00.000Z",
+    },
+    events: Array.from({ length: count }, (_, i) => ({
+      id: `ev-${validator}-${i}`,
+      at: `2026-01-${String((i % 28) + 1).padStart(2, "0")}T00:00:00.000Z`,
+      kind: "reward_paid",
+      atoms: 100n,
+      counterparty: validator,
+      evidence: `tx-${i}`,
+    })),
+  })
+
+  await saveStaking("acc-1", makeLedger("val-old", 2))
+
+  let inserts = 0
+  failOnSql = (sqlStr) => sqlStr.includes('insert into "staking_event"') && ++inserts === 2
+  await assert.rejects(() => saveStaking("acc-1", makeLedger("val-new", 16)), isSimulatedFailure)
+  failOnSql = null
+
+  const [pos] = sqlite.prepare("SELECT validator FROM staking_position WHERE account_id = 'acc-1'").all()
+  const evs = sqlite.prepare("SELECT id FROM staking_event WHERE account_id = 'acc-1' ORDER BY id").all()
+  assert.equal(pos?.validator, "val-old")
+  assert.deepEqual(evs.map((r) => r.id), ["ev-val-old-0", "ev-val-old-1"])
+})
