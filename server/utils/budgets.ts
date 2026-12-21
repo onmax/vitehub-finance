@@ -41,8 +41,14 @@ async function history(who: Member, scope: Scope, today: string) {
 }
 
 async function spendingFor(who: Member, scope: Scope, from: string, to: string, convert: Converter) {
-  const household = await spendingByMonthCategory(who, { scope, from, to }, convert)
-  const personal = scope === "me" ? household : await spendingByMonthCategory(who, { scope: "me", from, to }, convert)
+  if (scope === "me") {
+    const household = await spendingByMonthCategory(who, { scope, from, to }, convert)
+    return { household, personal: household }
+  }
+  const [household, personal] = await Promise.all([
+    spendingByMonthCategory(who, { scope, from, to }, convert),
+    spendingByMonthCategory(who, { scope: "me", from, to }, convert),
+  ])
   return { household, personal }
 }
 
@@ -64,13 +70,17 @@ function toBudget(row: BudgetRow, versions: MonthlyBudgetPlan[], spending: Month
 
 export async function listBudgets(who: Member, scope: Scope, month = monthOf(todayIso())): Promise<BudgetsResponse> {
   const today = todayIso()
-  const { currency, convert } = await baseCurrency(who)
-  const rows = await db.select().from(budget).where(mine(who))
-  const versions = rows.length ? await db.select({ budgetId: budgetVersion.budgetId, effectiveMonth: budgetVersion.effectiveMonth, amountMinor: budgetVersion.amountMinor, carryEnabled: budgetVersion.carryEnabled })
-    .from(budgetVersion).innerJoin(budget, eq(budget.id, budgetVersion.budgetId)).where(mine(who)).orderBy(budgetVersion.effectiveMonth) : []
   const beforeMonth = month < monthOf(today) ? month : monthOf(today)
-  const sharedHistory = await history(who, scope, today)
-  const personalHistory = scope === "me" ? sharedHistory : await history(who, "me", today)
+  const [{ currency, convert }, rows, versions, sharedHistory, maybePersonalHistory, expenseRows] = await Promise.all([
+    baseCurrency(who),
+    db.select().from(budget).where(mine(who)),
+    db.select({ budgetId: budgetVersion.budgetId, effectiveMonth: budgetVersion.effectiveMonth, amountMinor: budgetVersion.amountMinor, carryEnabled: budgetVersion.carryEnabled })
+      .from(budgetVersion).innerJoin(budget, eq(budget.id, budgetVersion.budgetId)).where(mine(who)).orderBy(budgetVersion.effectiveMonth),
+    history(who, scope, today),
+    scope === "me" ? Promise.resolve(null) : history(who, "me", today),
+    db.select({ id: category.id }).from(category).where(and(eq(category.householdId, who.householdId), eq(category.kind, "expense"))),
+  ])
+  const personalHistory = maybePersonalHistory ?? sharedHistory
   const sharedMonths = suggestionMonths(beforeMonth, sharedHistory.firstDate, sharedHistory.activity)
   const personalMonths = suggestionMonths(beforeMonth, personalHistory.firstDate, personalHistory.activity)
   let fromMonth = shiftMonth(beforeMonth, -3)
@@ -78,7 +88,10 @@ export async function listBudgets(who: Member, scope: Scope, month = monthOf(tod
     const start = activeBudgetPlan(versionsFor(row, versions), month)?.carryStartMonth
     if (start && start < fromMonth) fromMonth = start
   }
-  const spent = await spendingFor(who, scope, monthStart(fromMonth), monthEnd(month), convert)
+  const [spent, movedMinor] = await Promise.all([
+    spendingFor(who, scope, monthStart(fromMonth), monthEnd(month), convert),
+    movedOut(who, { scope, from: monthStart(month), to: monthEnd(month) }, convert),
+  ])
   const items = rows.flatMap((row) => {
     const item = toBudget(row, versionsFor(row, versions), row.ownerId ? spent.personal : spent.household, month, today)
     return item ? [item] : []
@@ -95,8 +108,6 @@ export async function listBudgets(who: Member, scope: Scope, month = monthOf(tod
   const activeSpending = active[0]?.ownerId ? spent.personal : spent.household
   let unbudgetedMinor = 0
   for (const [categoryId, amount] of activeSpending.get(month) ?? []) if (!categoryId || !budgeted.has(categoryId)) unbudgetedMinor += amount
-  const movedMinor = await movedOut(who, { scope, from: monthStart(month), to: monthEnd(month) }, convert)
-  const expenseRows = await db.select({ id: category.id }).from(category).where(and(eq(category.householdId, who.householdId), eq(category.kind, "expense")))
   const expenseIds = new Set(expenseRows.map((row) => row.id))
   return { currency, month, items, scheduled, unbudgetedMinor, movedMinor, suggestions: {
     household: suggestions(spent.household, sharedMonths, expenseIds),

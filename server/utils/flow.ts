@@ -11,14 +11,19 @@ import { flowByCategory, movedOut } from "./transactions"
 
 /** A month's money flow over the caller's visible accounts (server/utils/flow-core.ts has the rules). */
 export async function moneyFlow(who: Member, scope: Scope, month = monthOf(todayIso())): Promise<MoneyFlow> {
-  const { currency, convert } = await baseCurrency(who)
   const range = { scope, from: monthStart(month), to: monthEnd(month) }
-  const totals = await flowByCategory(who, range, convert)
-  const rows = await db.select().from(category).where(eq(category.householdId, who.householdId))
+  const [{ currency, convert }, rows] = await Promise.all([
+    baseCurrency(who),
+    db.select().from(category).where(eq(category.householdId, who.householdId)),
+  ])
+  const [totals, movedMinor] = await Promise.all([
+    flowByCategory(who, range, convert),
+    movedOut(who, range, convert),
+  ])
   const categories = new Map<string, CategoryInfo>(rows.map((row) => [row.id, row]))
   const flow = buildFlow(
     [...totals].map(([categoryId, sums]) => ({ categoryId, ...sums })),
     categories,
   )
-  return { currency, month, from: range.from, to: range.to, ...flow, movedMinor: await movedOut(who, range, convert) }
+  return { currency, month, from: range.from, to: range.to, ...flow, movedMinor }
 }

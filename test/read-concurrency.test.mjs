@@ -1,0 +1,154 @@
+import assert from "node:assert/strict"
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs"
+import { registerHooks } from "node:module"
+import { DatabaseSync } from "node:sqlite"
+import test from "node:test"
+import { fileURLToPath, pathToFileURL } from "node:url"
+
+const root = fileURLToPath(new URL("..", import.meta.url))
+const { drizzle } = await import(pathToFileURL(realpathSync(`${root}/node_modules/drizzle-orm/d1.js`)).href)
+
+const sqlite = new DatabaseSync(":memory:")
+const migrationsDir = `${root}/server/databases/default/migrations`
+for (const entry of readdirSync(migrationsDir).sort()) {
+  const sqlPath = `${migrationsDir}/${entry}/migration.sql`
+  if (!existsSync(sqlPath)) continue
+  for (const stmt of readFileSync(sqlPath, "utf8").split("--> statement-breakpoint")) {
+    if (stmt.trim()) sqlite.exec(stmt.trim())
+  }
+}
+
+let active = 0
+let maxParallel = 0
+const resetTracking = () => {
+  active = 0
+  maxParallel = 0
+}
+const track = async (fn) => {
+  active++
+  if (active > maxParallel) maxParallel = active
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 4))
+    return fn()
+  } finally {
+    active--
+  }
+}
+
+function statement(sqlStr, bound = []) {
+  return {
+    bind: (...params) => statement(sqlStr, params),
+    raw: () => track(() => { const s = sqlite.prepare(sqlStr); s.setReturnArrays(true); return s.all(...bound) }),
+    all: () => track(() => ({ results: sqlite.prepare(sqlStr).all(...bound), success: true, meta: {} })),
+    first: () => track(() => sqlite.prepare(sqlStr).get(...bound) ?? null),
+    run: () => track(() => { sqlite.prepare(sqlStr).run(...bound); return { results: [], success: true, meta: {} } }),
+  }
+}
+
+const kvStore = new Map([
+  ["banks:ES", { at: Date.now(), banks: [{ name: "ING", country: "ES", logo: "https://cdn.example/ing.png", maxConsentDays: 90 }] }],
+  ["banks:DE", { at: Date.now(), banks: [{ name: "N26", country: "DE", logo: "https://cdn.example/n26.png", maxConsentDays: 90 }] }],
+  ["banks:FR", { at: Date.now(), banks: [{ name: "BNP", country: "FR", logo: "https://cdn.example/bnp.png", maxConsentDays: 90 }] }],
+])
+
+globalThis.__READ_CONCURRENCY_MOCK__ = {
+  db: drizzle({ prepare: (sqlStr) => statement(sqlStr) }),
+  kv: {
+    get: (key) => track(() => [null, kvStore.get(key) ?? null]),
+    set: async (key, value) => { kvStore.set(key, value); return [null] },
+    delete: async (key) => { kvStore.delete(key); return [null] },
+  },
+}
+
+const mocks = {
+  "vite-hub/database": "export const db = globalThis.__READ_CONCURRENCY_MOCK__.db; export const defineDatabase = (x) => x;",
+  "vite-hub/kv": "export const kv = globalThis.__READ_CONCURRENCY_MOCK__.kv;",
+  "vite-hub/cache": "export const defineCachedFunction = () => async (base) => ({ at: Date.now(), rates: { [base]: 1, EUR: 1 } });",
+  "vite-hub/env": "export const useServerEnv = () => ({ enableBanking: {}, finance: {}, coingecko: {} });",
+  "evlog": "export const log = { warn() {}, info() {}, error() {} };",
+}
+
+const aliases = registerHooks({
+  resolve(specifier, context, next) {
+    if (specifier in mocks) return { url: `data:text/javascript;base64,${Buffer.from(mocks[specifier]).toString("base64")}`, shortCircuit: true }
+    if (specifier === "../providers/types") return { url: `data:text/javascript;base64,${Buffer.from('export const USER_AGENT = "test";').toString("base64")}`, shortCircuit: true }
+    if (specifier === "@vitehub-finance/banking") return next(new URL("../packages/banking/src/index.ts", import.meta.url).href, context)
+    if (specifier === "@vitehub-finance/crypto") return next(new URL("../packages/crypto/src/index.ts", import.meta.url).href, context)
+    if (specifier.startsWith("#shared/")) return next(new URL(`../shared/${specifier.slice(8)}.ts`, import.meta.url).href, context)
+    if ((specifier.startsWith("./") || specifier.startsWith("../")) && !/\.\w+$/.test(specifier) && context.parentURL) {
+      const candidate = new URL(`${specifier}.ts`, context.parentURL)
+      if (existsSync(fileURLToPath(candidate))) return next(candidate.href, context)
+      const idx = new URL(`${specifier}/index.ts`, context.parentURL)
+      if (existsSync(fileURLToPath(idx))) return next(idx.href, context)
+    }
+    return next(specifier, context)
+  },
+})
+
+const { bankLogos } = await import("../server/utils/bank-logos.ts")
+const { balanceHistory } = await import("../server/utils/accounts.ts")
+const { listGoals } = await import("../server/utils/goals.ts")
+const { moneyFlow } = await import("../server/utils/flow.ts")
+const { listBudgets } = await import("../server/utils/budgets.ts")
+aliases.deregister()
+
+const now = Date.now()
+sqlite.prepare("INSERT INTO organization (id, name, slug, created_at) VALUES (?, ?, ?, ?)").run("hh", "Home", "home", now)
+sqlite.prepare("INSERT INTO user (id, name, email, email_verified, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)").run("u1", "Ada", "ada@example.com", now, now)
+sqlite.prepare("INSERT INTO household_settings (household_id, currency) VALUES (?, ?)").run("hh", "EUR")
+sqlite.prepare("INSERT INTO category (id, household_id, name, kind, icon, color) VALUES (?, ?, ?, ?, ?, ?)").run("cat-food", "hh", "Food", "expense", "i-lucide-utensils", "primary")
+sqlite.prepare("INSERT INTO financial_account (id, household_id, owner_id, name, institution, kind, currency, balance_minor, visibility, household_permission, include_in_net_worth, archived, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?)")
+  .run("acc-1", "hh", "u1", "Checking", "ING", "checking", "EUR", 250000, "household", "edit", now)
+sqlite.prepare("INSERT INTO balance_snapshot (account_id, date, balance_minor) VALUES (?, ?, ?)").run("acc-1", "2026-01-01", 200000)
+sqlite.prepare("INSERT INTO balance_snapshot (account_id, date, balance_minor) VALUES (?, ?, ?)").run("acc-1", "2026-02-05", 225000)
+sqlite.prepare("INSERT INTO \"transaction\" (id, household_id, account_id, dedupe_key, date, amount_minor, currency, description, category_id, status, excluded, hidden, created_at) VALUES (?, ?, ?, ?, ?, ?, 'EUR', ?, ?, 'booked', 0, 0, ?)")
+  .run("tx-1", "hh", "acc-1", "dk-1", "2026-02-05", -4500, "Groceries", "cat-food", now)
+sqlite.prepare("INSERT INTO budget (id, household_id, owner_id, category_id, amount_minor, created_at) VALUES (?, ?, NULL, ?, ?, ?)").run("b-1", "hh", "cat-food", 30000, now)
+sqlite.prepare("INSERT INTO budget_version (budget_id, effective_month, amount_minor, carry_enabled) VALUES (?, ?, ?, 0)").run("b-1", "2026-02", 30000)
+sqlite.prepare("INSERT INTO goal (id, household_id, owner_id, name, icon, target_minor, saved_minor, allocation_reviewed, account_id, created_at) VALUES (?, ?, NULL, ?, ?, ?, ?, 1, ?, ?)")
+  .run("g-1", "hh", "Reserve", "i-lucide-target", 100000, 50000, "acc-1", now)
+
+const who = { userId: "u1", householdId: "hh", role: "owner", via: "browser" }
+
+test("bankLogos fetches distinct country caches concurrently", async () => {
+  resetTracking()
+  const lookup = await bankLogos([
+    { institution: "ING", country: "ES" },
+    { institution: "N26", country: "DE" },
+    { institution: "BNP", country: "FR" },
+  ])
+  assert.equal(maxParallel, 3)
+  assert.equal(lookup({ institution: "ING", country: "ES" }), "https://cdn.example/ing.png")
+  assert.equal(lookup({ institution: "N26", country: "DE" }), "https://cdn.example/n26.png")
+  assert.equal(lookup({ institution: "BNP", country: "FR" }), "https://cdn.example/bnp.png")
+})
+
+test("balanceHistory runs window and baseline queries concurrently and carries prior balance forward", async () => {
+  resetTracking()
+  const series = await balanceHistory(["acc-1"], "2026-02-01", "2026-02-06")
+  assert.equal(maxParallel, 2)
+  const days = series.get("acc-1")
+  assert.equal(days?.[0]?.value, 200000)
+  assert.equal(days?.[4]?.value, 225000)
+  assert.equal(days?.[5]?.value, 225000)
+})
+
+test("listGoals, moneyFlow, and listBudgets fan out independent database reads in parallel", async () => {
+  resetTracking()
+  const goals = await listGoals(who)
+  assert.equal(maxParallel, 3)
+  assert.equal(goals.length, 1)
+  assert.equal(goals[0]?.progressMinor, 50000)
+
+  resetTracking()
+  const flow = await moneyFlow(who, "household", "2026-02")
+  assert.equal(maxParallel, 2)
+  assert.equal(flow.currency, "EUR")
+  assert.equal(flow.outMinor, 4500)
+
+  resetTracking()
+  const budgets = await listBudgets(who, "household", "2026-02")
+  assert.ok(maxParallel >= 4)
+  assert.equal(budgets.items.length, 1)
+  assert.equal(budgets.items[0]?.spentMinor, 4500)
+})

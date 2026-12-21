@@ -34,15 +34,17 @@ function monthsUntil(today: string, targetDate: string) {
 }
 
 export async function listGoals(who: Member): Promise<Goal[]> {
-  const { convert } = await baseCurrency(who)
-  const accounts = await selectAccounts(who, "household")
+  const [{ convert }, accounts, rows] = await Promise.all([
+    baseCurrency(who),
+    selectAccounts(who, "household"),
+    db.select().from(goal).where(mine(who)).orderBy(goal.createdAt, goal.id),
+  ])
   const access = new Map(accounts.map(({ account }) => [account.id, account]))
   const audienceMatches = (row: GoalRow) => {
     const account = row.accountId ? access.get(row.accountId) : undefined
     return !!account && (row.ownerId ? account.visibility === "private" && account.ownerId === row.ownerId : account.visibility === "household")
   }
   const balances = new Map(accounts.map(({ account }) => [account.id, Math.max(0, convert(account.balanceMinor, account.currency))]))
-  const rows = await db.select().from(goal).where(mine(who)).orderBy(goal.createdAt, goal.id)
   // Account-backed allocations have the same audience as their account. Legacy links need explicit review first.
   const accepted = rows.filter(row => row.accountId && row.allocationReviewed && !row.completedAt && audienceMatches(row))
   const funded = new Map<string, number>()

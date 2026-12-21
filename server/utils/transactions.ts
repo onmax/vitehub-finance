@@ -72,14 +72,18 @@ type Joined = Awaited<ReturnType<typeof selectVisible>>[number]
 async function transferPartners(who: Pick<Member, "userId" | "householdId">, rows: Joined[]) {
   const ids = [...new Set(rows.map((row) => row.row.transferId).filter((id): id is string => !!id))]
   const partners = new Map<string, Array<{ id: string; accountName: string }>>()
-  for (let index = 0; index < ids.length; index += 90) {
-    const found = await db
-      .select({ id: transaction.id, transferId: transaction.transferId, accountName: financialAccount.name })
-      .from(transaction)
-      .innerJoin(financialAccount, eq(financialAccount.id, transaction.accountId))
-      .where(and(visibleTransactions(who, "household"), inArray(transaction.transferId, ids.slice(index, index + 90))))
-    for (const row of found) partners.set(row.transferId!, [...(partners.get(row.transferId!) ?? []), row])
-  }
+  const chunks: string[][] = []
+  for (let index = 0; index < ids.length; index += 90) chunks.push(ids.slice(index, index + 90))
+  const batches = await Promise.all(
+    chunks.map((chunk) =>
+      db
+        .select({ id: transaction.id, transferId: transaction.transferId, accountName: financialAccount.name })
+        .from(transaction)
+        .innerJoin(financialAccount, eq(financialAccount.id, transaction.accountId))
+        .where(and(visibleTransactions(who, "household"), inArray(transaction.transferId, chunk))),
+    ),
+  )
+  for (const found of batches) for (const row of found) partners.set(row.transferId!, [...(partners.get(row.transferId!) ?? []), row])
   return (row: Joined) => {
     const other = row.row.transferId ? partners.get(row.row.transferId)?.find((entry) => entry.id !== row.row.id) : undefined
     return other?.accountName ?? null
@@ -167,21 +171,23 @@ export async function searchTransactions(
     ? or(lt(transaction.date, cursor.date), and(eq(transaction.date, cursor.date), lt(transaction.id, cursor.id)))
     : undefined
   const shown = filters.hideExcluded ? eq(transaction.excluded, false) : undefined
-  const rows = await selectVisible(who, scope, and(...conditions, shown, after))
+  const rowsPromise = selectVisible(who, scope, and(...conditions, shown, after))
     .orderBy(desc(transaction.date), desc(transaction.id))
     .limit(limit + 1)
+  const totalsPromise =
+    options.totals !== false
+      ? Promise.all([baseCurrency(who), sumMatchRows(who, scope, and(...conditions))]).then(([{ convert }, matchRows]) => {
+          const sums = sumMatchesFromRows(matchRows, convert)
+          return filters.hideExcluded ? { ...sums, count: sums.count - sums.excluded } : { ...sums, excluded: 0 }
+        })
+      : Promise.resolve({ inMinor: 0, outMinor: 0, count: 0, excluded: 0 })
+
+  const [rows, totals] = await Promise.all([rowsPromise, totalsPromise])
   const page = rows.slice(0, limit)
   const last = page.at(-1)
   const nextCursor = rows.length > limit && last ? encodeCursor({ date: last.row.date, id: last.row.id }) : null
 
-  let totals = { inMinor: 0, outMinor: 0, count: 0, excluded: 0 }
-  if (options.totals !== false) {
-    const { convert } = await baseCurrency(who)
-    const sums = await sumMatches(who, scope, and(...conditions), convert)
-    totals = filters.hideExcluded ? { ...sums, count: sums.count - sums.excluded } : { ...sums, excluded: 0 }
-  }
-  const partner = await transferPartners(who, page)
-  const linked = await visibleReimbursements(who, page)
+  const [partner, linked] = await Promise.all([transferPartners(who, page), visibleReimbursements(who, page)])
   return { items: page.map((row) => toTransaction(row, who, partner(row), linked.get(row.row.id) ?? null)), nextCursor, totals }
 }
 
@@ -189,8 +195,8 @@ export async function searchTransactions(
  * In and out (positive) over the matches, without excluded rows; `count` counts every match the caller may see, and
  * `excluded` the excluded ones among them.
  */
-async function sumMatches(who: Member, scope: Scope, where: SQL | undefined, convert: Converter) {
-  const rows = await db
+function sumMatchRows(who: Member, scope: Scope, where: SQL | undefined) {
+  return db
     .select({
       currency: transaction.currency,
       inMinor: sql<number>`coalesce(sum(case when ${transaction.excluded} = 0 and ${transaction.amountMinor} > 0 then ${transaction.amountMinor} else 0 end), 0)`,
@@ -202,6 +208,9 @@ async function sumMatches(who: Member, scope: Scope, where: SQL | undefined, con
     .innerJoin(financialAccount, eq(financialAccount.id, transaction.accountId))
     .where(and(visibleTransactions(who, scope), where))
     .groupBy(transaction.currency)
+}
+
+function sumMatchesFromRows(rows: Awaited<ReturnType<typeof sumMatchRows>>, convert: Converter) {
   return rows.reduce(
     (sum, row) => ({
       inMinor: sum.inMinor + convert(Number(row.inMinor), row.currency),
@@ -216,9 +225,8 @@ async function sumMatches(who: Member, scope: Scope, where: SQL | undefined, con
 export async function getTransaction(who: Member, id: string, scope: Scope = "household") {
   const [row] = await selectVisible(who, scope, eq(transaction.id, id)).limit(1)
   if (!row) return null
-  const result = toTransaction(row, who, (await transferPartners(who, [row]))(row))
-  result.review.reimbursementOf = (await visibleReimbursements(who, [row])).get(id) ?? null
-  return result
+  const [partner, linked] = await Promise.all([transferPartners(who, [row]), visibleReimbursements(who, [row])])
+  return toTransaction(row, who, partner(row), linked.get(id) ?? null)
 }
 
 function activityWrite(who: Member, transactionId: string, action: "edited" | "undone", agent?: Agent) {
@@ -557,9 +565,10 @@ async function linkedRefunds(who: Member, original: Joined) {
 async function visibleReimbursements(who: Member, rows: Joined[]) {
   const ids = [...new Set(rows.flatMap((row) => row.review?.reimbursementOf ? [row.review.reimbursementOf] : []))]
   const originals = new Map<string, Joined>()
-  for (let index = 0; index < ids.length; index += 90) {
-    for (const row of await selectVisible(who, "household", inArray(transaction.id, ids.slice(index, index + 90)))) originals.set(row.row.id, row)
-  }
+  const chunks: string[][] = []
+  for (let index = 0; index < ids.length; index += 90) chunks.push(ids.slice(index, index + 90))
+  const batches = await Promise.all(chunks.map((chunk) => selectVisible(who, "household", inArray(transaction.id, chunk))))
+  for (const found of batches) for (const row of found) originals.set(row.row.id, row)
   const links = new Map<string, string>()
   for (const refund of rows) {
     const original = refund.review?.reimbursementOf ? originals.get(refund.review.reimbursementOf) : undefined

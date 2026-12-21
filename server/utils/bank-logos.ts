@@ -8,9 +8,11 @@ import type { Institution } from "@vitehub-finance/banking"
  */
 export async function bankLogos(banks: Array<{ institution: string | null; country: string | null }>) {
   const logos = new Map<string, string>()
-  const countries = new Set(banks.flatMap((bank) => (bank.institution && bank.country ? [bank.country] : [])))
-  for (const country of countries) {
-    const [, cached] = await kv.get<{ at: number; banks: Institution[] }>(`banks:${country}`)
+  const countries = [...new Set(banks.flatMap((bank) => (bank.institution && bank.country ? [bank.country] : [])))]
+  const entries = await Promise.all(
+    countries.map(async (country) => [country, (await kv.get<{ at: number; banks: Institution[] }>(`banks:${country}`))[1]] as const),
+  )
+  for (const [country, cached] of entries) {
     for (const bank of cached?.banks ?? []) if (bank.logo?.startsWith("https://")) logos.set(`${country}:${bank.name}`, bank.logo)
   }
   return (bank: { institution: string | null; country: string | null }) =>

@@ -29,9 +29,49 @@ const liquid = and(
  * `visibleTransactions`: another member's private accounts and hidden transactions never shape it.
  */
 export async function forecast(who: Member, scope: Scope, months: number): Promise<PlanningForecast> {
-  const { currency, convert } = await baseCurrency(who)
   const today = todayIso()
-  const rows = (await selectAccounts(who, scope, liquid)).filter(row => row.provider !== "stripe")
+  // The actual balance for about half as long as the forecast looks ahead, at least 45 days and at most 180.
+  const historyDays = Math.min(180, Math.max(45, Math.round((months * 30.4) / 2)))
+  const basePromise = baseCurrency(who)
+  const rowsPromise = selectAccounts(who, scope, liquid).then((all) => all.filter((row) => row.provider !== "stripe"))
+  const [
+    { currency, convert },
+    rows,
+    categoryRows,
+    [oldest],
+    connections,
+    goals,
+    budgets,
+    recurringRows,
+    fx,
+    transactions,
+    balances,
+  ] = await Promise.all([
+    basePromise,
+    rowsPromise,
+    db.select({ id: category.id, kind: category.kind }).from(category).where(eq(category.householdId, who.householdId)),
+    db
+      .select({ date: min(transaction.date) })
+      .from(transaction)
+      .innerJoin(financialAccount, eq(financialAccount.id, transaction.accountId))
+      .where(and(visibleTransactions(who, scope), liquid)),
+    db.select({ id: connection.id, lastSyncedAt: connection.lastSyncedAt }).from(connection).where(eq(connection.householdId, who.householdId)),
+    listGoals(who),
+    listBudgets(who, scope),
+    basePromise.then(({ convert }) => listRecurringRows(who, scope, convert)),
+    basePromise.then(({ currency }) => ratesWithTime(currency)),
+    rowsPromise.then((filtered) =>
+      filtered.length ? flowRows(who, { scope, from: addDays(today, -WINDOW_DAYS), to: today, accounts: liquid, includeTransfers: true }) : [],
+    ),
+    rowsPromise.then((filtered) =>
+      balanceHistory(
+        filtered.map((row) => row.account.id),
+        addDays(today, -historyDays),
+        addDays(today, -1),
+      ),
+    ),
+  ])
+
   const accounts: CoreAccount[] = rows.map((row) => ({
     id: row.account.id,
     name: row.account.name,
@@ -41,13 +81,8 @@ export async function forecast(who: Member, scope: Scope, months: number): Promi
   }))
   const accountIds = new Set(accounts.map((account) => account.id))
 
-  const kinds = new Map(
-    (await db.select({ id: category.id, kind: category.kind }).from(category).where(eq(category.householdId, who.householdId))).map((row) => [
-      row.id,
-      row.kind,
-    ]),
-  )
-  const series = (await listRecurringRows(who, scope, convert))
+  const kinds = new Map(categoryRows.map((row) => [row.id, row.kind]))
+  const series = recurringRows
     .filter((row) => row.status !== "dismissed" && accountIds.has(row.accountId))
     .map((row) => ({
       id: row.id,
@@ -64,16 +99,6 @@ export async function forecast(who: Member, scope: Scope, months: number): Promi
       status: row.status as "detected" | "confirmed",
     }))
 
-  const transactions = accountIds.size ? await flowRows(who, { scope, from: addDays(today, -WINDOW_DAYS), to: today, accounts: liquid, includeTransfers: true }) : []
-  const [oldest] = await db
-    .select({ date: min(transaction.date) })
-    .from(transaction)
-    .innerJoin(financialAccount, eq(financialAccount.id, transaction.accountId))
-    .where(and(visibleTransactions(who, scope), liquid))
-
-  // The actual balance for about half as long as the forecast looks ahead, at least 45 days and at most 180.
-  const historyDays = Math.min(180, Math.max(45, Math.round((months * 30.4) / 2)))
-  const balances = await balanceHistory([...accountIds], addDays(today, -historyDays), addDays(today, -1))
   const history = combineHistory(
     rows.map((row) => ({
       currentMinor: convert(row.account.balanceMinor, row.account.currency),
@@ -83,11 +108,6 @@ export async function forecast(who: Member, scope: Scope, months: number): Promi
       })),
     })),
   )
-
-  const [goals, budgets, fx, connections] = await Promise.all([
-    listGoals(who), listBudgets(who, scope), ratesWithTime(currency),
-    db.select({ id: connection.id, lastSyncedAt: connection.lastSyncedAt }).from(connection).where(eq(connection.householdId, who.householdId)),
-  ])
   const syncTimes = new Map(connections.map(item => [item.id, item.lastSyncedAt]))
   // A personal and household budget for the same category overlap. Use the larger allocation.
   const categoryBudgets = new Map<string, number>()

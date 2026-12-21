@@ -131,7 +131,14 @@ export async function listRecurringRows(who: Member, scope: Scope, convert: Conv
 }
 
 export async function recurringOverview(who: Member, scope: Scope): Promise<RecurringResponse> {
-  const { currency, convert } = await baseCurrency(who)
+  const [{ currency, convert }, [subscriptions]] = await Promise.all([
+    baseCurrency(who),
+    db
+      .select({ id: category.id })
+      .from(category)
+      .where(and(eq(category.householdId, who.householdId), sql`lower(${category.name}) in ('subscriptions', 'suscripciones', 'abonnements', 'abos', 'subscrições')`))
+      .limit(1),
+  ])
   const rows = await listRecurringRows(who, scope, convert)
   const active = rows.filter((row) => row.status !== "dismissed")
   const totals = { monthlyOutMinor: 0, yearlyOutMinor: 0, monthlyInMinor: 0 }
@@ -141,11 +148,6 @@ export async function recurringOverview(who: Member, scope: Scope): Promise<Recu
       totals.yearlyOutMinor += convert(-row.amountMinor * PER_YEAR[row.cadence], row.currency)
     } else totals.monthlyInMinor += row.monthlyMinor
   }
-  const [subscriptions] = await db
-    .select({ id: category.id })
-    .from(category)
-    .where(and(eq(category.householdId, who.householdId), sql`lower(${category.name}) in ('subscriptions', 'suscripciones', 'abonnements', 'abos', 'subscrições')`))
-    .limit(1)
   const insights = findInsights(rows, {
     currency,
     convert,

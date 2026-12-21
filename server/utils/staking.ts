@@ -49,12 +49,15 @@ export async function saveStaking(accountId: string, ledger: StakingLedger) {
  * restakes (`restake:<digest>`) and moves into and out of staking have no transaction, so they always stay.
  */
 async function visibleEvents(who: Pick<Member, "userId">, account: { id: string; ownerId: string }) {
-  const rows = await db.select().from(stakingEvent).where(eq(stakingEvent.accountId, account.id)).orderBy(asc(stakingEvent.at))
-  if (who.userId === account.ownerId) return rows
-  const hidden = await db
-    .select({ hash: transaction.externalId })
-    .from(transaction)
-    .where(and(eq(transaction.accountId, account.id), eq(transaction.hidden, true), isNotNull(transaction.externalId)))
+  const eventsQuery = db.select().from(stakingEvent).where(eq(stakingEvent.accountId, account.id)).orderBy(asc(stakingEvent.at))
+  if (who.userId === account.ownerId) return eventsQuery
+  const [rows, hidden] = await Promise.all([
+    eventsQuery,
+    db
+      .select({ hash: transaction.externalId })
+      .from(transaction)
+      .where(and(eq(transaction.accountId, account.id), eq(transaction.hidden, true), isNotNull(transaction.externalId))),
+  ])
   const hashes = new Set(hidden.map((row) => row.hash))
   const hashOf = (id: string) => (id.includes(":") ? id.slice(0, id.lastIndexOf(":")) : id)
   return rows.filter((row) => row.id.startsWith("restake:") || !hashes.has(hashOf(row.id)))
@@ -73,7 +76,7 @@ export async function stakingView(
 ): Promise<StakingView | null> {
   const [position] = await db.select().from(stakingPosition).where(eq(stakingPosition.accountId, account.id)).limit(1)
   if (!position) return null
-  const rows = await visibleEvents(who, account)
+  const [rows, priceMap] = await Promise.all([visibleEvents(who, account), quotes([position.symbol], currency)])
   const ledger: StakingLedger = {
     asset: { chain: position.chain, symbol: position.symbol, decimals: position.decimals },
     address: "",
@@ -93,7 +96,7 @@ export async function stakingView(
   }
   const summary = summarizeStaking(ledger)
   const coins = (atoms: bigint) => formatUnits(atoms, position.decimals)
-  const price = (await quotes([position.symbol], currency))[position.symbol.toUpperCase()] ?? null
+  const price = priceMap[position.symbol.toUpperCase()] ?? null
   const scale = 10 ** currencyDigits(currency)
   // Coins times today's price, in minor units. Display only: the exact amounts stay the strings above.
   const value = (atoms: bigint) => (price === null ? null : Math.round(Number(coins(atoms)) * price * scale))
