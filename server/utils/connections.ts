@@ -193,17 +193,19 @@ async function lastErrorFor(who: Pick<Member, "userId">, row: Pick<ConnectionRow
  */
 export async function listConnections(who: Member, options: { scope?: Scope; onlyId?: string } = {}): Promise<ConnectionSummary[]> {
   const { scope = "household", onlyId } = options
-  const rows = await db
-    .select({ connection, ownerName: users.name })
-    .from(connection)
-    .innerJoin(users, eq(users.id, connection.ownerId))
-    .where(and(eq(connection.householdId, who.householdId), onlyId ? eq(connection.id, onlyId) : undefined))
-    .orderBy(desc(connection.createdAt))
-  const accounts = await db
-    .select({ id: financialAccount.id, name: financialAccount.name, connectionId: financialAccount.connectionId, ownerId: financialAccount.ownerId, visibility: financialAccount.visibility })
-    .from(financialAccount)
-    .where(and(eq(financialAccount.householdId, who.householdId), isNotNull(financialAccount.connectionId)))
-    .orderBy(asc(financialAccount.name))
+  const [rows, accounts] = await Promise.all([
+    db
+      .select({ connection, ownerName: users.name })
+      .from(connection)
+      .innerJoin(users, eq(users.id, connection.ownerId))
+      .where(and(eq(connection.householdId, who.householdId), onlyId ? eq(connection.id, onlyId) : undefined))
+      .orderBy(desc(connection.createdAt)),
+    db
+      .select({ id: financialAccount.id, name: financialAccount.name, connectionId: financialAccount.connectionId, ownerId: financialAccount.ownerId, visibility: financialAccount.visibility })
+      .from(financialAccount)
+      .where(and(eq(financialAccount.householdId, who.householdId), isNotNull(financialAccount.connectionId)))
+      .orderBy(asc(financialAccount.name)),
+  ])
   const visible = new Map<string, Array<{ id: string; name: string }>>()
   const shared = new Set<string>()
   for (const account of accounts) {
@@ -212,8 +214,8 @@ export async function listConnections(who: Member, options: { scope?: Scope; onl
     if (account.ownerId === who.userId || account.visibility === "household")
       visible.set(account.connectionId, [...(visible.get(account.connectionId) ?? []), { id: account.id, name: account.name }])
   }
-  const logoOf = await bankLogos(rows.map(({ connection: row }) => row))
   const listed = rows.filter(({ connection: row }) => row.ownerId === who.userId || (scope === "household" && shared.has(row.id)))
+  const logoOf = await bankLogos(listed.filter(({ connection: row }) => row.provider === "enable_banking").map(({ connection: row }) => row))
   return Promise.all(listed.map(({ connection: row, ownerName }) => toConnectionSummary(who, row, ownerName, visible.get(row.id) ?? [], logoOf)))
 }
 

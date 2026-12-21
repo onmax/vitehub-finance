@@ -22,8 +22,11 @@ import { needsAttention } from "./overview"
 import { recurringOverview } from "./recurring"
 
 export async function alertSettings(who: Member): Promise<AlertSettings> {
-  const [row] = await db.select({ settings: alertPreference.settings }).from(alertPreference).where(eq(alertPreference.userId, who.userId)).limit(1)
-  return mergeAlertSettings(row?.settings, await householdCurrency(who.householdId))
+  const [[row], currency] = await Promise.all([
+    db.select({ settings: alertPreference.settings }).from(alertPreference).where(eq(alertPreference.userId, who.userId)).limit(1),
+    householdCurrency(who.householdId),
+  ])
+  return mergeAlertSettings(row?.settings, currency)
 }
 
 export async function saveAlertSettings(who: Member, settings: Omit<AlertSettings, "currency">) {
@@ -39,8 +42,11 @@ export async function saveAlertSettings(who: Member, settings: Omit<AlertSetting
  * are shared with them and their own, never another member's private account or hidden transaction.
  */
 export async function listAlerts(who: Member): Promise<AlertsResponse> {
-  const settings = await alertSettings(who)
-  const { currency, convert } = await baseCurrency(who)
+  const [[pref], { currency, convert }] = await Promise.all([
+    db.select({ settings: alertPreference.settings }).from(alertPreference).where(eq(alertPreference.userId, who.userId)).limit(1),
+    baseCurrency(who),
+  ])
+  const settings = mergeAlertSettings(pref?.settings, currency)
   const today = todayIso()
   const month = monthOf(today)
   const [connections, budgets, ahead, recurring, payments, dismissed] = await Promise.all([

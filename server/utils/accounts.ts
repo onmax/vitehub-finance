@@ -97,62 +97,80 @@ export async function listAccounts(
   who: Pick<Member, "userId" | "householdId">,
   options: { scope?: Scope; archived?: boolean } = {},
 ): Promise<AccountSummary[]> {
-  const { convert } = await baseCurrency(who)
-  const rows = await selectAccounts(who, options.scope ?? "household", options.archived ? undefined : eq(financialAccount.archived, false))
+  const [{ convert }, rows] = await Promise.all([
+    baseCurrency(who),
+    selectAccounts(who, options.scope ?? "household", options.archived ? undefined : eq(financialAccount.archived, false)),
+  ])
   const logoOf = await accountLogos(rows)
   return rows.map((row) => toSummary(row, who, convert, logoOf)).sort(sortAccounts)
 }
 
 /** One visible account as a summary, or null (callers answer 404). */
 export async function accountSummary(who: Pick<Member, "userId" | "householdId">, accountId: string) {
-  const { convert } = await baseCurrency(who)
-  const [row] = await selectAccounts(who, "household", eq(financialAccount.id, accountId)).limit(1)
+  const [{ convert }, [row]] = await Promise.all([
+    baseCurrency(who),
+    selectAccounts(who, "household", eq(financialAccount.id, accountId)).limit(1),
+  ])
   return row ? toSummary(row, who, convert, await accountLogos([row])) : null
 }
 
 /** Daily balances per account from `from` to `to`, carrying the last value over days without a snapshot. */
 export async function balanceHistory(accountIds: string[], from: string, to = todayIso()) {
   const series = new Map<string, Array<{ date: string; value: number | null }>>()
-  for (let index = 0; index < accountIds.length; index += 50) {
-    const ids = accountIds.slice(index, index + 50)
-    const inWindow = await db
-      .select({ accountId: balanceSnapshot.accountId, date: balanceSnapshot.date, balanceMinor: balanceSnapshot.balanceMinor })
-      .from(balanceSnapshot)
-      .where(and(inArray(balanceSnapshot.accountId, ids), gte(balanceSnapshot.date, from)))
-      .orderBy(asc(balanceSnapshot.date))
-    // SQLite returns the other columns of the row that holds max(date): each account's last balance before the window.
-    const before = await db
-      .select({ accountId: balanceSnapshot.accountId, balanceMinor: balanceSnapshot.balanceMinor, date: sql<string>`max(${balanceSnapshot.date})` })
-      .from(balanceSnapshot)
-      .where(and(inArray(balanceSnapshot.accountId, ids), lt(balanceSnapshot.date, from)))
-      .groupBy(balanceSnapshot.accountId)
+  const chunks: string[][] = []
+  for (let index = 0; index < accountIds.length; index += 50) chunks.push(accountIds.slice(index, index + 50))
+  const loaded = await Promise.all(
+    chunks.map(async (ids) => {
+      const [inWindow, before] = await Promise.all([
+        db
+          .select({ accountId: balanceSnapshot.accountId, date: balanceSnapshot.date, balanceMinor: balanceSnapshot.balanceMinor })
+          .from(balanceSnapshot)
+          .where(and(inArray(balanceSnapshot.accountId, ids), gte(balanceSnapshot.date, from)))
+          .orderBy(asc(balanceSnapshot.date)),
+        // SQLite returns the other columns of the row that holds max(date): each account's last balance before the window.
+        db
+          .select({ accountId: balanceSnapshot.accountId, balanceMinor: balanceSnapshot.balanceMinor, date: sql<string>`max(${balanceSnapshot.date})` })
+          .from(balanceSnapshot)
+          .where(and(inArray(balanceSnapshot.accountId, ids), lt(balanceSnapshot.date, from)))
+          .groupBy(balanceSnapshot.accountId),
+      ])
+      return { ids, inWindow, before }
+    }),
+  )
+  for (const { ids, inWindow, before } of loaded) {
+    const byAccount = new Map<string, typeof inWindow>()
+    for (const row of inWindow) {
+      const list = byAccount.get(row.accountId)
+      if (list) list.push(row)
+      else byAccount.set(row.accountId, [row])
+    }
     const initial = new Map(before.map((row) => [row.accountId, row.balanceMinor]))
-    for (const id of ids)
-      series.set(
-        id,
-        carryForward(
-          inWindow.filter((row) => row.accountId === id),
-          from,
-          to,
-          initial.get(id) ?? null,
-        ),
-      )
+    for (const id of ids) series.set(id, carryForward(byAccount.get(id) ?? [], from, to, initial.get(id) ?? null))
   }
   return series
 }
 
 export async function accountDetail(who: Pick<Member, "userId" | "householdId">, accountId: string): Promise<AccountDetail | null> {
-  const summary = await accountSummary(who, accountId)
-  if (!summary) return null
-  const holdings = await db
-    .select({ symbol: holding.symbol, name: holding.name, quantity: holding.quantity, priceMinor: holding.priceMinor, valueMinor: holding.valueMinor })
-    .from(holding)
-    .where(eq(holding.accountId, accountId))
-  holdings.sort((a, b) => b.valueMinor - a.valueMinor)
+  const [{ convert }, [row]] = await Promise.all([
+    baseCurrency(who),
+    selectAccounts(who, "household", eq(financialAccount.id, accountId)).limit(1),
+  ])
+  if (!row) return null
   const today = todayIso()
-  const days = (await balanceHistory([accountId], addDays(today, -179), today)).get(accountId) ?? []
+  const [logoOf, holdings, historyMap, staking] = await Promise.all([
+    accountLogos([row]),
+    db
+      .select({ symbol: holding.symbol, name: holding.name, quantity: holding.quantity, priceMinor: holding.priceMinor, valueMinor: holding.valueMinor })
+      .from(holding)
+      .where(eq(holding.accountId, accountId)),
+    balanceHistory([accountId], addDays(today, -179), today),
+    stakingView(who, row.account, row.account.currency),
+  ])
+  const summary = toSummary(row, who, convert, logoOf)
+  holdings.sort((a, b) => b.valueMinor - a.valueMinor)
+  const days = historyMap.get(accountId) ?? []
   const history = days.flatMap((day) => (day.value === null ? [] : [{ date: day.date, balanceMinor: day.value }]))
   // An account without snapshots still shows today's balance.
   if (!history.length) history.push({ date: today, balanceMinor: summary.balanceMinor })
-  return { ...summary, holdings, history, staking: await stakingView(who, summary, summary.currency) }
+  return { ...summary, holdings, history, staking }
 }

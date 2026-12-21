@@ -122,8 +122,8 @@ export async function quotes(symbols: string[], currency: string): Promise<Recor
   const coins = unique.filter((symbol) => !isFiat(symbol))
   const stale: Record<string, number | null> = {}
   const missing: string[] = []
-  for (const symbol of coins) {
-    const [, cached] = await kv.get<Cached>(`price:${currency}:${symbol}`)
+  const cachedCoins = await Promise.all(coins.map(async (symbol) => [symbol, (await kv.get<Cached>(`price:${currency}:${symbol}`))[1]] as const))
+  for (const [symbol, cached] of cachedCoins) {
     if (cached && Date.now() - cached.at < TTL) out[symbol] = cached.price
     else {
       if (cached) stale[symbol] = cached.price
@@ -133,22 +133,29 @@ export async function quotes(symbols: string[], currency: string): Promise<Recor
   const missingMetals = missing.filter((symbol) => symbol in METALS)
   const missingCoins = missing.filter((symbol) => !(symbol in METALS))
   if (missing.length) {
-    const metal = missingMetals.length ? await metals(missingMetals, currency) : {}
-    const fresh = missingCoins.length ? await coingecko(missingCoins, currency) : {}
+    const [metal, fresh] = await Promise.all([
+      missingMetals.length ? metals(missingMetals, currency) : Promise.resolve<Record<string, number | null>>({}),
+      missingCoins.length ? coingecko(missingCoins, currency) : Promise.resolve<Record<string, number | null>>({}),
+    ])
     const unanswered = missingCoins.filter((symbol) => fresh?.[symbol] == null)
     const fallback = unanswered.length ? await kraken(unanswered, currency) : {}
+    const writes: Promise<void>[] = []
     for (const symbol of missing) {
       const answered = symbol in METALS ? metal : fresh
       const price = answered?.[symbol] ?? fallback[symbol] ?? null
       if (price !== null || answered) {
         out[symbol] = price
-        const [cacheError] = await kv.set(`price:${currency}:${symbol}`, { at: Date.now(), price } satisfies Cached)
-        if (cacheError) console.warn("[finance] Couldn't cache a price.", cacheError.code)
+        writes.push(
+          kv.set(`price:${currency}:${symbol}`, { at: Date.now(), price } satisfies Cached).then(([cacheError]) => {
+            if (cacheError) console.warn("[finance] Couldn't cache a price.", cacheError.code)
+          }),
+        )
       } else {
         // An old price beats none while both sources are down.
         out[symbol] = stale[symbol] ?? null
       }
     }
+    await Promise.all(writes)
   }
   return out
 }
@@ -226,9 +233,10 @@ async function dailyPrices(symbol: string, currency: string): Promise<Record<str
 
 /** Each coin's year of daily prices in `currency`, sorted days included; null for a coin without history. */
 async function priceHistories(symbols: string[], currency: string) {
+  const unique = [...new Set(symbols.map((entry) => entry.toUpperCase()))]
+  const loaded = await Promise.all(unique.map(async (symbol) => [symbol, await dailyPrices(symbol, currency)] as const))
   const history = new Map<string, { prices: Record<string, number>; days: string[] } | null>()
-  for (const symbol of new Set(symbols.map((entry) => entry.toUpperCase()))) {
-    const prices = await dailyPrices(symbol, currency)
+  for (const [symbol, prices] of loaded) {
     history.set(symbol, prices && Object.keys(prices).length ? { prices, days: Object.keys(prices).sort() } : null)
   }
   return history
