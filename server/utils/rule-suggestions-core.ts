@@ -1,7 +1,7 @@
 // Rules worth adding, found in a household's own transactions, and what "apply to similar" matches on. Pure (no
 // database); server/api/rules/suggestions.get.ts loads the rows and rules it reads.
 import type { RuleSuggestion } from "../../shared/api"
-import { ruleActions, startsWord, type Rule } from "../providers/dedupe"
+import { compileRules, isWordChar, ruleActionsFromHaystack, startsWord, type Rule } from "../providers/dedupe"
 import { normalizedWords } from "./recurring-core"
 
 /**
@@ -59,18 +59,27 @@ const MAX_SUGGESTIONS = 8
 
 const plain = (text: string) => text.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase()
 
+function compilePeople(people: string[]) {
+  const compiled: Array<{ first: string; rest: string[] }> = []
+  for (const person of people) {
+    const parts = plain(person)
+      .split(/\s+/)
+      .filter((part) => part.length >= 3)
+    const [first, ...rest] = parts
+    if (first !== undefined) compiled.push({ first, rest })
+  }
+  return compiled
+}
+
 /**
  * Whether `match` names one of `people` (the household's members): their first name and another word of their name (or
  * the first name alone, for a one-word name). Money between members isn't a payee to file; a relative who shares their
  * surnames is.
  */
-function namesSomeone(match: string, people: string[]) {
+function namesSomeone(match: string, people: Array<{ first: string; rest: string[] }>) {
+  if (!people.length) return false
   const words = new Set(plain(match).split(/[^\p{L}\p{N}]+/u))
-  return people.some((person) => {
-    const parts = plain(person).split(/\s+/).filter((part) => part.length >= 3)
-    const [first, ...rest] = parts
-    return first !== undefined && words.has(first) && (!rest.length || rest.some((part) => words.has(part)))
-  })
+  return people.some(({ first, rest }) => words.has(first) && (!rest.length || rest.some((part) => words.has(part))))
 }
 
 const haystack = (row: Pick<SuggestionRow, "description" | "counterparty">) => `${row.description.toLowerCase()}\n${(row.counterparty ?? "").toLowerCase()}`
@@ -94,15 +103,47 @@ function top(values: string[]) {
  */
 export function suggestRules(rows: SuggestionRow[], rules: Rule[], dismissed: Set<string>, people: string[] = []): RuleSuggestion[] {
   const texts = rows.map(haystack)
-  const matching = (match: string) => rows.filter((_, index) => startsWord(texts[index]!, match))
+  const compiledRules = compileRules(rules)
+  const compiledPeople = compilePeople(people)
+  const actionsCache: Array<{ categoryId: string | null; exclude: boolean } | undefined> = Array(rows.length)
+  const actionsFor = (index: number) => (actionsCache[index] ??= ruleActionsFromHaystack(compiledRules, texts[index]!))
+
+  // Index every 3-char prefix that begins at a word start so each phrase/payee only inspects matching rows.
+  const prefixIndex = new Map<string, number[]>()
+  for (let i = 0; i < texts.length; i++) {
+    const text = texts[i]!
+    for (let pos = 0; pos + 3 <= text.length; pos++) {
+      if (pos !== 0 && isWordChar(text[pos - 1]!)) continue
+      const prefix = text.slice(pos, pos + 3)
+      let list = prefixIndex.get(prefix)
+      if (!list) {
+        list = []
+        prefixIndex.set(prefix, list)
+      }
+      if (list[list.length - 1] !== i) list.push(i)
+    }
+  }
+
+  const matchingIndices = (match: string) => {
+    const out: number[] = []
+    if (match.length >= 3) {
+      const candidates = prefixIndex.get(match.slice(0, 3))
+      if (!candidates) return out
+      for (const index of candidates) if (startsWord(texts[index]!, match)) out.push(index)
+      return out
+    }
+    for (let index = 0; index < texts.length; index++) if (startsWord(texts[index]!, match)) out.push(index)
+    return out
+  }
+
   const suggestions: RuleSuggestion[] = []
 
   for (const phrase of AUTOMATIC_MOVES) {
     const key = `exclude:${phrase}`
     if (dismissed.has(key)) continue
-    const matched = matching(phrase)
-    if (matched.some((row) => row.excludeSource === "manual" && !row.excluded)) continue
-    const open = matched.filter((row) => !ruleActions(rules, row).exclude)
+    const matched = matchingIndices(phrase)
+    if (matched.some((index) => rows[index]!.excludeSource === "manual" && !rows[index]!.excluded)) continue
+    const open = matched.filter((index) => !actionsFor(index).exclude).map((index) => rows[index]!)
     if (open.length < MIN_ROWS) continue
     suggestions.push({ key, kind: "exclude", match: phrase, categoryId: null, because: "automatic", count: open.length, example: open[0]!.description })
   }
@@ -111,13 +152,19 @@ export function suggestRules(rows: SuggestionRow[], rules: Rule[], dismissed: Se
   for (const row of rows) {
     if (row.transfer) continue
     const match = similarMatch(row)
-    if (match) payees.set(match, [...(payees.get(match) ?? []), row])
+    if (!match) continue
+    let group = payees.get(match)
+    if (!group) {
+      group = []
+      payees.set(match, group)
+    }
+    group.push(row)
   }
   for (const [match, group] of payees) {
     const key = `file:${match}`
-    if (group.length < MIN_ROWS || dismissed.has(key) || AUTOMATIC_MOVES.some((phrase) => match.includes(phrase)) || namesSomeone(match, people)) continue
-    const matched = matching(match)
-    const open = matched.filter((row) => !row.transfer && !ruleActions(rules, row).categoryId)
+    if (group.length < MIN_ROWS || dismissed.has(key) || AUTOMATIC_MOVES.some((phrase) => match.includes(phrase)) || namesSomeone(match, compiledPeople)) continue
+    const matched = matchingIndices(match)
+    const open = matched.filter((index) => !rows[index]!.transfer && !actionsFor(index).categoryId).map((index) => rows[index]!)
     if (open.length < MIN_ROWS) continue
     const manual = top(open.filter((row) => row.categorySource === "manual" && row.categoryId).map((row) => row.categoryId!))
     const ai = top(open.map((row) => (row.categorySource === "ai" ? row.categoryId : row.categoryId ? null : row.aiGuessId)).filter((id): id is string => Boolean(id)))
