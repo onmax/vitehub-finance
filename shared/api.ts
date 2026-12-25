@@ -255,7 +255,8 @@ export interface TransactionPage {
   nextCursor: string | null
   /**
    * Sums over every match of the filters, not just this page, in the household's currency. `excluded` counts the
-   * excluded matches left out of the page (`hideExcluded`); 0 when they're shown.
+   * excluded matches left out of the page (`hideExcluded`); 0 when they're shown. All zeros when the request said
+   * `totals=0`.
    */
   totals: { inMinor: number; outMinor: number; count: number; excluded: number }
 }

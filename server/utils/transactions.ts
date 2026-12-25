@@ -169,7 +169,7 @@ export async function searchTransactions(
   const conditions = await filterConditions(who, filters)
   const cursor = decodeCursor(filters.cursor)
   const after = cursor
-    ? or(lt(transaction.date, cursor.date), and(eq(transaction.date, cursor.date), lt(transaction.id, cursor.id)))
+    ? and(lte(transaction.date, cursor.date), or(lt(transaction.date, cursor.date), and(eq(transaction.date, cursor.date), lt(transaction.id, cursor.id))))
     : undefined
   const shown = filters.hideExcluded ? eq(transaction.excluded, false) : undefined
   const rowsPromise = selectVisible(who, scope, and(...conditions, shown, after))
