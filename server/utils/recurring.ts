@@ -1,5 +1,6 @@
 import { HTTPError } from "./http-error"
 import { and, desc, eq, gte, inArray, sql } from "drizzle-orm"
+import type { BatchItem } from "drizzle-orm/batch"
 
 import { db } from "vite-hub/database"
 import type { Recurring, RecurringResponse } from "#shared/api"
@@ -8,6 +9,7 @@ import { formatMoney } from "#shared/money"
 import { category, financialAccount, recurring, transaction, user as users } from "../databases/default"
 import { requireAccount, visibleAccounts, type Scope } from "./access"
 import { baseCurrency, type Converter } from "./accounts"
+import { writeBatches } from "./batch"
 import { addDays, todayIso } from "./dates"
 import type { Member } from "./identity"
 import { detectSeries, findInsights, monthlyAmount, nextDueDate, PER_YEAR, seriesKey, WINDOW_DAYS, type RecurringItem } from "./recurring-core"
@@ -49,6 +51,7 @@ async function detectAccount(householdId: string, account: { id: string; currenc
   const existing = await db.select().from(recurring).where(eq(recurring.accountId, account.id))
   const byKey = new Map(existing.map((row) => [row.key, row]))
 
+  const writes: Array<BatchItem<"sqlite">> = []
   const inserts: Array<typeof recurring.$inferInsert> = []
   for (const series of found) {
     const values = {
@@ -63,21 +66,22 @@ async function detectAccount(householdId: string, account: { id: string; currenc
       categoryId: series.categoryId,
     }
     const current = byKey.get(series.key)
-    if (current) await db.update(recurring).set({ ...values, householdId }).where(eq(recurring.id, current.id))
+    if (current) writes.push(db.update(recurring).set({ ...values, householdId }).where(eq(recurring.id, current.id)))
     else inserts.push({ ...values, id: crypto.randomUUID(), householdId, accountId: account.id, key: series.key })
   }
   // 14 columns a row: six rows stay under D1's 100 bound parameters.
-  for (let index = 0; index < inserts.length; index += 6) await db.insert(recurring).values(inserts.slice(index, index + 6))
+  for (let index = 0; index < inserts.length; index += 6) writes.push(db.insert(recurring).values(inserts.slice(index, index + 6)))
 
   const detected = new Set(found.map((series) => series.key))
   const gone = existing.filter((row) => !detected.has(row.key) && (row.status !== "confirmed" || hiddenKeys.has(row.key))).map((row) => row.id)
-  for (let index = 0; index < gone.length; index += 90) await db.delete(recurring).where(inArray(recurring.id, gone.slice(index, index + 90)))
+  for (let index = 0; index < gone.length; index += 90) writes.push(db.delete(recurring).where(inArray(recurring.id, gone.slice(index, index + 90))))
 
   // A confirmed series detection no longer sees keeps its last values, but its next date still moves past today.
   for (const row of existing)
     if (!detected.has(row.key) && row.status === "confirmed" && !gone.includes(row.id) && row.nextDate < today) {
-      await db.update(recurring).set({ nextDate: nextDueDate(row.lastDate, row.cadence, today) }).where(eq(recurring.id, row.id))
+      writes.push(db.update(recurring).set({ nextDate: nextDueDate(row.lastDate, row.cadence, today) }).where(eq(recurring.id, row.id)))
     }
+  await writeBatches(writes)
 }
 
 interface ListedRecurring extends RecurringItem {

@@ -1,0 +1,1 @@
+CREATE INDEX `transaction_review_reimbursement_idx` ON `transaction_review` (`reimbursement_of`);
