@@ -90,6 +90,8 @@ const aliases = registerHooks({
 
 const { bulkUpdateTransactions, undoTransactionBulk } = await import("../server/utils/transactions.ts")
 const { insertTransactions } = await import("../server/utils/sync.ts")
+const { detectTransfers } = await import("../server/utils/transfers.ts")
+const { detectRecurring } = await import("../server/utils/recurring.ts")
 aliases.deregister()
 
 const now = Date.now()
@@ -171,4 +173,66 @@ test("insertTransactions batches inserts and processor settlement updates", asyn
   assert.equal(d1Calls, 4)
   const booked = sqlite.prepare("SELECT count(*) AS n FROM \"transaction\" WHERE dedupe_key LIKE 'imp-%' AND status = 'booked'").get().n
   assert.equal(booked, 120)
+})
+
+const dayAgo = (n) => new Date(Date.now() - n * 86_400_000).toISOString().slice(0, 10)
+const addAccount = (id) =>
+  sqlite.prepare("INSERT INTO financial_account (id, household_id, owner_id, name, institution, kind, currency, balance_minor, visibility, household_permission, include_in_net_worth, archived, created_at) VALUES (?, 'hh', 'u1', ?, 'ING', 'checking', 'EUR', 0, 'household', 'edit', 1, 0, ?)").run(id, id, now)
+const addTx = (id, accountId, date, amountMinor, description) =>
+  sqlite.prepare("INSERT INTO \"transaction\" (id, household_id, account_id, dedupe_key, date, amount_minor, currency, description, status, excluded, hidden, created_at) VALUES (?, 'hh', ?, ?, ?, ?, 'EUR', ?, 'booked', 0, 0, ?)").run(id, accountId, `dk-${id}`, date, amountMinor, description, now)
+
+test("detectTransfers writes its pairs and marked rows in batches of at most 100 statements", async () => {
+  addAccount("acc-t1")
+  addAccount("acc-t2")
+  for (let i = 0; i < 230; i++) {
+    addTx(`t-out-${i}`, "acc-t1", dayAgo(5 + (i % 300)), -(1000 + i * 7), "Transfer to my savings")
+    addTx(`t-in-${i}`, "acc-t2", dayAgo(5 + (i % 300)), 1000 + i * 7, "Deposit")
+  }
+  for (let i = 0; i < 3; i++) addTx(`t-mark-${i}`, "acc-t1", dayAgo(2 + i), -(555 + i), "Exchanged to USD")
+
+  resetCounts()
+  const result = await detectTransfers("hh")
+  assert.deepEqual(result, { paired: 230, marked: 3 })
+  // category read, rows, household currency, a missing transfer category's insert, then 233 updates in 3 batches
+  assert.equal(d1Batches, 3)
+  assert.ok(d1Calls <= 8, `expected <=8 D1 calls, got ${d1Calls}`)
+  const rows = sqlite.prepare("SELECT transfer_id AS t, count(*) AS n FROM \"transaction\" WHERE id LIKE 't-out-%' OR id LIKE 't-in-%' GROUP BY transfer_id").all()
+  assert.equal(rows.length, 230)
+  assert.ok(rows.every((row) => row.t !== null && row.n === 2))
+  assert.equal(sqlite.prepare("SELECT count(*) AS n FROM \"transaction\" WHERE id LIKE 't-mark-%' AND category_source = 'rule' AND transfer_id IS NULL").get().n, 3)
+
+  resetCounts()
+  assert.deepEqual(await detectTransfers("hh"), { paired: 0, marked: 0 })
+  assert.equal(d1Batches, 0, "nothing to write sends no batch")
+})
+
+test("detectRecurring updates, inserts and removes series in one batch per account", async () => {
+  addAccount("acc-r1")
+  const series = (name, count, amount, start = 10) => {
+    for (let i = 0; i < count; i++) addTx(`r-${name}-${i}`, "acc-r1", dayAgo(start + 30 * i), amount, `Streamco ${name}`)
+  }
+  for (const name of ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel"]) series(name, 5, -1299)
+
+  resetCounts()
+  await detectRecurring("hh", ["acc-r1"])
+  assert.equal(sqlite.prepare("SELECT count(*) AS n FROM recurring WHERE account_id = 'acc-r1'").get().n, 8)
+  assert.equal(d1Batches, 1, "8 inserts in 2 statements, one batch")
+
+  sqlite.prepare("UPDATE recurring SET status = 'confirmed' WHERE account_id = 'acc-r1' AND key = 'out:streamco alpha'").run()
+  sqlite.prepare("UPDATE recurring SET amount_minor = 1, next_date = '2020-01-01' WHERE account_id = 'acc-r1'").run()
+  sqlite.prepare("UPDATE \"transaction\" SET excluded = 1 WHERE id LIKE 'r-alpha-%' OR id LIKE 'r-bravo-%'").run()
+  series("india", 5, -500)
+
+  resetCounts()
+  await detectRecurring("hh", ["acc-r1"])
+  assert.equal(d1Batches, 1)
+  assert.equal(d1Calls, 4, "accounts, transactions, recurring rows, one batch")
+  const rows = Object.fromEntries(sqlite.prepare("SELECT key, amount_minor AS m, next_date AS n, status FROM recurring WHERE account_id = 'acc-r1'").all().map((row) => [row.key, row]))
+  assert.equal(Object.keys(rows).length, 8, "bravo removed, india added, confirmed alpha kept")
+  assert.equal(rows["out:streamco bravo"], undefined)
+  assert.equal(rows["out:streamco charlie"].m, -1299)
+  assert.equal(rows["out:streamco india"].m, -500)
+  assert.equal(rows["out:streamco alpha"].status, "confirmed")
+  assert.equal(rows["out:streamco alpha"].m, 1, "a confirmed series keeps its values")
+  assert.ok(rows["out:streamco alpha"].n > "2020-01-01", "but its next date moves past today")
 })
