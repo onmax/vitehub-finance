@@ -1,14 +1,18 @@
 <script setup lang="ts">
 import type { TableColumn } from "@nuxt/ui"
+import { useVirtualizer } from "@tanstack/vue-virtual"
 import type { Transaction } from "#shared/api"
 
 // Mercury's transactions table: date, who and what (with a monogram), category (changeable in place), account and
-// owner, and the amount on the right. On phones it becomes a list grouped by day. A row opens its details.
+// owner, and the amount on the right. On phones it becomes a list grouped by day. A row opens its details. Only the
+// rows on screen (and a few around them) are in the page: the list scrolls inside the dashboard panel's body.
 const props = defineProps<{ rows: Transaction[]; loading?: boolean; shared?: boolean }>()
 const selected = defineModel<string[]>("selected", { default: () => [] })
 const emit = defineEmits<{ open: [transaction: Transaction]; category: [transaction: Transaction, categoryId: string | null] }>()
 
 const desktop = useMediaQuery("(min-width: 768px)")
+const root = useTemplateRef<HTMLElement>("root")
+const scroller = () => root.value?.closest<HTMLElement>("[data-slot='body']") ?? null
 const { find } = useCategories()
 const title = (row: Transaction) => row.counterparty || row.description
 
@@ -31,11 +35,17 @@ const columns = computed<TableColumn<Transaction>[]>(() => [
   { accessorKey: "amountMinor", header: translate('amount'), meta: { class: { th: "w-36 text-right", td: "w-36 text-right" } } },
 ])
 
-const groups = computed(() => {
-  const days = new Map<string, Transaction[]>()
-  for (const row of props.rows) days.set(row.date, [...(days.get(row.date) ?? []), row])
-  return [...days].map(([date, items]) => ({ date, items }))
-})
+// The phone list is flat: a day's heading (its date), then that day's rows.
+const items = computed(() => props.rows.flatMap((row, index) => (row.date === props.rows[index - 1]?.date ? [row] : [row.date, row])))
+const virtualizer = useVirtualizer(computed(() => ({
+  count: desktop.value ? 0 : items.value.length,
+  getScrollElement: () => (desktop.value ? null : scroller()),
+  estimateSize: (index: number) => (typeof items.value[index] === "string" ? 29 : 57),
+  getItemKey: (index: number) => { const item = items.value[index]!; return typeof item === "string" ? `day:${item}` : item.id },
+  overscan: 12,
+})))
+const visible = computed(() => virtualizer.value.getVirtualItems().map(({ key, index, start }) => ({ key, index, start, item: items.value[index]! })))
+const measure = (el: unknown) => { if (el instanceof Element) virtualizer.value.measureElement(el) }
 
 // UTable rows are buttons for the mouse; Enter and Space open them from the keyboard too.
 function onKeydown(event: KeyboardEvent) {
@@ -47,7 +57,7 @@ function onKeydown(event: KeyboardEvent) {
 </script>
 
 <template>
-  <div>
+  <div ref="root">
     <template v-if="loading && rows.length === 0">
       <div class="divide-y divide-default" aria-busy="true" :aria-label="$t('loadingTransactions')">
         <div v-for="index in 8" :key="index" class="flex h-[53px] items-center gap-3 px-4">
@@ -69,6 +79,7 @@ function onKeydown(event: KeyboardEvent) {
       :columns="columns"
       :get-row-id="(row: Transaction) => row.id"
       sticky
+      :virtualize="{ estimateSize: 53, getScrollElement: scroller }"
       :on-select="(_event: Event, row: { original: Transaction }) => emit('open', row.original)"
       :ui="{
         base: 'table-fixed',
@@ -147,43 +158,48 @@ function onKeydown(event: KeyboardEvent) {
       </template>
     </UTable>
 
-    <div v-else class="flex flex-col">
-      <section v-for="group in groups" :key="group.date" :aria-label="formatDay(group.date)">
-        <h3 class="border-b border-default bg-muted px-4 py-1.5 text-xs font-medium text-muted">
-          {{ formatDay(group.date) }}
+    <div v-else class="relative" :style="{ height: `${virtualizer.getTotalSize()}px` }">
+      <div
+        v-for="{ key, index, start, item } in visible"
+        :key="key"
+        :ref="measure"
+        :data-index="index"
+        class="absolute inset-x-0 top-0"
+        :style="{ transform: `translateY(${start}px)` }"
+      >
+        <h3 v-if="typeof item === 'string'" class="border-b border-default bg-muted px-4 py-1.5 text-xs font-medium text-muted">
+          {{ formatDay(item) }}
         </h3>
-        <ul class="divide-y divide-default">
-          <li v-for="row in group.items" :key="row.id" class="flex items-center ps-4">
-            <UCheckbox :model-value="selected.includes(row.id)" :aria-label="$t('transactionSelectOne', { name: title(row) })" :disabled="!row.canEdit" @update:model-value="(value) => toggle(row.id, value === true)" />
-            <button
-              type="button"
-              class="flex min-h-14 w-full cursor-pointer items-center gap-3 px-4 py-2 text-left transition-colors duration-150 active:bg-elevated"
-              :class="row.excluded && 'opacity-60'"
-              @click="emit('open', row)"
-            >
-              <CategoryIcon :icon="find(row.categoryId)?.icon" :color="find(row.categoryId)?.color" />
-              <span class="min-w-0 flex-1">
-                <span class="flex items-center gap-1.5 text-sm font-medium text-highlighted">
-                  <span class="truncate">{{ title(row) }}</span>
-                  <UIcon v-if="row.review?.reviewedAt" name="i-lucide-circle-check" class="size-3.5 shrink-0 text-success" :aria-label="$t('transactionReviewed')" />
-                  <UIcon v-if="row.review?.assignedTo" name="i-lucide-user-round-check" class="size-3.5 shrink-0 text-muted" :aria-label="$t('transactionAssigned')" />
-                  <UIcon v-if="row.hidden" name="i-lucide-lock" class="size-3.5 shrink-0 text-dimmed" :aria-label="$t('onlyYouSeeThis')" />
-                </span>
-                <span class="flex items-center gap-1.5 truncate text-xs text-muted">
-                  <span v-if="row.transferWith" class="truncate">{{ row.accountName }} {{ row.amountMinor < 0 ? "→" : "←" }} {{ row.transferWith }}</span>
-                  <span v-else class="truncate">
-                    {{ row.review?.splits.length ? $t('transactionSplitCount', { count: row.review.splits.length }) : find(row.categoryId)?.name ?? $t('uncategorized') }}
-                    <UIcon v-if="row.categorySource === 'ai'" name="i-lucide-sparkles" class="size-3 align-[-1px]" :aria-label="$t('suggestedByAi')" />
-                    · {{ row.accountName }}
-                  </span>
-                  <span v-if="row.status === 'pending'" class="shrink-0">{{ $t('pending2') }}</span>
-                </span>
+        <div v-else class="flex items-center ps-4" :class="typeof items[index - 1] !== 'string' && index > 0 && 'border-t border-default'">
+          <UCheckbox :model-value="selected.includes(item.id)" :aria-label="$t('transactionSelectOne', { name: title(item) })" :disabled="!item.canEdit" @update:model-value="(value) => toggle(item.id, value === true)" />
+          <button
+            type="button"
+            class="flex min-h-14 w-full cursor-pointer items-center gap-3 px-4 py-2 text-left transition-colors duration-150 active:bg-elevated"
+            :class="item.excluded && 'opacity-60'"
+            @click="emit('open', item)"
+          >
+            <CategoryIcon :icon="find(item.categoryId)?.icon" :color="find(item.categoryId)?.color" />
+            <span class="min-w-0 flex-1">
+              <span class="flex items-center gap-1.5 text-sm font-medium text-highlighted">
+                <span class="truncate">{{ title(item) }}</span>
+                <UIcon v-if="item.review?.reviewedAt" name="i-lucide-circle-check" class="size-3.5 shrink-0 text-success" :aria-label="$t('transactionReviewed')" />
+                <UIcon v-if="item.review?.assignedTo" name="i-lucide-user-round-check" class="size-3.5 shrink-0 text-muted" :aria-label="$t('transactionAssigned')" />
+                <UIcon v-if="item.hidden" name="i-lucide-lock" class="size-3.5 shrink-0 text-dimmed" :aria-label="$t('onlyYouSeeThis')" />
               </span>
-              <Money :minor="row.amountMinor" :currency="row.currency" tone="in" original="below" class="text-sm font-medium" :class="row.excluded && 'line-through'" />
-            </button>
-          </li>
-        </ul>
-      </section>
+              <span class="flex items-center gap-1.5 truncate text-xs text-muted">
+                <span v-if="item.transferWith" class="truncate">{{ item.accountName }} {{ item.amountMinor < 0 ? "→" : "←" }} {{ item.transferWith }}</span>
+                <span v-else class="truncate">
+                  {{ item.review?.splits.length ? $t('transactionSplitCount', { count: item.review.splits.length }) : find(item.categoryId)?.name ?? $t('uncategorized') }}
+                  <UIcon v-if="item.categorySource === 'ai'" name="i-lucide-sparkles" class="size-3 align-[-1px]" :aria-label="$t('suggestedByAi')" />
+                  · {{ item.accountName }}
+                </span>
+                <span v-if="item.status === 'pending'" class="shrink-0">{{ $t('pending2') }}</span>
+              </span>
+            </span>
+            <Money :minor="item.amountMinor" :currency="item.currency" tone="in" original="below" class="text-sm font-medium" :class="item.excluded && 'line-through'" />
+          </button>
+        </div>
+      </div>
     </div>
   </div>
 </template>
