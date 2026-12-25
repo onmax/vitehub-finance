@@ -335,6 +335,9 @@ export default defineNuxtConfig({
   },
 
   nitro: {
+    // A Node host serves the files as built, so they ship pre-compressed (.br, .gz) and a browser takes the one it
+    // accepts. Cloudflare compresses at its edge, and Workers assets have a file count limit.
+    compressPublicAssets: host === "node" && { brotli: true, gzip: true },
     plugins: [here("./server/observability.ts")],
     modules: [evlog(EVLOG)],
     cloudflare: {
