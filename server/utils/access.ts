@@ -1,5 +1,5 @@
 import { HTTPError } from "./http-error"
-import { and, eq, or, type SQL } from "drizzle-orm"
+import { and, eq, inArray, or, sql, type SQL } from "drizzle-orm"
 import { type H3Event } from "h3"
 import { db } from "vite-hub/database"
 import { financialAccount, transaction } from "../databases/default"
@@ -32,11 +32,19 @@ export function visibleAccounts(who: Pick<Member, "userId" | "householdId">, sco
  * this condition, joined with `financial_account` on `transaction.accountId`.
  */
 export function visibleTransactions(who: Pick<Member, "userId" | "householdId">, scope: Scope = "household"): SQL {
-  return and(
-    visibleAccounts(who, scope),
-    eq(transaction.householdId, who.householdId),
-    or(eq(transaction.hidden, false), eq(financialAccount.ownerId, who.userId)),
-  )!
+  return visibleIn(who, scope, eq(transaction.householdId, who.householdId))
+}
+
+/**
+ * `visibleTransactions` for a lookup by id. The unary plus keeps SQLite on the primary key: without statistics it
+ * prefers the household index and reads every row. Join accounts on `+transaction.accountId` for the same reason.
+ */
+export function visibleTransactionsById(who: Pick<Member, "userId" | "householdId">, ids: string[]): SQL {
+  return and(visibleIn(who, "household", sql`+${transaction.householdId} = ${who.householdId}`), inArray(transaction.id, ids))!
+}
+
+function visibleIn(who: Pick<Member, "userId" | "householdId">, scope: Scope, household: SQL): SQL {
+  return and(visibleAccounts(who, scope), household, or(eq(transaction.hidden, false), eq(financialAccount.ownerId, who.userId)))!
 }
 
 export async function visibleAccountIds(who: Pick<Member, "userId" | "householdId">, scope: Scope = "household") {

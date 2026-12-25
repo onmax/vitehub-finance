@@ -4,7 +4,7 @@ import { scopeOf } from "../../utils/access"
 import { requireMember } from "../../utils/identity"
 import { searchTransactions } from "../../utils/transactions"
 
-/** Visible transactions, newest first, a page at a time (`cursor`), with totals over every match. */
+/** Visible transactions, newest first, a page at a time (`cursor`), with totals over every match unless `totals=0`. */
 export default defineHandler(async (event): Promise<TransactionPage> => {
   const who = await requireMember(event)
   const query = event.url.searchParams
@@ -22,5 +22,5 @@ export default defineHandler(async (event): Promise<TransactionPage> => {
     hideExcluded: query.get("excluded") === "hide",
     cursor: text("cursor"),
     limit: query.has("limit") ? Number.parseInt(query.get("limit")!, 10) : undefined,
-  })
+  }, { totals: query.get("totals") !== "0" })
 })

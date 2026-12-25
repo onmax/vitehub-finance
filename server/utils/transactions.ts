@@ -12,7 +12,7 @@ import { Minor } from "./input"
 import type { Transaction, TransactionPage } from "#shared/api"
 import { canEdit, canHide, canSeeTransaction } from "#shared/access"
 import { category, financialAccount, member, transaction, user as users } from "../databases/default"
-import { requireAccount, visibleTransactions, type Scope } from "./access"
+import { requireAccount, visibleTransactions, visibleTransactionsById, type Scope } from "./access"
 import { baseCurrency, type Converter } from "./accounts"
 import { applyRule, ensureRule, textMatches } from "./categorize"
 import { similarMatch } from "./rule-suggestions-core"
@@ -22,6 +22,7 @@ import type { Member } from "./identity"
 import { detectRecurring } from "./recurring"
 import { requireCategory } from "./rule-input"
 import { unpairTransfer } from "./transfers"
+import { chunks } from "./finance-lifecycle"
 
 interface TransactionFilters {
   scope?: Scope
@@ -168,7 +169,7 @@ export async function searchTransactions(
   const conditions = await filterConditions(who, filters)
   const cursor = decodeCursor(filters.cursor)
   const after = cursor
-    ? or(lt(transaction.date, cursor.date), and(eq(transaction.date, cursor.date), lt(transaction.id, cursor.id)))
+    ? and(lte(transaction.date, cursor.date), or(lt(transaction.date, cursor.date), and(eq(transaction.date, cursor.date), lt(transaction.id, cursor.id))))
     : undefined
   const shown = filters.hideExcluded ? eq(transaction.excluded, false) : undefined
   const rowsPromise = selectVisible(who, scope, and(...conditions, shown, after))
@@ -558,8 +559,13 @@ function activeRefund(original: Joined, refund: Joined) {
     original.row.categoryId !== null && original.row.categoryId === refund.row.categoryId &&
     !original.review?.splits?.length && !refund.review?.splits?.length
 }
+/** The refunds pointing at these originals that the caller may see: link ids first, then the visible rows by id. */
+async function refundsOf(who: Member, originalIds: string[]) {
+  const found = await Promise.all(chunks(originalIds, 90).map((part) => db.select({ id: transactionReview.transactionId }).from(transactionReview).where(inArray(transactionReview.reimbursementOf, part))))
+  return [...(await selectVisibleByIds(who, found.flat().map((row) => row.id))).values()]
+}
 async function linkedRefunds(who: Member, original: Joined) {
-  const rows = await selectVisible(who, "household", eq(transactionReview.reimbursementOf, original.row.id))
+  const rows = await refundsOf(who, [original.row.id])
   return rows.filter((refund) => activeRefund(original, refund))
 }
 async function visibleReimbursements(who: Member, rows: Joined[]) {
@@ -684,9 +690,15 @@ type UndoRecord = { at: number; userId: string; householdId: string; snapshots: 
 async function selectVisibleByIds(who: Pick<Member, "userId" | "householdId">, ids: string[]) {
   const byId = new Map<string, Joined>()
   if (!ids.length) return byId
-  const chunks: string[][] = []
-  for (let index = 0; index < ids.length; index += 90) chunks.push(ids.slice(index, index + 90))
-  const batches = await Promise.all(chunks.map((chunk) => selectVisible(who, "household", inArray(transaction.id, chunk))))
+  const batches = await Promise.all(chunks(ids, 90).map((chunk) =>
+    db
+      .select(columns)
+      .from(transaction)
+      .innerJoin(financialAccount, sql`${financialAccount.id} = +${transaction.accountId}`)
+      .innerJoin(users, eq(users.id, financialAccount.ownerId))
+      .leftJoin(transactionReview, eq(transactionReview.transactionId, transaction.id))
+      .where(visibleTransactionsById(who, chunk)),
+  ))
   for (const rows of batches) for (const row of rows) byId.set(row.row.id, row)
   return byId
 }
@@ -709,19 +721,15 @@ async function blockedByRefunds(who: Member, entries: Joined[]) {
   if (!entries.length) return blocked
   const entryIds = entries.map((entry) => entry.row.id)
   const originalIds = [...new Set(entries.flatMap((entry) => (entry.review?.reimbursementOf ? [entry.review.reimbursementOf] : [])))]
-  const depChunks: string[][] = []
-  for (let index = 0; index < entryIds.length; index += 90) depChunks.push(entryIds.slice(index, index + 90))
-  const [depBatches, originalsById] = await Promise.all([
-    Promise.all(depChunks.map((chunk) => selectVisible(who, "household", inArray(transactionReview.reimbursementOf, chunk)))),
+  const [dependents, originalsById] = await Promise.all([
+    refundsOf(who, entryIds),
     originalIds.length ? selectVisibleByIds(who, originalIds) : Promise.resolve(new Map<string, Joined>()),
   ])
   const byId = new Map(entries.map((entry) => [entry.row.id, entry]))
-  for (const batch of depBatches) {
-    for (const refund of batch) {
-      const originalId = refund.review?.reimbursementOf
-      const original = originalId ? byId.get(originalId) : undefined
-      if (original && activeRefund(original, refund)) blocked.add(original.row.id)
-    }
+  for (const refund of dependents) {
+    const originalId = refund.review?.reimbursementOf
+    const original = originalId ? byId.get(originalId) : undefined
+    if (original && activeRefund(original, refund)) blocked.add(original.row.id)
   }
   for (const entry of entries) {
     const original = entry.review?.reimbursementOf ? originalsById.get(entry.review.reimbursementOf) : undefined

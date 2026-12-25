@@ -11,7 +11,7 @@ export const transactionReview = sqliteTable("transaction_review", {
   splits: text("splits", { mode: "json" }).$type<TransactionSplit[]>(),
   reimbursementOf: text("reimbursement_of").references(() => transaction.id, { onDelete: "set null" }),
   revision: text("revision").notNull(),
-}, (table) => [index("transaction_review_assigned_idx").on(table.assignedTo)])
+}, (table) => [index("transaction_review_assigned_idx").on(table.assignedTo), index("transaction_review_reimbursement_idx").on(table.reimbursementOf)])
 
 export const transactionActivity = sqliteTable("transaction_activity", {
   id: integer("id").primaryKey(),

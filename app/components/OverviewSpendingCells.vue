@@ -44,7 +44,7 @@ async function select(item: CellItem) {
   loading.value = true
   try {
     const page = await $fetch<TransactionPage>("/api/transactions", {
-      query: { category: item.id, from: from.value, to: today(), direction: "out", limit: 200 },
+      query: { category: item.id, from: from.value, to: today(), direction: "out", limit: 200, totals: 0 },
     })
     const groups = new Map<string, { amountMinor: number; count: number }>()
     for (const row of page.items) {
