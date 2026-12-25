@@ -1,0 +1,152 @@
+import assert from "node:assert/strict"
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs"
+import { registerHooks } from "node:module"
+import { DatabaseSync } from "node:sqlite"
+import test from "node:test"
+import { fileURLToPath, pathToFileURL } from "node:url"
+
+const root = fileURLToPath(new URL("..", import.meta.url))
+const { drizzle } = await import(pathToFileURL(realpathSync(`${root}/node_modules/drizzle-orm/d1.js`)).href)
+
+const sqlite = new DatabaseSync(":memory:")
+const migrationsDir = `${root}/server/databases/default/migrations`
+for (const entry of readdirSync(migrationsDir).sort()) {
+  const sqlPath = `${migrationsDir}/${entry}/migration.sql`
+  if (!existsSync(sqlPath)) continue
+  for (const stmt of readFileSync(sqlPath, "utf8").split("--> statement-breakpoint")) {
+    if (stmt.trim()) sqlite.exec(stmt.trim())
+  }
+}
+
+const queries = []
+
+function statement(sqlStr, bound = []) {
+  return {
+    _sql: sqlStr,
+    _bound: bound,
+    bind: (...params) => statement(sqlStr, params),
+    raw: async () => { queries.push({ sql: sqlStr, bound }); const s = sqlite.prepare(sqlStr); s.setReturnArrays(true); return s.all(...bound) },
+    all: async () => { queries.push({ sql: sqlStr, bound }); return { results: sqlite.prepare(sqlStr).all(...bound), success: true, meta: {} } },
+    first: async () => { queries.push({ sql: sqlStr, bound }); return sqlite.prepare(sqlStr).get(...bound) ?? null },
+    run: async () => { sqlite.prepare(sqlStr).run(...bound); return { results: [], success: true, meta: {} } },
+  }
+}
+
+const d1Client = {
+  prepare: (sqlStr) => statement(sqlStr),
+  batch: async (stmts) => {
+    return stmts.map((st) => {
+      const s = sqlite.prepare(st._sql)
+      if (s.columns().length > 0) return { results: s.all(...st._bound), success: true, meta: {} }
+      s.run(...st._bound)
+      return { results: [], success: true, meta: {} }
+    })
+  },
+}
+
+const kvStore = new Map()
+globalThis.__TX_PAGES_MOCK__ = {
+  db: drizzle(d1Client),
+  kv: {
+    get: async (key) => [null, kvStore.get(key) ?? null],
+    set: async (key, value) => { kvStore.set(key, value); return [null] },
+    delete: async (key) => { kvStore.delete(key); return [null] },
+  },
+}
+
+const mocks = {
+  "vite-hub/database": "export const db = globalThis.__TX_PAGES_MOCK__.db; export const defineDatabase = (x) => x; export const useLeases = () => ({ acquire: async () => ({ release: async () => {} }) });",
+  "vite-hub/kv": "export const kv = globalThis.__TX_PAGES_MOCK__.kv;",
+  "vite-hub/cache": "export const defineCachedFunction = () => async (base) => ({ at: Date.now(), rates: { [base]: 1, EUR: 1 } });",
+  "vite-hub/env": "export const useServerEnv = () => ({ enableBanking: {}, finance: {}, coingecko: {} });",
+  "evlog": "export const log = { warn() {}, info() {}, error() {} }; export const createLogger = () => log;",
+}
+
+const aliases = registerHooks({
+  resolve(specifier, context, next) {
+    if (specifier in mocks) return { url: `data:text/javascript;base64,${Buffer.from(mocks[specifier]).toString("base64")}`, shortCircuit: true }
+    if (specifier === "../providers/types" || (specifier === "./types" && context.parentURL?.includes("/server/providers/"))) return { url: `data:text/javascript;base64,${Buffer.from('export const USER_AGENT = "test"; export class ProviderError extends Error {}; export const providerMessageCode = () => null; export const asProviderError = (e) => e; export const mapped = (x) => x;').toString("base64")}`, shortCircuit: true }
+    if (specifier === "../providers/index") return { url: `data:text/javascript;base64,${Buffer.from('export const providerFor = () => { throw new Error("unused") }; export const WALLET_PROVIDERS = new Set();').toString("base64")}`, shortCircuit: true }
+    if (specifier === "../providers/enable-banking") return { url: `data:text/javascript;base64,${Buffer.from('export const sessionDigest = async () => ""; export const listBanks = async () => []; export const startAuth = async () => ({}); export const bankApplication = async () => ({}); export const createSession = async () => ({}); export const deleteSession = async () => {};').toString("base64")}`, shortCircuit: true }
+    if (specifier === "@vitehub-finance/banking") return next(new URL("../packages/banking/src/index.ts", import.meta.url).href, context)
+    if (specifier === "@vitehub-finance/crypto") return next(new URL("../packages/crypto/src/index.ts", import.meta.url).href, context)
+    if (specifier.startsWith("#shared/")) return next(new URL(`../shared/${specifier.slice(8)}.ts`, import.meta.url).href, context)
+    if ((specifier.startsWith("./") || specifier.startsWith("../")) && !/\.\w+$/.test(specifier) && context.parentURL) {
+      const candidate = new URL(`${specifier}.ts`, context.parentURL)
+      if (existsSync(fileURLToPath(candidate))) return next(candidate.href, context)
+      const idx = new URL(`${specifier}/index.ts`, context.parentURL)
+      if (existsSync(fileURLToPath(idx))) return next(idx.href, context)
+    }
+    return next(specifier, context)
+  },
+})
+
+const { searchTransactions } = await import("../server/utils/transactions.ts")
+aliases.deregister()
+
+const now = Date.now()
+sqlite.prepare("INSERT INTO organization (id, name, slug, created_at) VALUES ('hh', 'Home', 'home', ?)").run(now)
+for (const [id, name] of [["u1", "Ada"], ["u2", "Bo"]]) {
+  sqlite.prepare("INSERT INTO user (id, name, email, email_verified, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)").run(id, name, `${id}@example.com`, now, now)
+  sqlite.prepare("INSERT INTO member (id, organization_id, user_id, role, created_at) VALUES (?, 'hh', ?, ?, ?)").run(`m-${id}`, id, id === "u1" ? "owner" : "member", now)
+}
+sqlite.prepare("INSERT INTO household_settings (household_id, currency) VALUES ('hh', 'EUR')").run()
+const insAccount = sqlite.prepare("INSERT INTO financial_account (id, household_id, owner_id, name, institution, kind, currency, balance_minor, visibility, household_permission, include_in_net_worth, archived, created_at) VALUES (?, 'hh', ?, ?, 'ING', 'checking', 'EUR', 0, ?, 'edit', 1, 0, ?)")
+insAccount.run("shared", "u1", "Shared", "household", now)
+insAccount.run("private-u2", "u2", "Private", "private", now)
+
+// Many rows share a date, so a page can end in the middle of a day and the next one has to continue from its id.
+const insTx = sqlite.prepare("INSERT INTO \"transaction\" (id, household_id, account_id, dedupe_key, date, amount_minor, currency, description, status, excluded, hidden, created_at) VALUES (?, 'hh', ?, ?, ?, ?, 'EUR', ?, 'booked', 0, ?, ?)")
+const dates = ["2026-03-01", "2026-03-01", "2026-03-02", "2026-03-04", "2026-03-04", "2026-03-04"]
+for (let i = 0; i < 60; i++) {
+  const account = i % 4 === 3 ? "private-u2" : "shared"
+  insTx.run(`t${String(i * 7 % 60).padStart(3, "0")}`, account, `dk-${i}`, dates[i % dates.length], i % 5 ? -1000 - i : 5000, `Shop ${i}`, i % 11 === 0 && account === "shared" ? 1 : 0, now)
+}
+const u1 = { userId: "u1", householdId: "hh", role: "owner", via: "browser" }
+const u2 = { userId: "u2", householdId: "hh", role: "member", via: "browser" }
+
+function expectedIds(who) {
+  return sqlite.prepare(`SELECT t.id FROM "transaction" t JOIN financial_account a ON a.id = t.account_id WHERE (a.visibility = 'household' OR a.owner_id = ?) AND (t.hidden = 0 OR a.owner_id = ?) ORDER BY t.date DESC, t.id DESC`).all(who.userId, who.userId).map((row) => row.id)
+}
+
+async function walk(who, filters, options) {
+  const ids = []
+  const cursors = []
+  let cursor
+  do {
+    const page = await searchTransactions(who, { ...filters, cursor }, options)
+    ids.push(...page.items.map((item) => item.id))
+    cursor = page.nextCursor ?? undefined
+    if (cursor) cursors.push(cursor)
+  } while (cursor)
+  return { ids, cursors }
+}
+
+test("walking the pages returns every visible row once, in order, for each member", async () => {
+  for (const who of [u1, u2]) {
+    const expected = expectedIds(who)
+    for (const limit of [1, 7, 13, 50]) {
+      const { ids } = await walk(who, { limit })
+      assert.deepEqual(ids, expected, `${who.userId} limit ${limit}`)
+    }
+  }
+  assert.notDeepEqual(expectedIds(u1), expectedIds(u2))
+})
+
+test("pages without totals have the same rows and cursors as pages with them", async () => {
+  const withTotals = await walk(u1, { limit: 7 })
+  const without = await walk(u1, { limit: 7 }, { totals: false })
+  assert.deepEqual(without, withTotals)
+  const page = await searchTransactions(u1, { limit: 7 }, { totals: false })
+  assert.deepEqual(page.totals, { inMinor: 0, outMinor: 0, count: 0, excluded: 0 })
+  assert.ok((await searchTransactions(u1, { limit: 7 })).totals.count > 0)
+})
+
+test("a cursor page lets the database seek to the cursor's date", async () => {
+  const { nextCursor } = await searchTransactions(u1, { limit: 7 }, { totals: false })
+  queries.length = 0
+  await searchTransactions(u1, { limit: 7, cursor: nextCursor }, { totals: false })
+  const rows = queries.find((query) => query.sql.includes('order by "transaction"."date" desc'))
+  const plan = sqlite.prepare(`EXPLAIN QUERY PLAN ${rows.sql}`).all(...rows.bound).map((row) => row.detail).join("\n")
+  assert.match(plan, /SEARCH transaction USING INDEX [^\n]*date<\?/)
+})

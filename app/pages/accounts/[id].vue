@@ -36,7 +36,7 @@ watch(
     if (!accountId || !account.value || account.value.paymentBalance) return
     const balance = account.value.balanceMinor
     const page = await $fetch<TransactionPage>("/api/transactions", {
-      query: { account: accountId, limit: 200, from: addDays(today(), -180) },
+      query: { account: accountId, limit: 200, from: addDays(today(), -180), totals: 0 },
     }).catch(() => null)
     const items = (page?.items ?? []).filter((item) => !item.excluded && item.status === "booked")
     if (items.length < 2 || typeof page !== "object") return

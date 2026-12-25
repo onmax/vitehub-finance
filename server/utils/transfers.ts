@@ -2,6 +2,7 @@ import { and, eq, gte, inArray, isNull } from "drizzle-orm"
 import { db } from "vite-hub/database"
 import { category, financialAccount, transaction, user as users } from "../databases/default"
 import { householdCurrency } from "./accounts"
+import { writeBatches } from "./batch"
 import { addDays, todayIso } from "./dates"
 import { converterTo } from "./fx"
 import { looksLikeTransfer, pairTransfers } from "./transfers-core"
@@ -69,19 +70,22 @@ export async function detectTransfers(householdId: string) {
     .map((row) => ({ ...row, private: row.visibility === "private" || row.hidden, transfer: row.categoryId === transfers }))
   const toBase = await converterTo(await householdCurrency(householdId))
   const pairs = pairTransfers(candidates, toBase)
-  for (const pair of pairs) {
-    await db
+  const writes = pairs.map((pair) =>
+    db
       .update(transaction)
       .set({ transferId: crypto.randomUUID(), categoryId: transfers, categorySource: "rule" })
-      .where(inArray(transaction.id, [pair.out.id, pair.in.id]))
-  }
+      .where(inArray(transaction.id, [pair.out.id, pair.in.id])),
+  )
   const paired = new Set(pairs.flatMap((pair) => [pair.out.id, pair.in.id]))
   const marked = candidates.filter((row) => !paired.has(row.id) && row.categoryId !== transfers && looksLikeTransfer(row))
   for (let index = 0; index < marked.length; index += 90)
-    await db
-      .update(transaction)
-      .set({ categoryId: transfers, categorySource: "rule" })
-      .where(inArray(transaction.id, marked.slice(index, index + 90).map((row) => row.id)))
+    writes.push(
+      db
+        .update(transaction)
+        .set({ categoryId: transfers, categorySource: "rule" })
+        .where(inArray(transaction.id, marked.slice(index, index + 90).map((row) => row.id))),
+    )
+  await writeBatches(writes)
   return { paired: pairs.length, marked: marked.length }
 }
 

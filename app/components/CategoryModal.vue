@@ -11,6 +11,7 @@ const state = reactive({
   icon: props.category?.icon ?? "i-lucide-shopping-cart",
   color: props.category?.color ?? "emerald",
 })
+const { refresh } = useCategories()
 const pending = ref(false)
 const error = ref("")
 const kinds = [
@@ -31,7 +32,7 @@ async function submit() {
     const saved = props.category
       ? await $fetch<Category>(`/api/categories/${props.category.id}`, { method: "PATCH", body })
       : await $fetch<Category>("/api/categories", { method: "POST", body })
-    await refreshNuxtData("categories")
+    await refresh()
     emit("close", saved)
   } catch (cause) {
     error.value = errorText(cause, translate('couldnTSaveTheCategoryTryAgain'))

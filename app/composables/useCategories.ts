@@ -8,6 +8,7 @@ export function useCategories() {
     getCachedData: cachedUnlessRefreshed,
     lazy: true,
     transform: expectJson,
+    dedupe: "defer",
   })
   const byId = computed(() => new Map(request.data.value.map((category) => [category.id, category])))
   const find = (id: string | null | undefined) => (id ? byId.value.get(id) : undefined)
@@ -16,7 +17,7 @@ export function useCategories() {
     { id: null as string | null, get name() { return translate('uncategorized') }, icon: "i-lucide-circle-help", color: "neutral", kind: "expense" as const },
     ...[...request.data.value].sort((a, b) => kindOrder(a.kind) - kindOrder(b.kind) || a.name.localeCompare(b.name)),
   ])
-  return { ...request, categories: request.data, byId, find, items }
+  return { ...request, refresh: refreshAfterChange(request.refresh), categories: request.data, byId, find, items }
 }
 
 const kindOrder = (kind: Category["kind"]) => ({ expense: 0, income: 1, transfer: 2 })[kind]
