@@ -87,7 +87,7 @@ async function loadMore() {
   moreError.value = ""
   try {
     const query = Object.fromEntries(
-      Object.entries({ ...filters.value, scope: filters.value.scope ?? scope.value, cursor: cursor.value }).filter(([, value]) => value !== undefined && value !== ""),
+      Object.entries({ ...filters.value, scope: filters.value.scope ?? scope.value, cursor: cursor.value, totals: 0 }).filter(([, value]) => value !== undefined && value !== ""),
     )
     const next = await $fetch<TransactionPage>("/api/transactions", { query })
     more.value.push(...next.items)
