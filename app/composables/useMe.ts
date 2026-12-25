@@ -5,13 +5,21 @@ import type { MeResponse } from "#shared/api"
  * `refresh()` after changing the household or profile.
  */
 export function useMe() {
-  return useFetch<MeResponse>("/api/me", {
+  const request = useFetch<MeResponse>("/api/me", {
     key: "me",
     default: () => undefined,
     getCachedData: cachedUnlessRefreshed,
     transform: expectJson,
+    dedupe: "defer",
   })
+  return { ...request, refresh: refreshAfterChange(request.refresh) }
 }
+
+/**
+ * Components that mount while the first request is in flight share it (`dedupe: "defer"`). A refresh must not: a
+ * request that started before the change would answer with the old data, so it starts a new one.
+ */
+export const refreshAfterChange = (refresh: (options: { dedupe: "cancel" }) => Promise<void>) => () => refresh({ dedupe: "cancel" })
 
 /** Keeps a fetched value for the whole visit unless something calls `refresh()` or `refreshNuxtData(key)`. */
 export function cachedUnlessRefreshed(key: string, nuxtApp: ReturnType<typeof useNuxtApp>, context: { cause: string }) {
