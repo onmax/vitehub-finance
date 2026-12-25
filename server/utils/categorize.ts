@@ -3,6 +3,7 @@ import { db } from "vite-hub/database"
 import { financialAccount, rule, transaction } from "../databases/default"
 import type { Member } from "./identity"
 import { ruleActions, sqliteLowerForms } from "../providers/dedupe"
+import { chunks } from "./finance-lifecycle"
 
 /** The accounts someone may categorize: shared/access.ts `canEdit`, as SQL. */
 function editableAccounts(who: Pick<Member, "userId" | "householdId">): SQL {
@@ -45,6 +46,19 @@ export function textMatches(text: string): SQL {
   )!
 }
 
+const WORD_STARTS = [" ", "*", ".", "/", "-", ",", "(", ":"]
+
+/** SQLite's `lower()`, which `like` also applies to the pattern: ASCII letters only. */
+const asciiLower = (text: string) => text.replace(/[A-Z]+/g, (letters) => letters.toLowerCase())
+
+/** `ruleMatches` on one row in JS, for the same results without a statement per rule: it must stay the same test. */
+function matchesRule(text: string) {
+  const forms = [...new Set(sqliteLowerForms(text).map(asciiLower))]
+  const startsWith = (value: string) =>
+    forms.some((form) => value.includes(form) && (value.startsWith(form) || WORD_STARTS.some((before) => value.includes(before + form))))
+  return (row: { description: string; counterparty: string | null }) => startsWith(asciiLower(row.description)) || startsWith(asciiLower(row.counterparty ?? ""))
+}
+
 /**
  * How a rule matches, as SQL: `match` starts a word in the description or counterparty, ignoring case
  * (server/providers/dedupe.ts `startsWord` in JS). "fee" matches "Bank fee" but not "Coffee".
@@ -52,7 +66,7 @@ export function textMatches(text: string): SQL {
 function ruleMatches(text: string): SQL {
   const patterns = sqliteLowerForms(text).flatMap((form) => {
     const needle = escapeLike(form)
-    return [`${needle}%`, ...[" ", "*", ".", "/", "-", ",", "(", ":"].map((before) => `%${escapeLike(before)}${needle}%`)]
+    return [`${needle}%`, ...WORD_STARTS.map((before) => `%${escapeLike(before)}${needle}%`)]
   })
   const column = (value: SQL) => or(...patterns.map((pattern) => sql`${value} like ${pattern} escape '\\'`))!
   return or(column(sql`lower(${transaction.description})`), column(sql`lower(coalesce(${transaction.counterparty}, ''))`))!
@@ -138,17 +152,74 @@ export async function applyRule(
 
 /**
  * The rules of the caller's household applied to the uncategorized, unlocked transactions of some of the accounts they
- * may change (after a move: their own, in their new household).
+ * may change (after a move: their own, in their new household). Reads the rows once, decides in JS what each rule would
+ * do in turn (as one update per rule did), and writes by id, checking each row is still undecided.
  */
 export async function applyRulesTo(who: Pick<Member, "userId" | "householdId">, accountIds: string[]) {
   if (!accountIds.length) return
-  const rules = await db.select().from(rule).where(eq(rule.householdId, who.householdId))
-  for (const entry of rules)
-    for (let index = 0; index < accountIds.length; index += 80) {
-      const accounts = and(writableTransactions(who), inArray(transaction.accountId, accountIds.slice(index, index + 80)))!
-      if (entry.exclude) await excludeMatches(accounts, entry.match)
-      if (entry.categoryId) await categorizeMatches(accounts, entry.match, entry.categoryId)
+  const rules = (await db.select().from(rule).where(eq(rule.householdId, who.householdId))).map((entry) => ({ ...entry, matches: matchesRule(entry.match) }))
+  const files = rules.some((entry) => entry.categoryId)
+  const excludes = rules.some((entry) => entry.exclude)
+  if (!files && !excludes) return
+  const writable = writableTransactions(who)
+  const undecided = and(isNull(transaction.excludeSource), or(isNull(transaction.categorySource), ne(transaction.categorySource, "manual")))
+  const filed = new Map<string, string[]>()
+  const excluded: string[] = []
+  for (const ids of chunks(accountIds)) {
+    const rows = await db
+      .select({
+        id: transaction.id,
+        description: transaction.description,
+        counterparty: transaction.counterparty,
+        categoryId: transaction.categoryId,
+        categorySource: transaction.categorySource,
+        excludeSource: transaction.excludeSource,
+      })
+      .from(transaction)
+      .where(
+        and(
+          writable,
+          inArray(transaction.accountId, ids),
+          eq(transaction.categoryLocked, false),
+          or(files ? isNull(transaction.categoryId) : undefined, excludes ? undecided : undefined),
+        ),
+      )
+    for (const row of rows) {
+      let { categoryId, categorySource, excludeSource } = row
+      for (const entry of rules) {
+        const exclude = entry.exclude && excludeSource === null && categorySource !== "manual"
+        const file = entry.categoryId && categoryId === null
+        if (!(exclude || file) || !entry.matches(row)) continue
+        if (exclude) {
+          excludeSource = "rule"
+          excluded.push(row.id)
+        }
+        if (file) {
+          categoryId = entry.categoryId
+          categorySource = "rule"
+          const list = filed.get(entry.categoryId!)
+          if (list) list.push(row.id)
+          else filed.set(entry.categoryId!, [row.id])
+        }
+      }
     }
+  }
+  // The ids travel as one JSON parameter, since D1 binds at most 100. Through `rowid`, SQLite looks the rows up; `id in
+  // (select ...)` alone makes it scan the household. Categories first: filing a row someone had cleared by hand
+  // (`categorySource` "manual") is what lets a later rule exclude it.
+  const byIds = (ids: string[]) =>
+    and(
+      writable,
+      sql`${transaction}.rowid in (select rowid from ${transaction} where id in (select value from json_each(${JSON.stringify(ids)})))`,
+      eq(transaction.categoryLocked, false),
+    )
+  const writes = [
+    ...[...filed].flatMap(([categoryId, ids]) =>
+      chunks(ids, 2000).map((part) => db.update(transaction).set({ categoryId, categorySource: "rule" }).where(and(byIds(part), isNull(transaction.categoryId)))),
+    ),
+    ...chunks(excluded, 2000).map((part) => db.update(transaction).set({ excluded: true, excludeSource: "rule" }).where(and(byIds(part), undecided))),
+  ]
+  for (const [first, ...rest] of chunks(writes, 50)) await db.batch([first!, ...rest])
 }
 
 async function categorizeMatches(accounts: SQL, match: string, categoryId: string) {
