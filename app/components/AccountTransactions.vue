@@ -6,7 +6,7 @@ const props = defineProps<{ accountId: string; currency: string }>()
 const { data, status, error, refresh } = useScopedFetch<TransactionPage | null>("/api/transactions", {
   key: "transactions",
   unscoped: true,
-  query: () => ({ account: props.accountId, excluded: "hide", limit: 12 }),
+  query: () => ({ account: props.accountId, excluded: "hide", limit: 12, totals: 0 }),
   default: () => null,
 })
 const { find } = useCategories()

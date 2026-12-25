@@ -43,7 +43,7 @@ async function remove(category: Category) {
   if (!confirmed) return
   try {
     await $fetch(`/api/categories/${category.id}`, { method: "DELETE" })
-    await Promise.all([refreshNuxtData("categories"), refreshNuxtData("rules")])
+    await Promise.all([refresh(), refreshNuxtData("rules")])
   } catch (cause) {
     notify.error(cause, translate('couldnTDeleteTheCategory'))
   }
