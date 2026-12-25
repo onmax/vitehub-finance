@@ -58,6 +58,7 @@ export function useFxRates() {
     query: computed(() => ({ to: currency.value })),
     default: () => null,
     getCachedData: cachedUnlessRefreshed,
+    dedupe: "defer",
   })
 }
 
