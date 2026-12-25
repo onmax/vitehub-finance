@@ -44,7 +44,7 @@ const virtualizer = useVirtualizer(computed(() => ({
   getItemKey: (index: number) => { const item = items.value[index]!; return typeof item === "string" ? `day:${(items.value[index + 1] as Transaction).id}` : item.id },
   overscan: 12,
 })))
-const visible = computed(() => virtualizer.value.getVirtualItems().map(({ key, index, start }) => ({ key, index, start, item: items.value[index]! })))
+const visible = computed(() => virtualizer.value.getVirtualItems().map(({ key, index, start }) => ({ key: String(key), index, start, item: items.value[index]! })))
 const measure = (el: unknown) => { if (el instanceof Element) virtualizer.value.measureElement(el) }
 
 // UTable rows are buttons for the mouse; Enter and Space open them from the keyboard too.
