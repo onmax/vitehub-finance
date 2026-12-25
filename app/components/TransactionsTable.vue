@@ -41,7 +41,7 @@ const virtualizer = useVirtualizer(computed(() => ({
   count: desktop.value ? 0 : items.value.length,
   getScrollElement: () => (desktop.value ? null : scroller()),
   estimateSize: (index: number) => (typeof items.value[index] === "string" ? 29 : 57),
-  getItemKey: (index: number) => { const item = items.value[index]!; return typeof item === "string" ? `day:${item}` : item.id },
+  getItemKey: (index: number) => { const item = items.value[index]!; return typeof item === "string" ? `day:${(items.value[index + 1] as Transaction).id}` : item.id },
   overscan: 12,
 })))
 const visible = computed(() => virtualizer.value.getVirtualItems().map(({ key, index, start }) => ({ key, index, start, item: items.value[index]! })))
@@ -83,7 +83,8 @@ function onKeydown(event: KeyboardEvent) {
       :on-select="(_event: Event, row: { original: Transaction }) => emit('open', row.original)"
       :ui="{
         base: 'table-fixed',
-        thead: 'bg-default/90',
+        // The header sticks inside the panel's body, whose padding would leave a gap above it.
+        thead: 'bg-default/90 -top-6',
         th: 'px-4 first:ps-4 sm:first:ps-6 last:pe-4 sm:last:pe-6',
         td: 'px-4 first:ps-4 sm:first:ps-6 last:pe-4 sm:last:pe-6 text-default',
         tr: 'cursor-pointer',
@@ -158,12 +159,13 @@ function onKeydown(event: KeyboardEvent) {
       </template>
     </UTable>
 
-    <div v-else class="relative" :style="{ height: `${virtualizer.getTotalSize()}px` }">
+    <div v-else role="list" class="relative" :style="{ height: `${virtualizer.getTotalSize()}px` }">
       <div
         v-for="{ key, index, start, item } in visible"
         :key="key"
         :ref="measure"
         :data-index="index"
+        :role="typeof item === 'string' ? undefined : 'listitem'"
         class="absolute inset-x-0 top-0"
         :style="{ transform: `translateY(${start}px)` }"
       >
