@@ -1,15 +1,16 @@
-import { eq, isNull } from "drizzle-orm"
+import { and, eq, isNull, type SQL } from "drizzle-orm"
 import { db } from "vite-hub/database"
 import { financialAccount, holding } from "../databases/default"
 import type { ProviderHolding } from "../providers/types"
 import { METALS, valueHoldings } from "./prices"
+import { guardedRows } from "./batch"
 import { recordSnapshot } from "./snapshots"
 
 // D1 binds at most 100 parameters per statement: a holding binds 7.
 const HOLDING_CHUNK = 12
 
 /** Swaps what an account holds for `holdings`, priced. */
-export async function replaceHoldings(accountId: string, holdings: Array<ProviderHolding & { priceMinor: number | null; valueMinor: number }>) {
+export async function replaceHoldings(accountId: string, holdings: Array<ProviderHolding & { priceMinor: number | null; valueMinor: number }>, guard?: SQL) {
   const values = holdings.map((entry) => ({
     id: crypto.randomUUID(),
     accountId,
@@ -19,11 +20,17 @@ export async function replaceHoldings(accountId: string, holdings: Array<Provide
     priceMinor: entry.priceMinor ?? undefined,
     valueMinor: entry.valueMinor,
   }))
+  const keys = ["id", "accountId", "symbol", "name", "quantity", "priceMinor", "valueMinor"] as const
   const inserts = []
-  for (let index = 0; index < values.length; index += HOLDING_CHUNK)
-    inserts.push(db.insert(holding).values(values.slice(index, index + HOLDING_CHUNK)).onConflictDoNothing())
+  for (let index = 0; index < values.length; index += HOLDING_CHUNK) {
+    const chunk = values.slice(index, index + HOLDING_CHUNK)
+    const insert = guard
+      ? db.insert(holding, ...keys).select(guardedRows(holding, keys, chunk, guard))
+      : db.insert(holding).values(chunk)
+    inserts.push(insert.onConflictDoNothing())
+  }
   // D1 runs a batch in one transaction, so a failed insert leaves the previous holdings intact.
-  await db.batch([db.delete(holding).where(eq(holding.accountId, accountId)), ...inserts])
+  await db.batch([db.delete(holding).where(and(eq(holding.accountId, accountId), guard)), ...inserts])
 }
 
 const priced = <H extends { symbol: string; quantity: number }>(holdings: H[], currency: string) =>
