@@ -58,7 +58,7 @@ const aliases = registerHooks({
     return next(specifier, context)
   },
 })
-const { applyRule, applyRulesTo, matchesRule, ruleMatches } = await import("../server/utils/categorize.ts")
+const { applyRule, applyRulesTo, matchesRule, ruleMatches, ruleText } = await import("../server/utils/categorize.ts")
 const { transaction } = await import("../server/databases/default/index.ts")
 aliases.deregister()
 
@@ -193,11 +193,12 @@ test("matchesRule finds the same rows as the SQL ruleMatches", async () => {
   const texts = [...Array.from({ length: 700 }, text), ...punctuation.map((char) => `x${char}fee`), ...punctuation.map((char) => `fee${char}x`), "", "fee", "Bank fee", "Coffee"]
   texts.forEach((description, index) => row(`g${index}`, description, { counterparty: index % 3 === 0 ? null : index % 3 === 1 ? "" : text() }))
   const rows = sqlite.prepare(`SELECT id, description, counterparty FROM "transaction"`).all()
+  const folded = rows.map((row) => ({ id: row.id, ...ruleText(row) }))
   let matched = 0
   for (const needle of needles(texts)) {
     const inSql = (await globalThis.__APPLY_RULES_MOCK__.db.select({ id: transaction.id }).from(transaction).where(ruleMatches(needle))).map((entry) => entry.id).sort()
     const matches = matchesRule(needle)
-    const inJs = rows.filter(matches).map((entry) => entry.id).sort()
+    const inJs = folded.filter(matches).map((entry) => entry.id).sort()
     assert.deepEqual(inJs, inSql, `rule ${JSON.stringify(needle)}`)
     matched += inSql.length
   }
