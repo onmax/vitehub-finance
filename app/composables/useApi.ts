@@ -31,7 +31,7 @@ export function useScopedFetch<T>(url: MaybeRefOrGetter<string>, options: Scoped
       default: options.default ?? ((): T => undefined as T),
       lazy: options.lazy ?? true,
       immediate: options.immediate,
-      // The sidebar and a page can ask for the same key at once (the overview's `attention`): share one request.
+      // The sidebar and a page can ask for the same key at once (the account list): share one request.
       dedupe: "defer",
     },
   )

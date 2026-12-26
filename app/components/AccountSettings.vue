@@ -125,7 +125,7 @@ async function remove() {
   deleting.value = true
   try {
     await $fetch(`/api/accounts/${props.account.id}`, { method: "DELETE" })
-    await refreshStems("accounts", "overview", "transactions", "recurring", "forecast")
+    await refreshStems("sync-status", "accounts", "overview", "transactions", "recurring", "forecast")
     notify.success(translate('accountDeleted'))
     await navigateTo("/accounts")
   } catch (cause) {

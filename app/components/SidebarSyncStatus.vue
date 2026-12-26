@@ -8,7 +8,10 @@ import type { SyncStatus } from "#shared/api"
 // ("sync-status") after starting a sync.
 defineProps<{ collapsed?: boolean }>()
 const scope = useScope()
-const { data: status, refresh } = useFetch<SyncStatus | null>("/api/sync/status", { key: "sync-status", query: { scope }, default: () => null, lazy: true })
+const { data: status, refresh, clear } = useFetch<SyncStatus | null>("/api/sync/status", { key: "sync-status", query: { scope }, default: () => null, lazy: true })
+
+// The poll uses one key across scopes. Drop the previous view's names and badges before fetching the next.
+watch(scope, () => clear(), { flush: "sync" })
 
 const syncing = computed(() => status.value?.syncing ?? [])
 const attention = computed(() => status.value?.attention ?? [])
@@ -25,9 +28,9 @@ const { start } = useTimeoutFn(
 watch(() => syncing.value.length, () => start())
 useEventListener(document, "visibilitychange", () => document.visibilityState === "visible" && refresh())
 watch(
-  () => syncing.value.length,
-  (now, before) => {
-    if (before && !now) void refreshStems("overview", "accounts", "account", "transactions", "flow", "budgets", "alerts", "forecast", "recurring", "connections", "goals")
+  [scope, () => syncing.value.length],
+  ([view, now], [previousView, before]) => {
+    if (view === previousView && before && !now) void refreshStems("overview", "accounts", "account", "transactions", "flow", "budgets", "alerts", "forecast", "recurring", "connections", "goals")
   },
 )
 
