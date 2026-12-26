@@ -1,4 +1,5 @@
 import { and, eq, inArray, like, or } from "drizzle-orm"
+import type { BatchItem } from "drizzle-orm/batch"
 import { useAuth } from "vite-hub/auth/server"
 import { db } from "vite-hub/database"
 import { kv } from "vite-hub/kv"
@@ -22,6 +23,7 @@ import {
   transactionReview,
   user as users,
 } from "../databases/default"
+import { writeBatches } from "../utils/batch"
 import { detectRecurring } from "../utils/recurring"
 import { backfillSnapshots, recordSnapshot } from "../utils/snapshots"
 import { detectTransfers } from "../utils/transfers"
@@ -35,9 +37,9 @@ const DAY = 24 * 60 * 60 * 1000
 const SEEDED = "demo:seeded"
 const id = () => crypto.randomUUID()
 
-/** Runs `insert` over `rows` in chunks that stay under D1's 100 bound parameters a statement. */
-async function inChunks<T>(rows: T[], size: number, insert: (chunk: T[]) => Promise<unknown>) {
-  for (let index = 0; index < rows.length; index += size) await insert(rows.slice(index, index + size))
+/** One statement per chunk of `rows`, each under D1's 100 bound parameters. */
+function inChunks<T>(rows: T[], size: number, insert: (chunk: T[]) => BatchItem<"sqlite">) {
+  return Array.from({ length: Math.ceil(rows.length / size) }, (_, index) => insert(rows.slice(index * size, (index + 1) * size)))
 }
 
 /**
@@ -106,20 +108,22 @@ async function build(today: string) {
   const pablo = await signUp("pablo")
   const householdId = lucia.householdId
   const owners: Record<DemoPerson, string> = { lucia: lucia.userId, pablo: pablo.userId }
-  await db.update(organization).set({ name: DEMO_HOUSEHOLD }).where(eq(organization.id, householdId))
-  await db.delete(rule).where(eq(rule.householdId, pablo.householdId))
-  await db.delete(category).where(eq(category.householdId, pablo.householdId))
-  await db.delete(householdSettings).where(eq(householdSettings.householdId, pablo.householdId))
-  await db.delete(member).where(eq(member.organizationId, pablo.householdId))
-  await db.delete(organization).where(eq(organization.id, pablo.householdId))
-  await db.insert(member).values({ id: id(), organizationId: householdId, userId: pablo.userId, role: "member" })
-  await db.update(users).set({ emailVerified: true }).where(inArray(users.id, [lucia.userId, pablo.userId]))
-  // Sign-up opened sessions nobody holds.
-  await db.delete(session).where(inArray(session.userId, [lucia.userId, pablo.userId]))
-  await db
-    .insert(householdSettings)
-    .values({ householdId, currency: "EUR", shareNewAccounts: true })
-    .onConflictDoUpdate({ target: householdSettings.householdId, set: { currency: "EUR", shareNewAccounts: true } })
+  await writeBatches([
+    db.update(organization).set({ name: DEMO_HOUSEHOLD }).where(eq(organization.id, householdId)),
+    db.delete(rule).where(eq(rule.householdId, pablo.householdId)),
+    db.delete(category).where(eq(category.householdId, pablo.householdId)),
+    db.delete(householdSettings).where(eq(householdSettings.householdId, pablo.householdId)),
+    db.delete(member).where(eq(member.organizationId, pablo.householdId)),
+    db.delete(organization).where(eq(organization.id, pablo.householdId)),
+    db.insert(member).values({ id: id(), organizationId: householdId, userId: pablo.userId, role: "member" }),
+    db.update(users).set({ emailVerified: true }).where(inArray(users.id, [lucia.userId, pablo.userId])),
+    // Sign-up opened sessions nobody holds.
+    db.delete(session).where(inArray(session.userId, [lucia.userId, pablo.userId])),
+    db
+      .insert(householdSettings)
+      .values({ householdId, currency: "EUR", shareNewAccounts: true })
+      .onConflictDoUpdate({ target: householdSettings.householdId, set: { currency: "EUR", shareNewAccounts: true } }),
+  ])
 
   const categories = new Map(
     (await db.select({ id: category.id, name: category.name }).from(category).where(eq(category.householdId, householdId))).map((row) => [
@@ -132,7 +136,9 @@ async function build(today: string) {
   // This morning's sync, never in the future when the demo seeds itself before the 05:00 schedule.
   const synced = new Date(Math.min(Date.now() - 60_000, Date.parse(`${today}T05:03:00Z`)))
   const connectionIds = new Map(scenario.connections.map((entry) => [entry.key, id()]))
-  await db.insert(connection).values(
+  // Every row the scenario describes, parents first, in a few batches instead of a round trip (and a commit) each.
+  const writes: Array<BatchItem<"sqlite">> = []
+  writes.push(db.insert(connection).values(
     scenario.connections.map((entry) => ({
       id: connectionIds.get(entry.key)!,
       householdId,
@@ -147,7 +153,7 @@ async function build(today: string) {
       consentExpiresAt: entry.consentDays === null ? undefined : new Date(Date.parse(`${today}T12:00:00Z`) + entry.consentDays * DAY),
       lastSyncedAt: synced,
     })),
-  )
+  ))
   // A week of quiet daily syncs for each connection's history.
   const runs = scenario.connections.flatMap((entry, index) =>
     Array.from({ length: 7 }, (_, day) => {
@@ -163,11 +169,11 @@ async function build(today: string) {
       }
     }),
   )
-  await inChunks(runs, 12, (chunk) => db.insert(syncRun).values(chunk))
+  writes.push(...inChunks(runs, 12, (chunk) => db.insert(syncRun).values(chunk)))
 
   const accountIds = new Map(scenario.accounts.map((entry) => [entry.key, id()]))
   const now = new Date()
-  await inChunks(scenario.accounts, 5, (chunk) =>
+  writes.push(...inChunks(scenario.accounts, 5, (chunk) =>
     db.insert(financialAccount).values(
       chunk.map((entry) => ({
         id: accountIds.get(entry.key)!,
@@ -186,10 +192,10 @@ async function build(today: string) {
         balanceUpdatedAt: entry.connection ? synced : now,
       })),
     ),
-  )
-  await db.insert(holding).values(
+  ))
+  writes.push(db.insert(holding).values(
     scenario.holdings.map(({ account, ...entry }) => ({ id: id(), accountId: accountIds.get(account)!, ...entry })),
-  )
+  ))
 
   const rows = scenario.transactions.map((entry, index) => ({
     id: id(),
@@ -207,18 +213,18 @@ async function build(today: string) {
     hidden: entry.hidden ? true : undefined,
   }))
   // Up to 16 values a row once defaults are counted: six rows a statement.
-  await inChunks(rows, 6, (chunk) => db.insert(transaction).values(chunk))
+  writes.push(...inChunks(rows, 6, (chunk) => db.insert(transaction).values(chunk)))
 
   const reviewed = rows.filter(row => row.date < addDays(today, -7)).map(row => ({ transactionId: row.id, reviewedAt: new Date(`${row.date}T12:00:00Z`), reviewedBy: scenario.accounts.find(account => accountIds.get(account.key) === row.accountId)?.owner === "pablo" ? owners.pablo : owners.lucia, revision: id() }))
-  await inChunks(reviewed, 12, chunk => db.insert(transactionReview).values(chunk))
+  writes.push(...inChunks(reviewed, 12, chunk => db.insert(transactionReview).values(chunk)))
 
   const snapshots = scenario.snapshots.map((entry) => ({ accountId: accountIds.get(entry.account)!, date: entry.date, balanceMinor: entry.balanceMinor }))
-  await inChunks(snapshots, 30, (chunk) => db.insert(balanceSnapshot).values(chunk).onConflictDoNothing())
+  writes.push(...inChunks(snapshots, 30, (chunk) => db.insert(balanceSnapshot).values(chunk).onConflictDoNothing()))
 
-  await db.insert(budget).values(
+  writes.push(db.insert(budget).values(
     scenario.budgets.map((entry) => ({ id: id(), householdId, categoryId: categoryId(entry.category)!, amountMinor: entry.amountMinor })),
-  )
-  await inChunks(scenario.goals, 6, (chunk) =>
+  ))
+  writes.push(...inChunks(scenario.goals, 6, (chunk) =>
     db.insert(goal).values(
       chunk.map((entry) => ({
         id: id(),
@@ -233,7 +239,8 @@ async function build(today: string) {
         accountId: entry.account ? accountIds.get(entry.account) : undefined,
       })),
     ),
-  )
+  ))
+  await writeBatches(writes)
 
   // What a sync does after writing transactions: recurring series and the balance history behind the charts.
   const allAccounts = [...accountIds.values()]
