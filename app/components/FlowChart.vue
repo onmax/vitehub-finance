@@ -83,11 +83,20 @@ const fit = (text: string) => {
 const share = (minor: number) => formatPercent(minor / Math.max(1, hubTotal.value))
 const opens = (node: LaidNode) => node.node !== null && node.node.kind !== "savings" && node.node.kind !== "kept"
 
+// Hover and focus change the highlight, but the labels only depend on the flow and display preferences.
+const labels = computed(() => layout.value?.nodes.map((node) => {
+  const amount = format(node.node?.amountMinor ?? hubTotal.value, props.flow.currency)
+  const aria = node.node ? translate('flowNodeLabel', { name: node.node.name, amount, action: opens(node) ? translate('showTransactions') : '' }) : undefined
+  return { node, amount, aria }
+}))
+
 const detail = computed(() => {
-  const node = layout.value?.nodes.find((entry) => entry.key === active.value)
-  if (!node?.node) return null
+  const label = labels.value?.find(({ node }) => node.key === active.value)
+  if (!label) return null
+  const { node, amount } = label
+  if (!node.node) return null
   const side = node.side === "source" ? translate('ofMoneyIn') : translate('ofMoneyOut')
-  return translate('flowDetail', { name: node.node.name, amount: format(node.node.amountMinor, props.flow.currency), share: share(node.node.amountMinor), side })
+  return translate('flowDetail', { name: node.node.name, amount, share: share(node.node.amountMinor), side })
 })
 
 const summary = computed(() => {
@@ -125,11 +134,11 @@ function open(node: LaidNode) {
         />
       </g>
       <g
-        v-for="node in layout.nodes"
+        v-for="{ node, amount, aria } in labels"
         :key="node.key"
         :tabindex="opens(node) ? 0 : -1"
         :role="opens(node) ? 'link' : undefined"
-        :aria-label="node.node ? $t('flowNodeLabel', { name: node.node.name, amount: format(node.node.amountMinor, flow.currency), action: opens(node) ? $t('showTransactions') : '' }) : undefined"
+        :aria-label="aria"
         class="outline-none"
         :class="opens(node) && 'cursor-pointer'"
         @pointerenter="active = node.key"
@@ -161,7 +170,7 @@ function open(node: LaidNode) {
         />
         <template v-if="node.side === 'hub'">
           <text :x="((node.x0 ?? 0) + (node.x1 ?? 0)) / 2" :y="(node.y0 ?? 0) - 10" text-anchor="middle" class="fill-(--ui-text-muted) text-[11px] font-medium">
-            {{ hubLabel }} · <tspan class="fill-(--ui-text-highlighted) tabular-nums">{{ format(hubTotal, flow.currency) }}</tspan>
+            {{ hubLabel }} · <tspan class="fill-(--ui-text-highlighted) tabular-nums">{{ amount }}</tspan>
           </text>
         </template>
         <template v-else-if="node.node">
@@ -173,7 +182,7 @@ function open(node: LaidNode) {
           >
             <tspan dy="-0.2em" class="fill-(--ui-text) font-medium">{{ fit(node.node.name) }}</tspan>
             <tspan :x="node.side === 'source' ? (node.x0 ?? 0) - 8 : (node.x1 ?? 0) + 8" dy="1.25em" class="fill-(--ui-text-muted) tabular-nums">
-              {{ format(node.node.amountMinor, flow.currency) }}
+              {{ amount }}
             </tspan>
           </text>
         </template>
