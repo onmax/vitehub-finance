@@ -161,6 +161,10 @@ get categories from rules, or the transfer category when the provider marks them
 category, so they leave spending; `detectRecurring` (server/utils/recurring.ts) runs on the touched accounts. The daily
 Schedule (`server/schedules/daily.ts`) dispatches every active connection through `#dispatch`.
 
+On Cloudflare the dispatch (`server/dispatch/queue.ts`) saves the `sync_run` as `running` before it queues the message and
+sends its id along, so `GET /api/sync/status` shows the sync while it waits and the browser refreshes when it ends. A
+handler that skips the sync must delete that run. After starting a sync, refresh `sync-status` in the browser.
+
 A manual sync holds the lease `sync:<connection id>` from ViteHub's `useLeases()` while it runs, so of two at once only
 one runs; it frees the lease when it ends (or the lease lapses after ten minutes). `POST /api/connections/:id/sync`
 answers 409 while the lease is held. Rate limits use ViteHub's `requireRateLimit` with literal `limit` and `window` at the

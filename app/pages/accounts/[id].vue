@@ -80,7 +80,7 @@ async function syncNow() {
   syncing.value = true
   try {
     await $fetch(`/api/connections/${account.value.connectionId}/sync`, { method: "POST" })
-    await Promise.all([refresh(), refreshStems("transactions", "accounts", "overview")])
+    await Promise.all([refresh(), refreshStems("transactions", "accounts", "overview", "sync-status")])
     notify.success(translate('synced2'))
   } catch (cause) {
     notify.error(cause, translate('syncFailed'))

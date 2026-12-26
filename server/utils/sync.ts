@@ -269,8 +269,10 @@ const loggable = (failures: AccountFailure[]) => failures.map(({ accountId, code
  *
  * Each run is one wide event (`action: "sync"`), whether a request, the Queue, or the daily Schedule started it: the
  * connection, provider, trigger, accounts, rows added, duration, and the failure's codes and account ids.
+ *
+ * `queuedRunId` is the run the Queue's dispatch already saved (server/dispatch/queue.ts).
  */
-export async function syncConnection(connectionId: string, trigger: SyncTrigger) {
+export async function syncConnection(connectionId: string, trigger: SyncTrigger, queuedRunId?: string) {
   const log = createLogger({ action: "sync", sync: { connectionId, trigger } })
   // A manual sync holds the connection's lease while it runs, so of two at once only one runs.
   const [leaseError, lease] = trigger === "manual" ? await useLeases().acquire(syncLeaseKey(connectionId), { ttl: SYNC_LEASE_TTL }) : []
@@ -278,9 +280,10 @@ export async function syncConnection(connectionId: string, trigger: SyncTrigger)
     if (leaseError) throw leaseError
     if (lease === null) {
       log.set({ sync: { skipped: "syncing" } })
+      await dropQueuedRun(queuedRunId)
       return { added: 0, error: null }
     }
-    return await runSync(connectionId, trigger, log)
+    return await runSync(connectionId, trigger, log, queuedRunId)
   } catch (error) {
     log.set({ sync: { retry: true } })
     throw error
@@ -296,17 +299,37 @@ const SYNC_LEASE_TTL = 10 * 60
 /** The lease a manual sync of the connection holds. `useLeases().get()` on it tells whether one runs now. */
 export const syncLeaseKey = (connectionId: string) => `sync:${connectionId}`
 
-async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestLogger) {
+/** A sync that turns out to have nothing to do leaves no run behind, so nothing shows as syncing. */
+async function dropQueuedRun(id: string | undefined) {
+  if (id) await db.delete(syncRun).where(and(eq(syncRun.id, id), eq(syncRun.status, "running")))
+}
+
+/** Starts the run the dispatch saved, or a new one: inline syncs have none, and a retry keeps the failed one it follows. */
+async function startRun(connectionId: string, trigger: SyncTrigger, queuedId: string | undefined) {
+  if (queuedId) {
+    const [queued] = await db
+      .update(syncRun)
+      .set({ startedAt: new Date() })
+      .where(and(eq(syncRun.id, queuedId), eq(syncRun.status, "running")))
+      .returning({ id: syncRun.id })
+    if (queued) return queued.id
+  }
+  const id = crypto.randomUUID()
+  await db.insert(syncRun).values({ id, connectionId, trigger, status: "running" })
+  return id
+}
+
+async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestLogger, queuedRunId?: string) {
   const [row] = await db.select().from(connection).where(eq(connection.id, connectionId)).limit(1)
   // Deleted meanwhile, still waiting for its bank, or removed: nothing to do.
   if (!row || row.provider === "manual" || row.status === "pending" || row.status === "revoked") {
     log.set({ sync: { skipped: row ? row.status : "missing" } })
+    await dropQueuedRun(queuedRunId)
     return { added: 0, error: null }
   }
   log.set({ householdId: row.householdId, sync: { provider: row.provider, initial: trigger === "link" || !row.lastSyncedAt } })
 
-  const runId = crypto.randomUUID()
-  await db.insert(syncRun).values({ id: runId, connectionId, trigger, status: "running" })
+  const runId = await startRun(connectionId, trigger, queuedRunId)
   const started = Date.now()
   try {
     const credentials = await unseal<unknown>(row.credentials).catch(() => {

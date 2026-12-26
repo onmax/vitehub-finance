@@ -1,0 +1,116 @@
+import assert from "node:assert/strict"
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs"
+import { registerHooks } from "node:module"
+import { DatabaseSync } from "node:sqlite"
+import test, { beforeEach } from "node:test"
+import { fileURLToPath, pathToFileURL } from "node:url"
+
+const root = fileURLToPath(new URL("..", import.meta.url))
+const { drizzle } = await import(pathToFileURL(realpathSync(`${root}/node_modules/drizzle-orm/d1.js`)).href)
+
+const sqlite = new DatabaseSync(":memory:")
+for (const entry of readdirSync(`${root}/server/databases/default/migrations`).sort()) {
+  const path = `${root}/server/databases/default/migrations/${entry}/migration.sql`
+  if (existsSync(path)) sqlite.exec(readFileSync(path, "utf8").replaceAll("--> statement-breakpoint", ""))
+}
+const statement = (sql, bound = []) => ({
+  bind: (...params) => statement(sql, params),
+  raw: async () => {
+    const prepared = sqlite.prepare(sql)
+    prepared.setReturnArrays(true)
+    return prepared.all(...bound)
+  },
+  all: async () => ({ results: sqlite.prepare(sql).all(...bound), success: true, meta: {} }),
+  run: async () => (sqlite.prepare(sql).run(...bound), { results: [], success: true, meta: {} }),
+})
+
+/** What the Queue holds, and how the bank and the lease answer. */
+const world = (globalThis.__QUEUED_SYNC__ = {
+  db: drizzle({ prepare: (sql) => statement(sql) }),
+  messages: [],
+  sendError: undefined,
+  bank: undefined,
+  leased: false,
+})
+
+const mocks = {
+  "vite-hub/database": "const w = globalThis.__QUEUED_SYNC__; export const db = w.db; export const defineDatabase = (x) => x; export const useLeases = () => ({ acquire: async () => w.leased ? [null, null] : [null, { release: async () => {} }] })",
+  "vite-hub/queue": "const w = globalThis.__QUEUED_SYNC__; export const sendQueue = async (_, message) => w.sendError ? [w.sendError] : (w.messages.push(message), [null])",
+  "vite-hub/kv": "export const kv = {}",
+  "vite-hub/cache": "export const defineCachedFunction = () => async (base) => ({ at: Date.now(), rates: { [base]: 1 } })",
+  "vite-hub/env": "export const useServerEnv = () => ({ enableBanking: {}, finance: {}, coingecko: {} })",
+  "evlog": "export const log = { set() {}, emit() {}, warn() {}, info() {}, error() {} }; export const createLogger = () => log",
+  "../providers/index": "export const WALLET_PROVIDERS = []; export const providerFor = () => () => globalThis.__QUEUED_SYNC__.bank()",
+  // Node can't strip these files' parameter properties.
+  "../providers/types": "export class ProviderError extends Error { constructor(code, message) { super(message); this.code = code } } export const providerMessageCode = () => 'providerUnavailable'; export const USER_AGENT = 'test'",
+  "../providers/enable-banking": "export const sessionDigest = async () => ''; export const listBanks = async () => []; export const startAuth = async () => ({}); export const bankApplication = async () => ({}); export const createSession = async () => ({}); export const deleteSession = async () => {}",
+  "./crypto": "export const unseal = async () => ({}); export const seal = async () => 'sealed'",
+}
+const hooks = registerHooks({
+  resolve(specifier, context, next) {
+    if (specifier in mocks) return { url: `data:text/javascript;base64,${Buffer.from(mocks[specifier]).toString("base64")}`, shortCircuit: true }
+    if (specifier.startsWith("#shared/")) return next(new URL(`../shared/${specifier.slice(8)}.ts`, import.meta.url).href, context)
+    if (specifier.startsWith(".") && !/\.\w+$/.test(specifier))
+      for (const path of [`${specifier}.ts`, `${specifier}/index.ts`]) {
+        const file = new URL(path, context.parentURL)
+        if (existsSync(file)) return next(file.href, context)
+      }
+    return next(specifier, context)
+  },
+})
+const { dispatchSync } = await import("../server/dispatch/queue.ts")
+const { syncConnection } = await import("../server/utils/sync.ts")
+hooks.deregister()
+
+sqlite.exec(`
+  INSERT INTO organization (id, name, slug, created_at) VALUES ('hh', 'Home', 'home', 0);
+  INSERT INTO user (id, name, email, email_verified, created_at, updated_at) VALUES ('u1', 'Ada', 'ada@example.com', 1, 0, 0);
+  INSERT INTO household_settings (household_id, currency) VALUES ('hh', 'EUR');
+`)
+const runs = () => sqlite.prepare("SELECT id, status FROM sync_run ORDER BY rowid").all().map((row) => ({ ...row }))
+/** Delivers the next message, as server/queues/sync.ts does. */
+const deliver = (message = world.messages.shift()) => syncConnection(message.connectionId, message.trigger, message.runId)
+
+beforeEach(() => {
+  Object.assign(world, { messages: [], sendError: undefined, bank: async () => ({ accounts: [] }), leased: false })
+  sqlite.exec("DELETE FROM connection; INSERT INTO connection (id, household_id, owner_id, provider, name, status, credentials) VALUES ('c1', 'hh', 'u1', 'kraken', 'Kraken', 'active', 'sealed')")
+})
+
+test("a sync shows as running while it waits in the Queue, and finishes that same run", async () => {
+  await dispatchSync("c1", "manual")
+  const [queued] = runs()
+  assert.equal(queued.status, "running")
+  sqlite.exec("UPDATE sync_run SET created_at = 0")
+  await deliver()
+  assert.deepEqual(runs(), [{ id: queued.id, status: "succeeded" }])
+  assert.ok(sqlite.prepare("SELECT created_at FROM sync_run").get().created_at > 0, "the run starts when the sync does")
+})
+
+test("a message the Queue refuses leaves nothing syncing", async () => {
+  world.sendError = new Error("Queue unavailable")
+  await assert.rejects(dispatchSync("c1", "manual"), /Queue unavailable/)
+  assert.deepEqual(runs(), [])
+})
+
+test("a queued sync with nothing to do leaves nothing syncing", async () => {
+  await dispatchSync("c1", "manual")
+  world.leased = true
+  await deliver()
+  assert.deepEqual(runs(), [])
+
+  await dispatchSync("c1", "link")
+  sqlite.exec("UPDATE connection SET status = 'revoked'")
+  await deliver()
+  assert.deepEqual(runs(), [])
+})
+
+test("a retry after a failure is a new run; a message sent before this version still syncs", async () => {
+  await dispatchSync("c1", "manual")
+  const message = world.messages[0]
+  world.bank = async () => { throw new Error("The bank is down.") }
+  await assert.rejects(deliver(message))
+  world.bank = async () => ({ accounts: [] })
+  await deliver(message)
+  await deliver({ connectionId: "c1", trigger: "schedule" })
+  assert.deepEqual(runs().map((run) => run.status), ["failed", "succeeded", "succeeded"])
+})
