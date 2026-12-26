@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { CSV_BATCH_SIZE, csvBatches } from "../utils/csv"
 import type { AccountSummary } from "#shared/api"
 
 // A bank's CSV export into an account, in three steps: pick the file, say which column is which (guessed from the
@@ -189,18 +190,19 @@ async function runImport() {
   importing.value = true
   importError.value = ""
   progress.value = 0
-  const list = good.value.flatMap((row) => (row.ok ? [row.row] : []))
+  const list = good.value
+  let sent = 0
   const result = { added: 0, skipped: bad.value.length }
   try {
-    for (let index = 0; index < list.length; index += 500) {
-      const chunk = list.slice(index, index + 500)
+    for (const chunk of csvBatches(list)) {
       const answer = await $fetch<{ added: number; skipped: number }>(`/api/accounts/${chosenId.value}/import`, {
         method: "POST",
         body: { rows: chunk },
       })
       result.added += answer.added
       result.skipped += answer.skipped
-      progress.value = Math.min(list.length, index + chunk.length) / list.length
+      sent += chunk.length
+      progress.value = sent / list.length
     }
     await refreshStems("accounts", "account", "overview", "transactions", "recurring", "forecast", "budgets")
     notify.success(
@@ -384,7 +386,7 @@ function back() {
         </div>
         <p v-if="bad.length" class="flex items-center gap-1.5 text-sm text-muted">
           <UIcon name="i-lucide-triangle-alert" class="size-4 shrink-0 text-warning" /> {{ $t('rowCanTBeReadAndWillBeSkippedCheck', { count: formatCount(bad.length) }, bad.length) }} </p>
-        <UProgress v-if="importing && good.length > 500" :model-value="progress * 100" size="sm" :aria-label="$t('importProgress')" />
+        <UProgress v-if="importing && good.length > CSV_BATCH_SIZE" :model-value="progress * 100" size="sm" :aria-label="$t('importProgress')" />
         <p v-if="importError" class="text-sm text-error" role="alert">{{ importError }}</p>
       </div>
     </template>

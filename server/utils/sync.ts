@@ -86,13 +86,16 @@ export async function insertTransactions(
   // The same key twice in one batch (a bank repeating an id) would abort the whole insert otherwise.
   const unique = [...new Map(keyed.map((row) => [row.dedupeKey, row] as const)).values()]
   const pending = writer ? unique : await changedTransactions(account.id, unique)
+  // Imports pass one JSON parameter per statement. Bound the text and activity payloads separately.
+  const chunkSize = writer ? 250 : TRANSACTION_CHUNK
+  const batchSize = writer ? 1000 : INSERT_BATCH_ROWS
   let added = 0
-  for (let batchStart = 0; batchStart < pending.length; batchStart += INSERT_BATCH_ROWS) {
-    const batchRows = pending.slice(batchStart, batchStart + INSERT_BATCH_ROWS)
+  for (let batchStart = 0; batchStart < pending.length; batchStart += batchSize) {
+    const batchRows = pending.slice(batchStart, batchStart + batchSize)
     const statements = []
     const insertResultIndices: number[] = []
-    for (let index = 0; index < batchRows.length; index += TRANSACTION_CHUNK) {
-      const values = batchRows.slice(index, index + TRANSACTION_CHUNK).map((row) => {
+    for (let index = 0; index < batchRows.length; index += chunkSize) {
+      const values = batchRows.slice(index, index + chunkSize).map((row) => {
         const ruled = ruleActions(rules, row)
         const categoryId = ruled.categoryId ?? (row.transfer ? transferCategoryId : undefined)
         return {
@@ -116,23 +119,32 @@ export async function insertTransactions(
         }
       })
       insertResultIndices.push(statements.length)
-      statements.push(
-        db
-          .insert(transaction)
-          .values(values)
-          .onConflictDoNothing({ target: [transaction.accountId, transaction.dedupeKey] })
-          .returning({ dedupeKey: transaction.dedupeKey }),
-      )
-      // Only the fresh ids that survived deduplication exist when the next statement in the batch runs.
-      if (writer) {
+      if (!writer) {
         statements.push(
-          db.insert(transactionActivity).select(sql`
-            select null, t.id, ${writer.who.userId}, e.value
-            from json_each(${JSON.stringify(values.map((row) => transactionEvent(writer.who, "imported", row.id, writer.agent)))}) e
-            join ${transaction} t on t.id = json_extract(e.value, '$.subject')
-          `),
+          db.insert(transaction).values(values)
+            .onConflictDoNothing({ target: [transaction.accountId, transaction.dedupeKey] })
+            .returning({ dedupeKey: transaction.dedupeKey }),
         )
+        continue
       }
+      statements.push(db.all<{ dedupeKey: string }>(sql`
+        insert into ${transaction} (id, household_id, account_id, external_id, dedupe_key, date, amount_minor,
+          payment, status, currency, description, counterparty, category_id, category_source, excluded, exclude_source)
+        select value ->> 'id', ${account.householdId}, ${account.id}, value ->> 'externalId', value ->> 'dedupeKey',
+          value ->> 'date', value ->> 'amountMinor', value ->> 'payment', value ->> 'status', value ->> 'currency',
+          value ->> 'description', value ->> 'counterparty', value ->> 'categoryId', value ->> 'categorySource',
+          coalesce(value ->> 'excluded', 0), value ->> 'excludeSource'
+        from json_each(${JSON.stringify(values)}) where true
+        on conflict(account_id, dedupe_key) do nothing returning dedupe_key as dedupeKey
+      `))
+      // Only the fresh ids that survived deduplication exist when the next statement in the batch runs.
+      statements.push(
+        db.insert(transactionActivity).select(sql`
+          select null, t.id, ${writer.who.userId}, e.value
+          from json_each(${JSON.stringify(values.map((row) => transactionEvent(writer.who, "imported", row.id, writer.agent)))}) e
+          join ${transaction} t on t.id = json_extract(e.value, '$.subject')
+        `),
+      )
     }
     const [firstStmt, ...restStmts] = statements
     if (!firstStmt) continue
@@ -408,6 +420,14 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
     log.set({ sync: { skipped: "duplicate" } })
     return { added: 0, error: null }
   }
+  // A redelivery of this same run gets a different lease. Check before applying the response
+  // and again before publishing the outcome, since account writes can also outlive ownership.
+  async function checkLease() {
+    if (!leaseId) return
+    const [error, holder] = await useLeases().get(syncLeaseKey(connectionId))
+    if (error || holder?.id !== leaseId) throw new SyncLeaseBusy()
+  }
+
   const started = Date.now()
   try {
     const credentials = await unseal<unknown>(row.credentials).catch(() => {
@@ -437,12 +457,8 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
       ? (await db.select({ currency: financialAccount.currency }).from(financialAccount).where(eq(financialAccount.connectionId, row.id)))
           .map((entry) => entry.currency)
       : undefined
-    const result = await provider(credentials, { since, initial, pendingPaymentIds, paymentCurrencies }).finally(async () => {
-      if (!leaseId) return
-      // Even a redelivery of this same run has a different lease. Never apply a stale response or failure.
-      const [error, holder] = await useLeases().get(syncLeaseKey(connectionId))
-      if (error || holder?.id !== leaseId) throw new SyncLeaseBusy()
-    })
+    const result = await provider(credentials, { since, initial, pendingPaymentIds, paymentCurrencies })
+    await checkLease()
     log.set({ sync: { runId, since, fetchMs: Date.now() - started, accounts: result.accounts.length } })
 
     const [settings] = await db.select().from(householdSettings).where(eq(householdSettings.householdId, row.householdId)).limit(1)
@@ -500,6 +516,7 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
         if (written) log.set({ sync: { historyDays: written } })
       })
 
+    await checkLease()
     const partial = failures.length
       ? `Couldn't sync ${failures.length} of ${result.accounts.length} accounts. ${failures.map((failure) => failure.detail).join(" ")}`.slice(0, 500)
       : null
@@ -523,6 +540,7 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
     return { added, error: partial }
   } catch (error) {
     if (error instanceof SyncLeaseBusy) throw error
+    await checkLease()
     // The provider's words (and failed accounts' names) for the run, which only the owner reads; the stable code's copy
     // for the connection, which members who share one of its accounts read (`AccountFailure`).
     const message = errorMessage(error).slice(0, 500)
