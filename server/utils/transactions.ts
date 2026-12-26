@@ -492,9 +492,9 @@ export async function spendingByCategory(who: Member, options: FlowOptions, conv
 }
 
 /** Net category spending grouped by bank month, in one query for budget history and carry. */
-export async function spendingByMonthCategory(who: Member, options: FlowOptions, convert: Converter) {
+export async function spendingByMonthCategory(who: Member, options: FlowOptions) {
   const month = sql<string>`substr(${transaction.date}, 1, 7)`
-  const rows = await db.select({ month, categoryId: allocationCategory, currency: transaction.currency, outMinor: sql<number>`coalesce(sum(-${allocationAmount}), 0)` })
+  return db.select({ month, categoryId: allocationCategory, currency: transaction.currency, outMinor: sql<number>`coalesce(sum(-${allocationAmount}), 0)` })
     .from(transaction)
     .innerJoin(financialAccount, eq(financialAccount.id, transaction.accountId))
     .leftJoin(transactionReview, eq(transactionReview.transactionId, transaction.id))
@@ -502,6 +502,9 @@ export async function spendingByMonthCategory(who: Member, options: FlowOptions,
     .leftJoin(category, eq(category.id, allocationCategory))
     .where(and(flowConditions(who, options), or(sql`${allocationAmount} < 0`, isRefund)))
     .groupBy(month, allocationCategory, transaction.currency)
+}
+
+export function monthlyTotals(rows: Awaited<ReturnType<typeof spendingByMonthCategory>>, convert: Converter) {
   const months = new Map<string, Map<string | null, number>>()
   for (const row of rows) {
     const totals = months.get(row.month) ?? new Map<string | null, number>()
