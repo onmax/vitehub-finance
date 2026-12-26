@@ -1,5 +1,5 @@
 import { HTTPError } from "./http-error"
-import { and, desc, eq, exists, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, notExists, or, sql, type SQL } from "drizzle-orm"
+import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, notExists, or, sql, type SQL, type SQLWrapper } from "drizzle-orm"
 
 import { db } from "vite-hub/database"
 import { kv } from "vite-hub/kv"
@@ -53,15 +53,20 @@ const columns = {
   ownerName: users.name,
 }
 
-/** Transactions the caller may see (the only way this module reads them): visible accounts, without others' hidden rows. */
-function selectVisible(who: Pick<Member, "userId" | "householdId">, scope: Scope, where?: SQL) {
+function selection(who: Pick<Member, "userId" | "householdId">, scope: Scope, ids?: string[] | SQLWrapper) {
+  return ids
+    ? { account: sql`${financialAccount.id} = +${transaction.accountId}`, visible: visibleTransactionsById(who, ids, scope) }
+    : { account: eq(financialAccount.id, transaction.accountId), visible: visibleTransactions(who, scope) }
+}
+
+function selectVisible({ account, visible }: ReturnType<typeof selection>, where?: SQL) {
   return db
     .select(columns)
     .from(transaction)
-    .innerJoin(financialAccount, eq(financialAccount.id, transaction.accountId))
+    .innerJoin(financialAccount, account)
     .innerJoin(users, eq(users.id, financialAccount.ownerId))
     .leftJoin(transactionReview, eq(transactionReview.transactionId, transaction.id))
-    .where(and(visibleTransactions(who, scope), where))
+    .where(and(visible, where))
 }
 
 type Joined = Awaited<ReturnType<typeof selectVisible>>[number]
@@ -131,7 +136,10 @@ async function filterConditions(who: Member, filters: TransactionFilters) {
   const conditions: SQL[] = []
   if (filters.account) {
     await requireAccount(who, filters.account)
-    conditions.push(eq(transaction.accountId, filters.account))
+    // Keep the assignment lookup on transaction IDs even when narrowed to one account.
+    conditions.push(filters.review === "assigned-to-me"
+      ? sql`+${transaction.accountId} = ${filters.account}`
+      : eq(transaction.accountId, filters.account))
   }
   const q = filters.q?.trim()
   if (q) {
@@ -142,9 +150,11 @@ async function filterConditions(who: Member, filters: TransactionFilters) {
     const categoryId = filters.category === "none" ? null : filters.category
     conditions.push(sql`exists (select 1 from json_each(coalesce((select splits from transaction_review where transaction_id = ${transaction.id}), '[null]')) split where (case when split.value is null then ${transaction.categoryId} else json_extract(split.value, '$.categoryId') end) is ${categoryId})`)
   }
-  const reviews = (where: SQL) => db.select({ id: transactionReview.transactionId }).from(transactionReview).where(and(eq(transactionReview.transactionId, transaction.id), where))
-  if (filters.review === "needs-review") conditions.push(notExists(reviews(isNotNull(transactionReview.reviewedAt))))
-  if (filters.review === "assigned-to-me") conditions.push(exists(reviews(and(eq(transactionReview.assignedTo, who.userId), isNull(transactionReview.reviewedAt))!)))
+  if (filters.review === "needs-review") {
+    const reviewed = db.select({ id: transactionReview.transactionId }).from(transactionReview)
+      .where(and(eq(transactionReview.transactionId, transaction.id), isNotNull(transactionReview.reviewedAt)))
+    conditions.push(notExists(reviewed))
+  }
   if (filters.from) {
     if (!isIsoDate(filters.from)) throw new HTTPError({ status: 400, statusText: "from must be YYYY-MM-DD." })
     conditions.push(gte(transaction.date, filters.from))
@@ -172,12 +182,18 @@ export async function searchTransactions(
     ? and(lte(transaction.date, cursor.date), or(lt(transaction.date, cursor.date), and(eq(transaction.date, cursor.date), lt(transaction.id, cursor.id))))
     : undefined
   const shown = filters.hideExcluded ? eq(transaction.excluded, false) : undefined
-  const rowsPromise = selectVisible(who, scope, and(...conditions, shown, after))
+  // Start with the assignee index instead of probing reviews for every transaction in the household.
+  const assigned = filters.review === "assigned-to-me"
+    ? db.select({ id: transactionReview.transactionId }).from(transactionReview)
+        .where(and(eq(transactionReview.assignedTo, who.userId), isNull(transactionReview.reviewedAt)))
+    : undefined
+  const source = selection(who, scope, assigned)
+  const rowsPromise = selectVisible(source, and(...conditions, shown, after))
     .orderBy(desc(transaction.date), desc(transaction.id))
     .limit(limit + 1)
   const totalsPromise =
     options.totals !== false
-      ? Promise.all([baseCurrency(who), sumMatchRows(who, scope, and(...conditions))]).then(([{ convert }, matchRows]) => {
+      ? Promise.all([baseCurrency(who), sumMatchRows(source, and(...conditions))]).then(([{ convert }, matchRows]) => {
           const sums = sumMatchesFromRows(matchRows, convert)
           return filters.hideExcluded ? { ...sums, count: sums.count - sums.excluded } : { ...sums, excluded: 0 }
         })
@@ -196,7 +212,7 @@ export async function searchTransactions(
  * In and out (positive) over the matches, without excluded rows; `count` counts every match the caller may see, and
  * `excluded` the excluded ones among them.
  */
-function sumMatchRows(who: Member, scope: Scope, where: SQL | undefined) {
+function sumMatchRows({ account, visible }: ReturnType<typeof selection>, where: SQL | undefined) {
   return db
     .select({
       currency: transaction.currency,
@@ -206,8 +222,8 @@ function sumMatchRows(who: Member, scope: Scope, where: SQL | undefined) {
       excluded: sql<number>`coalesce(sum(case when ${transaction.excluded} = 1 then 1 else 0 end), 0)`,
     })
     .from(transaction)
-    .innerJoin(financialAccount, eq(financialAccount.id, transaction.accountId))
-    .where(and(visibleTransactions(who, scope), where))
+    .innerJoin(financialAccount, account)
+    .where(and(visible, where))
     .groupBy(transaction.currency)
 }
 
@@ -224,7 +240,7 @@ function sumMatchesFromRows(rows: Awaited<ReturnType<typeof sumMatchRows>>, conv
 }
 
 export async function getTransaction(who: Member, id: string, scope: Scope = "household") {
-  const [row] = await selectVisible(who, scope, eq(transaction.id, id)).limit(1)
+  const [row] = await selectVisible(selection(who, scope, [id])).limit(1)
   if (!row) return null
   const [partner, linked] = await Promise.all([transferPartners(who, [row]), visibleReimbursements(who, [row])])
   return toTransaction(row, who, partner(row), linked.get(id) ?? null)
@@ -290,7 +306,7 @@ export async function updateTransaction(who: Member, id: string, change: Transac
   if (change.reimbursementOf !== undefined) {
     if (change.reimbursementOf) originals.add(change.reimbursementOf)
     if (review?.reimbursementOf) {
-      const [previous] = await selectVisible(who, "household", eq(transaction.id, review.reimbursementOf)).limit(1)
+      const [previous] = await selectVisible(selection(who, "household", [review.reimbursementOf])).limit(1)
       const current: Joined = { row, review: review ?? null, accountName: account.name, ownerName: "", ownerId: account.ownerId, visibility: account.visibility, householdPermission: account.householdPermission }
       if (previous && activeRefund(previous, current)) originals.add(previous.row.id)
     }
@@ -570,11 +586,7 @@ async function linkedRefunds(who: Member, original: Joined) {
 }
 async function visibleReimbursements(who: Member, rows: Joined[]) {
   const ids = [...new Set(rows.flatMap((row) => row.review?.reimbursementOf ? [row.review.reimbursementOf] : []))]
-  const originals = new Map<string, Joined>()
-  const chunks: string[][] = []
-  for (let index = 0; index < ids.length; index += 90) chunks.push(ids.slice(index, index + 90))
-  const batches = await Promise.all(chunks.map((chunk) => selectVisible(who, "household", inArray(transaction.id, chunk))))
-  for (const found of batches) for (const row of found) originals.set(row.row.id, row)
+  const originals = await selectVisibleByIds(who, ids)
   const links = new Map<string, string>()
   for (const refund of rows) {
     const original = refund.review?.reimbursementOf ? originals.get(refund.review.reimbursementOf) : undefined
@@ -592,7 +604,7 @@ async function validateReviewChange(
 ) {
   const current: Joined = { row, review: review ?? null, accountName: account.name, ownerId: account.ownerId, ownerName: "", visibility: account.visibility, householdPermission: account.householdPermission }
   const dependents = await linkedRefunds(who, current)
-  const [linkedOriginal] = review?.reimbursementOf ? await selectVisible(who, "household", eq(transaction.id, review.reimbursementOf)).limit(1) : []
+  const [linkedOriginal] = review?.reimbursementOf ? await selectVisible(selection(who, "household", [review.reimbursementOf])).limit(1) : []
   const hasRefundLink = linkedOriginal !== undefined && activeRefund(linkedOriginal, current)
   if (change.assignedTo) {
     const [person] = await db.select({ id: member.userId }).from(member)
@@ -616,7 +628,7 @@ async function validateReviewChange(
     if (dependents.length) throw new HTTPError({ status: 400, statusText: "Unlink its refunds before splitting this transaction.", data: { code: "transactionSplitHasRefunds" } })
   }
   if (change.reimbursementOf) {
-    const [original] = await selectVisible(who, "household", eq(transaction.id, change.reimbursementOf)).limit(1)
+    const [original] = await selectVisible(selection(who, "household", [change.reimbursementOf])).limit(1)
     const audience = { ...audienceOf(current), hidden: change.hidden ?? row.hidden }
     if (!original || !sameAudience(audienceOf(original), audience) || row.amountMinor <= 0 || original.row.amountMinor >= 0 || original.row.date > row.date || original.row.currency !== row.currency || row.transferId || (change.splits === undefined ? review?.splits?.length : change.splits?.length) || original.review?.splits?.length || !original.row.categoryId)
       throw new HTTPError({ status: 400, statusText: "Choose an unsplit expense in the same currency and sharing audience for this refund.", data: { code: "transactionRefundInvalid" } })
@@ -647,11 +659,11 @@ function reviewValues(who: Member, id: string, review: ReviewRow | undefined, ch
 }
 
 export async function refundCandidates(who: Member, id: string) {
-  const [refund] = await selectVisible(who, "household", eq(transaction.id, id)).limit(1)
+  const [refund] = await selectVisible(selection(who, "household", [id])).limit(1)
   if (!refund) throw new HTTPError({ status: 404, statusText: "No such transaction." })
   if (refund.row.amountMinor < 0) return (await linkedRefunds(who, refund)).map((row) => toTransaction(row, who, null, id))
   if (refund.row.amountMinor === 0 || !canEdit(refund, who.userId)) return []
-  const rows = await selectVisible(who, "household", and(
+  const rows = await selectVisible(selection(who, "household"), and(
     eq(transaction.currency, refund.row.currency),
     lt(transaction.amountMinor, 0),
     lte(transaction.date, refund.row.date),
@@ -690,15 +702,7 @@ type UndoRecord = { at: number; userId: string; householdId: string; snapshots: 
 async function selectVisibleByIds(who: Pick<Member, "userId" | "householdId">, ids: string[]) {
   const byId = new Map<string, Joined>()
   if (!ids.length) return byId
-  const batches = await Promise.all(chunks(ids, 90).map((chunk) =>
-    db
-      .select(columns)
-      .from(transaction)
-      .innerJoin(financialAccount, sql`${financialAccount.id} = +${transaction.accountId}`)
-      .innerJoin(users, eq(users.id, financialAccount.ownerId))
-      .leftJoin(transactionReview, eq(transactionReview.transactionId, transaction.id))
-      .where(visibleTransactionsById(who, chunk)),
-  ))
+  const batches = await Promise.all(chunks(ids, 90).map((chunk) => selectVisible(selection(who, "household", chunk))))
   for (const rows of batches) for (const row of rows) byId.set(row.row.id, row)
   return byId
 }
