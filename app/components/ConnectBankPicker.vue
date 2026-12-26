@@ -49,12 +49,13 @@ const filtered = computed(() => {
 const popular = computed(() => (search.value ? [] : filtered.value.filter((bank) => bankMark(bank.name))))
 const rest = computed(() => (popular.value.length ? filtered.value.filter((bank) => !popular.value.includes(bank)) : filtered.value))
 const LIMIT = 24
-const shown = computed(() => (showAll.value || search.value ? rest.value : rest.value.slice(0, LIMIT)))
+const shown = computed(() => (showAll.value ? rest.value : rest.value.slice(0, LIMIT)))
 const lists = computed(() => [
   { id: "popular", label: translate('popularIn', { value1: names.value.of(country.value) }), banks: popular.value },
   { id: "all", label: popular.value.length ? translate('allBanks') : "", banks: shown.value },
 ])
-watch(country, () => ((search.value = ""), (showAll.value = false)))
+watch(country, () => (search.value = ""))
+watch([country, search], () => (showAll.value = false))
 
 const connecting = ref<string | null>(null)
 const connectError = ref("")
@@ -161,7 +162,7 @@ const shownError = computed(() => connectError.value || props.error || "")
           </div>
         </template>
         <UButton
-          v-if="!showAll && !search && rest.length > LIMIT"
+          v-if="!showAll && rest.length > LIMIT"
           color="neutral"
           variant="outline"
           class="self-center"
