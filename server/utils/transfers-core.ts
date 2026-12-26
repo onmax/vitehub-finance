@@ -104,7 +104,11 @@ export function pairTransfers(rows: TransferCandidate[], toBase: (minor: number,
   }
 
   const ownerWordsCache = new Map<string, string[]>()
-  const inflowsByDay = new Map<number, IndexedInflow[]>()
+  const inflowsByDay = new Map<number, {
+    currency: string | undefined
+    rows: IndexedInflow[]
+    amounts?: Map<number, IndexedInflow[]>
+  }>()
   const outflows: Array<{ row: TransferCandidate; hinted: boolean }> = []
   let inflowOrder = 0
 
@@ -115,10 +119,11 @@ export function pairTransfers(rows: TransferCandidate[], toBase: (minor: number,
       const day = dayOf(row.date)
       let bucket = inflowsByDay.get(day)
       if (!bucket) {
-        bucket = []
+        bucket = { currency: row.currency, rows: [] }
         inflowsByDay.set(day, bucket)
       }
-      bucket.push({ row, order: inflowOrder++, hinted: isHinted })
+      if (bucket.currency !== row.currency) bucket.currency = undefined
+      bucket.rows.push({ row, order: inflowOrder++, hinted: isHinted })
     } else {
       outflows.push({ row, hinted: isHinted })
     }
@@ -136,17 +141,23 @@ export function pairTransfers(rows: TransferCandidate[], toBase: (minor: number,
     for (let day = outDay - PAIR_DAYS; day <= outDay + PAIR_DAYS; day++) {
       const bucket = inflowsByDay.get(day)
       if (!bucket) continue
+      // Mixed days and FX matches need the full day in input order. Otherwise only exact amounts can pair.
+      let candidates = bucket.rows
+      if (bucket.currency === out.currency) {
+        bucket.amounts ??= Map.groupBy(bucket.rows, ({ row }) => row.amountMinor)
+        const exact = bucket.amounts.get(-out.amountMinor)
+        if (!exact) continue
+        candidates = exact
+      }
       const days = Math.abs(day - outDay)
-      for (const candidate of bucket) {
+      for (const candidate of candidates) {
         const inflow = candidate.row
-        if (used.has(inflow.id) || inflow.accountId === out.accountId) continue
         if (!outHinted && !candidate.hinted) continue
+        if (inflow.currency === out.currency && inflow.amountMinor !== -out.amountMinor) continue
+        if (used.has(inflow.id) || inflow.accountId === out.accountId) continue
         if ((out.private || inflow.private) && out.ownerId !== inflow.ownerId) continue
-        let gap: number
-        if (inflow.currency === out.currency) {
-          if (inflow.amountMinor !== -out.amountMinor) continue
-          gap = 0
-        } else {
+        let gap = 0
+        if (inflow.currency !== out.currency) {
           outBase ??= toBase(-out.amountMinor, out.currency)
           candidate.base ??= toBase(inflow.amountMinor, inflow.currency)
           gap = Math.abs(candidate.base - outBase) / Math.max(candidate.base, outBase, 1)
