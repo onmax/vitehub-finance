@@ -169,12 +169,16 @@ async function applyToSimilar(row: Transaction, categoryId: string) {
   }
 }
 
-const selectedId = ref<string | null>(null)
 const linkedTransaction = shallowRef<Transaction | null>(null)
-const selected = computed(() => rows.value.find((row) => row.id === selectedId.value) ?? (linkedTransaction.value?.id === selectedId.value ? linkedTransaction.value : null))
+const selected = computed(() => {
+  const row = linkedTransaction.value
+  if (!row || rows.value.includes(row)) return row
+  // Edits and reloads can replace the object. A deep link may still be outside the loaded pages.
+  return rows.value.find((item) => item.id === row.id) ?? row
+})
 const detailsOpen = ref(false)
 function open(row: Transaction) {
-  selectedId.value = row.id
+  linkedTransaction.value = row
   detailsOpen.value = true
   setQuery({ transaction: row.id })
 }
@@ -183,7 +187,7 @@ function onSaved(saved: Transaction) {
   if (linkedTransaction.value?.id === saved.id) linkedTransaction.value = saved
   void refreshStems("setup")
 }
-const selectedIndex = computed(() => queueRows.value.findIndex((row) => row.id === selectedId.value))
+const selectedIndex = computed(() => selected.value ? queueRows.value.indexOf(selected.value) : -1)
 function navigate(direction: -1 | 1) {
   const row = queueRows.value[selectedIndex.value + direction]
   if (row) open(row)
@@ -204,13 +208,13 @@ async function reviewAndNext() {
 
 watch(() => route.query.transaction, async (value, _old, onCleanup) => {
   if (typeof value !== "string" || !value) return
+  if (detailsOpen.value && linkedTransaction.value?.id === value) return
   const controller = new AbortController()
   onCleanup(() => controller.abort())
   try {
     const row = rows.value.find((item) => item.id === value) ?? await $fetch<Transaction>(`/api/transactions/${encodeURIComponent(value)}`, { signal: controller.signal })
     if (controller.signal.aborted) return
     linkedTransaction.value = row
-    selectedId.value = row.id
     detailsOpen.value = true
   } catch (cause) {
     if (!controller.signal.aborted) notify.error(cause, translate('transactionUnavailable'))
