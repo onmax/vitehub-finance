@@ -34,3 +34,25 @@ test("offline navigation keeps the current page on a missed import and still ope
   assert.equal(router.currentRoute.value.path, "/cached")
   assert.equal(messages.length, 1)
 })
+
+test("failed imports still reject before ViteHub checks whether to reload offline", async (t) => {
+  const target = new EventTarget()
+  Object.assign(globalThis, {
+    window: target,
+    defineNuxtPlugin: (plugin) => plugin,
+    useEventListener: (element, name, listener) => element.addEventListener(name, listener),
+  })
+  t.after(() => {
+    delete navigator.onLine
+    for (const key of ["window", "defineNuxtPlugin", "useEventListener"]) delete globalThis[key]
+  })
+  const { default: setup } = await import("../app/plugins/errors.client.ts")
+  setup({ hook() {} })
+  for (const online of [true, false]) {
+    Object.defineProperty(navigator, "onLine", { configurable: true, value: online })
+    const event = new Event("vite:preloadError", { cancelable: true })
+    assert.equal(target.dispatchEvent(event), true, "Vite must propagate the original import failure")
+    await Promise.resolve()
+    assert.equal(event.defaultPrevented, !online)
+  }
+})
