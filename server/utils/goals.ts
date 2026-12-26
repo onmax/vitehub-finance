@@ -2,9 +2,10 @@ import { and, eq, isNull, or, sql } from "drizzle-orm"
 import { db } from "vite-hub/database"
 import * as v from "valibot"
 import type { Goal } from "#shared/api"
-import { goal } from "../databases/default"
-import { requireAccount } from "./access"
-import { baseCurrency, selectAccounts } from "./accounts"
+import { financialAccount, goal } from "../databases/default"
+import { requireAccount, visibleAccounts } from "./access"
+import { type Converter, householdCurrency } from "./accounts"
+import { converterTo } from "./fx"
 import { todayIso } from "./dates"
 import { HTTPError } from "./http-error"
 import type { Member } from "./identity"
@@ -34,22 +35,38 @@ function monthsUntil(today: string, targetDate: string) {
 }
 
 export async function listGoals(who: Member): Promise<Goal[]> {
-  const [{ convert }, accounts, rows] = await Promise.all([
-    baseCurrency(who),
-    selectAccounts(who, "household"),
-    db.select().from(goal).where(mine(who)).orderBy(goal.createdAt, goal.id),
+  const [currency, rows] = await Promise.all([
+    householdCurrency(who.householdId),
+    db.select({
+      row: goal,
+      account: {
+        id: financialAccount.id, ownerId: financialAccount.ownerId, visibility: financialAccount.visibility,
+        balanceMinor: financialAccount.balanceMinor, currency: financialAccount.currency,
+      },
+    }).from(goal)
+      .leftJoin(financialAccount, and(eq(financialAccount.id, goal.accountId), visibleAccounts(who)))
+      .where(mine(who)).orderBy(goal.createdAt, goal.id),
   ])
-  const access = new Map(accounts.map(({ account }) => [account.id, account]))
-  const audienceMatches = (row: GoalRow) => {
-    const account = row.accountId ? access.get(row.accountId) : undefined
-    return !!account && (row.ownerId ? account.visibility === "private" && account.ownerId === row.ownerId : account.visibility === "household")
-  }
-  const balances = new Map(accounts.map(({ account }) => [account.id, Math.max(0, convert(account.balanceMinor, account.currency))]))
   // Account-backed allocations have the same audience as their account. Legacy links need explicit review first.
-  const accepted = rows.filter(row => row.accountId && row.allocationReviewed && !row.completedAt && audienceMatches(row))
+  const groups = new Map<string, { balanceMinor: number; currency: string; allocations: GoalRow[] }>()
+  const review = new Set<string>()
+  for (const { row, account } of rows) {
+    if (!account) continue
+    const matches = row.ownerId ? account.visibility === "private" && account.ownerId === row.ownerId : account.visibility === "household"
+    if (!row.allocationReviewed || !matches) {
+      review.add(row.id)
+      continue
+    }
+    if (row.completedAt) continue
+    const group = groups.get(account.id)
+    if (group) group.allocations.push(row)
+    else groups.set(account.id, { balanceMinor: account.balanceMinor, currency: account.currency, allocations: [row] })
+  }
   const funded = new Map<string, number>()
-  for (const [accountId, balance] of balances) {
-    const allocations = accepted.filter(row => row.accountId === accountId)
+  let convert: Converter | undefined
+  for (const { balanceMinor, currency: from, allocations } of groups.values()) {
+    if (from !== currency) convert ??= await converterTo(currency)
+    const balance = Math.max(0, convert ? convert(balanceMinor, from) : balanceMinor)
     const total = allocations.reduce((sum, row) => sum + row.savedMinor, 0)
     let remaining = Math.min(balance, total)
     for (const row of allocations) {
@@ -63,9 +80,9 @@ export async function listGoals(who: Member): Promise<Goal[]> {
       if (current < row.savedMinor) { funded.set(row.id, current + 1); remaining-- }
     }
   }
-  return rows.map(row => {
-    const unavailable = row.accountId !== null && !balances.has(row.accountId)
-    const needsReview = row.accountId !== null && (!row.allocationReviewed || !audienceMatches(row))
+  return rows.map(({ row, account }) => {
+    const unavailable = row.accountId !== null && !account
+    const needsReview = review.has(row.id)
     const savedMinor = unavailable ? 0 : row.savedMinor
     const progressMinor = row.completedAt ? savedMinor : row.accountId ? funded.get(row.id) ?? 0 : savedMinor
     const remaining = Math.max(0, row.targetMinor - progressMinor)
@@ -73,7 +90,7 @@ export async function listGoals(who: Member): Promise<Goal[]> {
       id: row.id, name: row.name, icon: row.icon, ownerId: row.ownerId, targetMinor: row.targetMinor, savedMinor,
       targetDate: row.targetDate, accountId: unavailable ? null : row.accountId, progressMinor,
       shortfallMinor: unavailable || needsReview || row.completedAt ? 0 : Math.max(0, savedMinor - progressMinor),
-      fundingUnavailable: unavailable, allocationNeedsReview: needsReview && !unavailable, completedAt: row.completedAt?.toISOString() ?? null,
+      fundingUnavailable: unavailable, allocationNeedsReview: needsReview, completedAt: row.completedAt?.toISOString() ?? null,
       monthlyNeededMinor: row.targetDate && !row.completedAt ? Math.ceil(remaining / monthsUntil(todayIso(), row.targetDate)) : null,
     }
   })
@@ -94,7 +111,9 @@ async function allocationLimit(who: Member, accountId: string, personal: boolean
   // A private allocation on shared cash would disclose its size through the household's remaining cash.
   if (personal ? account.visibility !== "private" || account.ownerId !== who.userId : account.visibility !== "household")
     throw new HTTPError({ status: 400, statusText: "Use a private account for a personal goal and a shared account for a shared goal." })
-  const { convert } = await baseCurrency(who)
+  const currency = await householdCurrency(who.householdId)
+  if (account.currency === currency) return Math.max(0, account.balanceMinor)
+  const convert = await converterTo(currency)
   return Math.max(0, convert(account.balanceMinor, account.currency))
 }
 const reserved = (accountId: string, except: string) => sql`(select coalesce(sum(saved_minor), 0) from goal where account_id = ${accountId} and id != ${except} and completed_at is null and allocation_reviewed = 1)`

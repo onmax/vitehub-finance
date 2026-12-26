@@ -108,7 +108,7 @@ const { bankLogos } = await import("../server/utils/bank-logos.ts")
 const { detectTransfers } = await import("../server/utils/transfers.ts")
 const { accountDetail, accountSummary, balanceHistory, listAccounts } = await import("../server/utils/accounts.ts")
 const { listRules, listRuleSuggestions } = await import("../server/utils/rules.ts")
-const { listGoals } = await import("../server/utils/goals.ts")
+const { createGoal, listGoals, updateGoal } = await import("../server/utils/goals.ts")
 const { moneyFlow } = await import("../server/utils/flow.ts")
 const { listBudgets } = await import("../server/utils/budgets.ts")
 const { listAlerts } = await import("../server/utils/alerts.ts")
@@ -247,10 +247,46 @@ test("balanceHistory runs window and baseline queries concurrently and carries p
   assert.equal(days?.[5]?.value, 225000)
 })
 
+test("only active, reviewed goals with visible foreign funding need rates", async (t) => {
+  sqlite.exec("SAVEPOINT goals")
+  t.after(() => {
+    offline = false
+    sqlite.exec("ROLLBACK TO goals; RELEASE goals")
+  })
+  sqlite.exec(`
+    UPDATE household_settings SET currency = 'NZD';
+    UPDATE financial_account SET currency = 'NZD';
+    INSERT INTO financial_account (id, household_id, owner_id, name, currency, balance_minor)
+      VALUES ('unused', 'hh', 'u1', 'Cash', 'USD', 200);
+  `)
+  const second = await createGoal(who, { name: "Trip", targetMinor: 100000, accountId: "acc-1", savedMinor: 40000 })
+  assert.equal((await updateGoal(who, second.id, { savedMinor: 50000 })).progressMinor, 50000)
+  sqlite.exec("UPDATE financial_account SET currency = 'USD', visibility = 'private', balance_minor = 100002")
+  const hidden = await listGoals({ ...who, userId: "u2" })
+  assert.equal(hidden.length, 2)
+  assert.ok(hidden.every(g => g.fundingUnavailable && !g.accountId && !g.savedMinor && !g.progressMinor && !g.allocationNeedsReview))
+  assert.ok((await listGoals(who)).every(g => g.allocationNeedsReview && !g.progressMinor))
+  sqlite.exec("UPDATE financial_account SET visibility = 'household'; UPDATE goal SET allocation_reviewed = 0 WHERE id = 'g-1'")
+  await updateGoal(who, second.id, { completed: true })
+  assert.ok(!fxReads.includes("NZD"))
+
+  sqlite.exec("UPDATE goal SET allocation_reviewed = 1, completed_at = NULL")
+  offline = true
+  assert.deepEqual((await listGoals(who)).map(g => g.progressMinor), [50000, 50000])
+  offline = false
+  const goals = await listGoals(who)
+  assert.deepEqual(goals.map(g => g.progressMinor), [25001, 25000])
+  assert.deepEqual(goals.map(g => g.shortfallMinor), [24999, 25000])
+  await assert.rejects(updateGoal(who, second.id, { savedMinor: 2 }), { status: 409 })
+  assert.equal((await updateGoal(who, second.id, { savedMinor: 1 })).progressMinor, 1)
+  assert.equal(fxReads.filter(base => base === "NZD").length, 2)
+})
+
 test("listGoals, moneyFlow, and listBudgets fan out independent database reads in parallel", async () => {
   resetTracking()
   const goals = await listGoals(who)
-  assert.equal(maxParallel, 3)
+  assert.equal(maxParallel, 2)
+  assert.equal(rowsRead, 2)
   assert.equal(goals.length, 1)
   assert.equal(goals[0]?.progressMinor, 50000)
 
