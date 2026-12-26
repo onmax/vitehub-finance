@@ -14,16 +14,25 @@ const syncing = computed(() => status.value?.syncing ?? [])
 const attention = computed(() => status.value?.attention ?? [])
 
 const sidebar = getCurrentScope()
-const { start } = useTimeoutFn(
-  async () => {
-    if (document.visibilityState === "visible") await refresh().catch(() => {})
-    // Leaving during a refresh cancels the request, but its promise still settles.
-    if (sidebar?.active) start()
-  },
-  () => (syncing.value.length ? 3000 : 60_000),
-)
-watch(() => syncing.value.length, () => start())
-useEventListener(document, "visibilitychange", () => document.visibilityState === "visible" && refresh())
+const { start, stop } = useTimeoutFn(poll, () => (syncing.value.length ? 3000 : 60_000), {
+  immediate: document.visibilityState === "visible",
+})
+
+function schedule() {
+  if (sidebar?.active && document.visibilityState === "visible") start()
+}
+
+async function poll() {
+  if (document.visibilityState !== "visible") return
+  await refresh().catch(() => {})
+  schedule()
+}
+
+watch(() => syncing.value.length, schedule)
+useEventListener(document, "visibilitychange", () => {
+  stop()
+  void poll()
+})
 watch(
   () => syncing.value.length,
   (now, before) => {

@@ -69,3 +69,34 @@ test("polling recovers from a drop, pauses while hidden and refreshes synced dat
   t.mock.timers.tick(1)
   assert.equal(refresh.mock.callCount(), 4)
 })
+
+test("hidden tabs cancel the timer even when a pending refresh changes the polling interval", async t => {
+  const pending = Promise.withResolvers()
+  const refresh = t.mock.fn(() => pending.promise)
+  const { data } = await mount(t, refresh)
+  const timers = t.mock.method(globalThis, "setTimeout")
+  const cancel = t.mock.method(globalThis, "clearTimeout")
+  function visibility(state) {
+    document.visibilityState = state
+    document.dispatchEvent(new Event("visibilitychange"))
+  }
+  t.after(() => { document.visibilityState = "visible" })
+  visibility("hidden")
+  assert.equal(cancel.mock.callCount(), 1)
+  t.mock.timers.tick(60_000)
+  assert.equal(timers.mock.callCount(), 0)
+  visibility("visible")
+  assert.equal(refresh.mock.callCount(), 1)
+  t.mock.timers.tick(60_000)
+  assert.equal(refresh.mock.callCount(), 1)
+  visibility("hidden")
+  data.value = { syncing: [{}] }
+  pending.resolve()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(timers.mock.callCount(), 0)
+  visibility("visible")
+  assert.equal(refresh.mock.callCount(), 2)
+  await new Promise(resolve => setImmediate(resolve))
+  t.mock.timers.tick(3000)
+  assert.equal(refresh.mock.callCount(), 3)
+})
