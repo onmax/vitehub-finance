@@ -112,6 +112,7 @@ const { createGoal, listGoals, updateGoal } = await import("../server/utils/goal
 const { moneyFlow } = await import("../server/utils/flow.ts")
 const { listBudgets } = await import("../server/utils/budgets.ts")
 const { listAlerts } = await import("../server/utils/alerts.ts")
+const { overview } = await import("../server/utils/overview.ts")
 const { forecast } = await import("../server/utils/forecast.ts")
 aliases.deregister()
 
@@ -132,6 +133,56 @@ sqlite.prepare("INSERT INTO goal (id, household_id, owner_id, name, icon, target
   .run("g-1", "hh", "Reserve", "i-lucide-target", 100000, 50000, "acc-1", now)
 
 const who = { userId: "u1", householdId: "hh", role: "owner", via: "browser" }
+
+test("overview only needs rates for visible amounts, including foreign transactions on archived accounts", async (t) => {
+  sqlite.exec("SAVEPOINT dashboard")
+  t.after(() => {
+    offline = false
+    sqlite.exec("ROLLBACK TO dashboard; RELEASE dashboard")
+  })
+  sqlite.exec(`
+    UPDATE household_settings SET currency = 'SEK';
+    UPDATE financial_account SET currency = 'SEK';
+    UPDATE "transaction" SET date = date('now'), currency = 'USD', hidden = 1;
+  `)
+  const partner = { ...who, userId: "u2" }
+  const visible = await overview(partner, "household")
+  assert.equal(visible.month.outMinor, 0)
+  assert.deepEqual(visible.recent, [])
+  assert.equal(visible.netWorthMinor, 250000)
+  assert.ok(!fxReads.includes("SEK"))
+  sqlite.exec("UPDATE financial_account SET archived = 1")
+  offline = true
+  assert.equal((await overview(who, "household")).month.outMinor, 4500)
+  offline = false
+  const result = await overview(who, "household")
+  assert.equal(result.accountCount, 0)
+  assert.equal(result.month.outMinor, 2250)
+  assert.equal(result.spending[0].amountMinor, 2250)
+  assert.equal(fxReads.filter(base => base === "SEK").length, 2)
+  sqlite.exec(`UPDATE "transaction" SET date = date('now','start of month','-1 month')`)
+  assert.equal((await overview(who, "household")).month.previousOutMinor, 2250)
+})
+
+test("overview converts upcoming bills independently of balances and converts historical balances", async (t) => {
+  sqlite.exec("SAVEPOINT bills")
+  t.after(() => sqlite.exec("ROLLBACK TO bills; RELEASE bills"))
+  sqlite.exec(`
+    DELETE FROM "transaction";
+    INSERT INTO recurring (id, household_id, account_id, key, name, amount_minor, currency, cadence, last_date, next_date, occurrences)
+      VALUES ('bill', 'hh', 'acc-1', 'out:bill', 'Bill', -5000, 'USD', 'monthly', date('now','-30 days'), date('now'), 4);
+  `)
+  assert.equal((await overview(who, "me")).upcoming[0].monthlyMinor, -2500)
+  sqlite.exec(`
+    DELETE FROM recurring;
+    UPDATE financial_account SET currency = 'USD';
+    DELETE FROM balance_snapshot;
+    INSERT INTO balance_snapshot VALUES ('acc-1', date('now','-1 day'), 200000);
+  `)
+  const result = await overview(who, "me")
+  assert.equal(result.netWorthMinor, 125000)
+  assert.deepEqual(result.netWorthSeries.map(day => day.valueMinor), [100000, 125000])
+})
 
 test("startup reads recurring payments once and matches the full forecast and carried budget without FX", async (t) => {
   sqlite.exec("SAVEPOINT alerts")
