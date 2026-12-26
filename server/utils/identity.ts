@@ -110,20 +110,20 @@ async function withHousehold(
   who: { userId: string; via: Member["via"]; clientName?: string },
   preferred: string | null,
 ): Promise<Member | null> {
-  const [person] = await db.select({ name: users.name, email: users.email }).from(users).where(eq(users.id, who.userId)).limit(1)
-  if (!person) return null
   // The session's household when they still belong to it, else their first. Membership is checked on every request,
   // so someone removed from a household loses access at once, whatever their session says.
   const memberships = await db
-    .select({ organizationId: member.organizationId, role: member.role })
+    .select({ name: users.name, email: users.email, organizationId: member.organizationId, role: member.role })
     .from(member)
+    .innerJoin(users, eq(users.id, member.userId))
     .where(eq(member.userId, who.userId))
     .orderBy(asc(member.createdAt))
   const membership = memberships.find((row) => row.organizationId === preferred) ?? memberships[0]
   if (!membership) return null
   return {
     ...who,
-    ...person,
+    name: membership.name,
+    email: membership.email,
     householdId: membership.organizationId,
     role: membership.role === "owner" ? "owner" : "member",
   }

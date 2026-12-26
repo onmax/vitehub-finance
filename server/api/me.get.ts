@@ -3,29 +3,30 @@ import { defineHandler } from "h3"
 import { db } from "vite-hub/database"
 import { useRuntimeConfig } from "nitro/runtime-config"
 import type { MeResponse } from "#shared/api"
-import { householdSettings, organization, user as users } from "../databases/default"
+import { householdSettings, organization } from "../databases/default"
 import { aiRouteFor } from "../utils/ai-categorize"
 import { householdMembers, requireMember } from "../utils/identity"
 
 export default defineHandler(async (event): Promise<MeResponse> => {
   const who = await requireMember(event)
-  const [household] = await db
-    .select({
-      id: organization.id,
-      name: organization.name,
-      currency: householdSettings.currency,
-      shareNewAccounts: householdSettings.shareNewAccounts,
-      aiCategorize: householdSettings.aiCategorize,
-    })
-    .from(organization)
-    .leftJoin(householdSettings, eq(householdSettings.householdId, organization.id))
-    .where(eq(organization.id, who.householdId))
-    .limit(1)
-  const [person] = await db.select().from(users).where(eq(users.id, who.userId)).limit(1)
-  const members = await householdMembers(who.householdId)
-  const ai = await aiRouteFor(who)
+  const [[household], members, ai] = await Promise.all([
+    db
+      .select({
+        id: organization.id,
+        name: organization.name,
+        currency: householdSettings.currency,
+        shareNewAccounts: householdSettings.shareNewAccounts,
+        aiCategorize: householdSettings.aiCategorize,
+      })
+      .from(organization)
+      .leftJoin(householdSettings, eq(householdSettings.householdId, organization.id))
+      .where(eq(organization.id, who.householdId))
+      .limit(1),
+    householdMembers(who.householdId),
+    aiRouteFor(who),
+  ])
   return {
-    user: { id: who.userId, name: who.name, email: who.email, image: person?.image ?? null },
+    user: { id: who.userId, name: who.name, email: who.email, image: members.find((row) => row.userId === who.userId)?.image ?? null },
     household: {
       id: who.householdId,
       name: household?.name ?? "Household",
