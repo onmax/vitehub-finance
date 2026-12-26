@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { CSV_BATCH_SIZE, csvBatches } from "../utils/csv"
+import { CSV_BATCH_SIZE, csvBatches, csvRowError } from "../utils/csv"
 import type { AccountSummary } from "#shared/api"
 
 // A bank's CSV export into an account, in three steps: pick the file, say which column is which (guessed from the
@@ -155,7 +155,7 @@ const missing = computed(() => {
 const ready = computed(() => Boolean(text.value) && missing.value.length === 0)
 
 // Step 3: the preview.
-const parsed = computed(() => (ready.value ? mapCsvRows(rows.value, mapping, currency.value) : []))
+const parsed = computed(() => (ready.value ? mapCsvRows(rows.value, { ...mapping }, currency.value) : []))
 const good = computed(() => parsed.value.filter((row) => row.ok))
 const bad = computed(() => parsed.value.filter((row) => !row.ok))
 const preview = computed(() => parsed.value.slice(0, 10))
@@ -377,7 +377,7 @@ function back() {
                 <td v-else colspan="3" class="px-3 py-2">
                   <span class="flex items-center gap-1.5 text-error">
                     <UIcon name="i-lucide-circle-alert" class="size-4 shrink-0" />
-                    <span class="truncate">{{ $t('thisRowWillBeSkipped', { value1: row.error }) }}</span>
+                    <span class="truncate">{{ $t('thisRowWillBeSkipped', { value1: csvRowError(row) }) }}</span>
                   </span>
                 </td>
               </tr>

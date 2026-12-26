@@ -171,7 +171,9 @@ export function detectCsvDateFormat(cells: string[]): DateFormat {
 
 /** A bank's date as `YYYY-MM-DD`, or null when it doesn't fit the format or isn't a real day. */
 export function parseCsvDate(cell: string, format: DateFormat): string | null {
-  const parts = cell.trim().split(/\s+/)[0]?.split(/[/.\-]/)
+  const trimmed = cell.trim()
+  if (!/^\d/.test(trimmed)) return null
+  const parts = trimmed.split(/\s+/)[0]?.split(/[/.\-]/)
   if (!parts || parts.length !== 3 || parts.some((part) => !/^\d+$/.test(part))) return null
   const [a, b, c] = parts.map(Number) as [number, number, number]
   let year: number
@@ -224,7 +226,18 @@ export interface ImportRow {
   counterparty?: string | null
 }
 
-export type ParsedRow = { line: number; cells: string[] } & ({ ok: true; amountMinor: number; row: ImportRow } | { ok: false; error: string })
+export type ParsedRow = { line: number; cells: string[] } & (
+  | { ok: true; amountMinor: number; row: ImportRow }
+  | { ok: false; error: "noDate" | "noAmount" | "noDescription" }
+  | { ok: false; error: "isnTADate"; value: string; format: DateFormat }
+)
+
+/** Only the rows shown in the preview need a translated message. */
+export function csvRowError(row: Extract<ParsedRow, { ok: false }>) {
+  return row.error === "isnTADate"
+    ? translate(row.error, { value1: row.value.replace(/\s+/g, " ").trim(), value2: row.format })
+    : translate(row.error)
+}
 
 /** Every data row turned into what /api/accounts/:id/import takes, or the reason it can't be. */
 export function mapCsvRows(rows: string[][], mapping: CsvMapping, currency = "EUR"): ParsedRow[] {
@@ -234,20 +247,22 @@ export function mapCsvRows(rows: string[][], mapping: CsvMapping, currency = "EU
   return body.map((cells, index): ParsedRow => {
     const line = index + offset
     const cell = (column: number | null) => (column === null ? "" : (cells[column] ?? "").replace(/\s+/g, " ").trim())
-    const date = parseCsvDate(cell(mapping.date), mapping.dateFormat)
-    if (!date) return { line, cells, ok: false, error: cell(mapping.date) ? translate('isnTADate', { value1: cell(mapping.date), value2: mapping.dateFormat }) : translate('noDate') }
+    const value = mapping.date === null ? "" : (cells[mapping.date] ?? "").trim()
+    if (!value) return { line, cells, ok: false, error: "noDate" }
+    const date = parseCsvDate(value, mapping.dateFormat)
+    if (!date) return { line, cells, ok: false, error: "isnTADate", value, format: mapping.dateFormat }
     let amount: number | null
     if (mapping.amountMode === "split") {
       const out = parseCsvAmount(cell(mapping.debit), mapping.decimal, digits)
       const into = parseCsvAmount(cell(mapping.credit), mapping.decimal, digits)
       amount = out === null && into === null ? null : (into ?? 0) - Math.abs(out ?? 0)
     } else amount = parseCsvAmount(cell(mapping.amount), mapping.decimal, digits)
-    if (amount === null) return { line, cells, ok: false, error: translate('noAmount') }
+    if (amount === null) return { line, cells, ok: false, error: "noAmount" }
     if (mapping.invert) amount = -amount
     const amountMinor = decimalToMinor(amount, currency)
-    if (amountMinor === null || !Number.isSafeInteger(amountMinor)) return { line, cells, ok: false, error: translate('noAmount') }
+    if (amountMinor === null || !Number.isSafeInteger(amountMinor)) return { line, cells, ok: false, error: "noAmount" }
     const description = cell(mapping.description) || cell(mapping.counterparty)
-    if (!description) return { line, cells, ok: false, error: translate('noDescription') }
+    if (!description) return { line, cells, ok: false, error: "noDescription" }
     const counterparty = cell(mapping.counterparty) || null
     return {
       line,
