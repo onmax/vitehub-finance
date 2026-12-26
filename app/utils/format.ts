@@ -15,6 +15,8 @@ function localized<T>(create: (language: string) => T) {
 }
 
 const numbers = localized(language => new Intl.NumberFormat(language))
+const quantities = localized(language => new Intl.NumberFormat(language, { maximumSignificantDigits: 8 }))
+const percentages = localized(() => new Map<string, Intl.NumberFormat>())
 const decimalMark = localized(() => numbers().formatToParts(1.5).find(part => part.type === "decimal")?.value ?? ".")
 
 /** An asset's name for people: a metal's in the active language (XAG is "Plata" in Spanish), otherwise the provider's. */
@@ -153,14 +155,21 @@ export function initials(text: string) {
 /** "12.4%" with a true minus; `null` when there is nothing to compare against. */
 export function formatPercent(value: number | null, { signed = false, digits = 0 } = {}) {
   if (value === null || !Number.isFinite(value)) return null
-  return new Intl.NumberFormat(locale(), {
-    style: "percent",
-    maximumFractionDigits: digits,
-    signDisplay: signed ? "exceptZero" : "auto",
-  })
-    .format(value)
-    .replace("-", "−")
+  const formats = percentages()
+  const key = `${signed}:${digits}`
+  let formatter = formats.get(key)
+  if (!formatter) {
+    formatter = new Intl.NumberFormat(locale(), {
+      style: "percent",
+      maximumFractionDigits: digits,
+      signDisplay: signed ? "exceptZero" : "auto",
+    })
+    formats.set(key, formatter)
+  }
+  return formatter.format(value).replace("-", "−")
 }
+
+export const formatQuantity = (value: number) => quantities().format(value)
 
 export const formatCount = (value: number) => numbers().format(value)
 

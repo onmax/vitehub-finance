@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import { currentFormatLocale } from "~/lib/i18n"
 import type { TableColumn } from "@nuxt/ui"
 import type { Holding } from "#shared/api"
 
@@ -7,8 +6,6 @@ import type { Holding } from "#shared/api"
 const props = defineProps<{ holdings: Holding[]; currency: string }>()
 const { format } = useMoney()
 const total = computed(() => props.holdings.reduce((sum, holding) => sum + holding.valueMinor, 0))
-const quantity = (value: number) =>
-  new Intl.NumberFormat(currentFormatLocale(), { maximumSignificantDigits: 8 }).format(value)
 const columns: TableColumn<Holding>[] = [
   { accessorKey: "symbol", get header() { return translate('asset') } },
   { accessorKey: "quantity", get header() { return translate('quantity') }, meta: { class: { th: "text-right", td: "text-right" } } },
@@ -48,7 +45,7 @@ const columns: TableColumn<Holding>[] = [
         </div>
       </template>
       <template #quantity-cell="{ row }">
-        <span class="money">{{ quantity(row.original.quantity) }}</span>
+        <span class="money">{{ formatQuantity(row.original.quantity) }}</span>
       </template>
       <template #priceMinor-cell="{ row }">
         <span class="money text-muted">{{ row.original.priceMinor === null ? "—" : format(row.original.priceMinor, currency) }}</span>
