@@ -187,11 +187,21 @@ export async function searchTransactions(
     ? db.select({ id: transactionReview.transactionId }).from(transactionReview)
         .where(and(eq(transactionReview.assignedTo, who.userId), isNull(transactionReview.reviewedAt)))
     : undefined
+  const where = and(...conditions, shown, after)
+  // Each account can contribute at most one page. Seek inside visible accounts so a
+  // private account's history can't dominate an empty review queue.
+  // Without totals, keep the date seek: a busy account can fill a page before older accounts are read.
+  const candidates = filters.review === "needs-review" && !filters.account && options.totals !== false
+    ? db.select({ id: transaction.id }).from(transaction)
+        .where(and(eq(transaction.accountId, financialAccount.id), visibleTransactionsByAccount(who, scope), where))
+        .orderBy(desc(transaction.date), desc(transaction.id))
+        .limit(limit + 1)
+    : undefined
   const source = selection(who, scope, assigned)
-  const rowsPromise = selectVisible(source, and(...conditions, shown, after))
+  const rowsPromise = selectVisible(candidates ? selection(who, scope, candidates) : source, candidates ? undefined : where)
     .orderBy(desc(transaction.date), desc(transaction.id))
     .limit(limit + 1)
-  // Totals need every match, so start with visible accounts. Pages still need the household date order.
+  // Totals need every match, so start with visible accounts.
   const totalsSource = assigned ? source : { account: source.account, visible: visibleTransactionsByAccount(who, scope) }
   const totalsPromise =
     options.totals !== false

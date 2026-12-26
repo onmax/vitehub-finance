@@ -258,3 +258,31 @@ test("only visible matching amounts need rates, even beyond the first page", asy
     sqlite.exec("ROLLBACK TO fx; RELEASE fx")
   }
 })
+
+test("Needs review pages seek within visible accounts and merge tied dates before applying the limit", async () => {
+  sqlite.exec("SAVEPOINT inbox")
+  try {
+    sqlite.exec(`INSERT INTO organization (id, name, slug, created_at) VALUES ('away', 'Away', 'away', 1)`)
+    insAccount.run("second", "u1", "Second", "household", now)
+    for (const [id, account] of [["a", "shared"], ["b", "second"], ["c", "second"], ["d", "shared"], ["e", "shared"], ["f", "private-u2"]]) {
+      insTx.run(id, account, id, "2026-06-01", 100, "Inbox", id === "e" ? 1 : 0, now)
+    }
+    sqlite.exec(`UPDATE "transaction" SET household_id = 'away' WHERE id = 'd';
+      INSERT INTO transaction_review (transaction_id, reviewed_at, revision) VALUES ('c', 1, 'r'), ('b', NULL, 'r')`)
+    const filters = { review: "needs-review", from: "2026-06-01", limit: 1 }
+    queries.length = 0
+    const page = await searchTransactions(u2, filters)
+    assert.deepEqual(page.totals, { count: 3, inMinor: 300, outMinor: 0, excluded: 0 })
+    const { sql, bound } = queries.find(({ sql }) => sql.includes('order by "transaction"."date"'))
+    const plan = sqlite.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...bound).map(row => row.detail).join("\n")
+    assert.match(plan, /transaction_account_date_idx/)
+    assert.doesNotMatch(plan, /transaction_household_date_idx/)
+    assert.deepEqual((await walk(u2, filters, { totals: false })).ids, ["f", "b", "a"])
+    assert.deepEqual((await walk(u2, { ...filters, scope: "me" })).ids, ["f"])
+    assert.deepEqual((await walk(u1, filters)).ids, ["e", "b", "a"])
+    sqlite.exec("UPDATE transaction_review SET reviewed_at = 1 WHERE transaction_id = 'b'")
+    assert.deepEqual((await walk(u1, filters)).ids, ["e", "a"])
+  } finally {
+    sqlite.exec("ROLLBACK TO inbox; RELEASE inbox")
+  }
+})
