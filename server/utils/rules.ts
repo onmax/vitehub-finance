@@ -1,10 +1,10 @@
-import { asc, eq } from "drizzle-orm"
+import { and, asc, eq, isNotNull, sql } from "drizzle-orm"
 import { db } from "vite-hub/database"
 import type { Rule, RuleSuggestion } from "#shared/api"
-import { canEdit } from "#shared/access"
 import { dismissedSuggestion, financialAccount, member, rule, transaction, user as users } from "../databases/default"
 import { startsWord } from "../providers/dedupe"
 import { visibleTransactions } from "./access"
+import { editableAccounts } from "./categorize"
 import type { Member } from "./identity"
 import { suggestRules } from "./rule-suggestions-core"
 
@@ -17,8 +17,8 @@ const householdRules = (householdId: string) =>
     .where(eq(rule.householdId, householdId))
     .orderBy(asc(rule.match))
 
-/** The transactions the caller sees, with the fields suggestions read. */
-const visibleRows = (who: Who) =>
+/** Start with editable shared accounts so SQLite can skip private histories entirely. */
+const suggestionRows = (who: Who) =>
   db
     .select({
       description: transaction.description,
@@ -28,15 +28,19 @@ const visibleRows = (who: Who) =>
       aiGuessId: transaction.aiGuessId,
       excluded: transaction.excluded,
       excludeSource: transaction.excludeSource,
-      transferId: transaction.transferId,
-      hidden: transaction.hidden,
-      ownerId: financialAccount.ownerId,
-      visibility: financialAccount.visibility,
-      householdPermission: financialAccount.householdPermission,
+      transfer: isNotNull(transaction.transferId).mapWith(Boolean),
     })
-    .from(transaction)
-    .innerJoin(financialAccount, eq(financialAccount.id, transaction.accountId))
-    .where(visibleTransactions(who))
+    .from(financialAccount)
+    .crossJoin(transaction)
+    .where(and(
+      eq(transaction.accountId, financialAccount.id),
+      visibleTransactions(who),
+      editableAccounts(who),
+      eq(financialAccount.visibility, "household"),
+      eq(transaction.hidden, false),
+    ))
+    // Keep the household date index's order for examples and ties across accounts.
+    .orderBy(transaction.date, sql`${transaction}.rowid`)
 
 /** The household's rules, each with how many of the caller's visible transactions it matches. */
 export async function listRules(who: Who): Promise<Rule[]> {
@@ -66,14 +70,11 @@ export async function listRules(who: Who): Promise<Rule[]> {
 export async function listRuleSuggestions(who: Who): Promise<RuleSuggestion[]> {
   const [rules, rows, dismissed, people] = await Promise.all([
     householdRules(who.householdId),
-    visibleRows(who),
+    suggestionRows(who),
     db.select({ key: dismissedSuggestion.key }).from(dismissedSuggestion).where(eq(dismissedSuggestion.householdId, who.householdId)),
     db.select({ name: users.name }).from(member).innerJoin(users, eq(users.id, member.userId)).where(eq(member.organizationId, who.householdId)),
   ])
-  const shared = rows
-    .filter((row) => row.visibility === "household" && !row.hidden && canEdit(row, who.userId))
-    .map((row) => ({ ...row, transfer: row.transferId !== null }))
-  return suggestRules(shared, rules, new Set(dismissed.map((row) => row.key)), people.map((person) => person.name))
+  return suggestRules(rows, rules, new Set(dismissed.map((row) => row.key)), people.map((person) => person.name))
 }
 
 export async function dismissRuleSuggestion(householdId: string, key: string) {

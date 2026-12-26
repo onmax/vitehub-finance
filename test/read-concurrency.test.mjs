@@ -107,7 +107,7 @@ const aliases = registerHooks({
 const { bankLogos } = await import("../server/utils/bank-logos.ts")
 const { detectTransfers } = await import("../server/utils/transfers.ts")
 const { accountDetail, accountSummary, balanceHistory, listAccounts } = await import("../server/utils/accounts.ts")
-const { listRules } = await import("../server/utils/rules.ts")
+const { listRules, listRuleSuggestions } = await import("../server/utils/rules.ts")
 const { listGoals } = await import("../server/utils/goals.ts")
 const { moneyFlow } = await import("../server/utils/flow.ts")
 const { listBudgets } = await import("../server/utils/budgets.ts")
@@ -289,6 +289,40 @@ test("rule counts skip history without rules and match only visible word starts"
   assert.equal((await listRules(who))[0].matches, 3)
   sqlite.exec("UPDATE financial_account SET visibility = 'private'")
   assert.equal((await listRules(other))[0].matches, 0)
+})
+
+test("rule suggestions read only non-hidden shared history the caller can edit", async (t) => {
+  sqlite.exec("SAVEPOINT suggestions")
+  t.after(() => sqlite.exec("ROLLBACK TO suggestions; RELEASE suggestions"))
+  sqlite.exec(`DELETE FROM "transaction"`)
+  const add = sqlite.prepare(`INSERT INTO "transaction" (id, household_id, account_id, dedupe_key, date, amount_minor, currency, description, counterparty, hidden, transfer_id, status, created_at)
+    VALUES (?, 'hh', 'acc-1', ?, '2026-02-05', -100, 'EUR', 'Payment', 'Market', ?, ?, 'booked', 0)`)
+  for (let i = 0; i < 5; i++) add.run(String(i), String(i), Number(i === 3), i === 4 ? "move" : null)
+
+  const partner = { ...who, userId: "u2" }
+  const check = async (caller, eligible) => {
+    resetTracking()
+    const suggestions = await listRuleSuggestions(caller)
+    assert.deepEqual(suggestions.map(({ match, count }) => [match, count]), eligible ? [["market", 3]] : [])
+    assert.equal(rowsRead, eligible ? 4 : 0)
+    assert.equal(maxParallel, 4)
+  }
+  await check(who, true)
+  await check(partner, true)
+  sqlite.exec("UPDATE financial_account SET household_permission = 'view'")
+  await check(who, true)
+  await check(partner, false)
+  sqlite.exec("UPDATE financial_account SET visibility = 'private', household_permission = 'edit'")
+  await check(who, false)
+  await check(partner, false)
+
+  sqlite.exec(`
+    UPDATE financial_account SET visibility = 'household';
+    INSERT INTO financial_account (id, household_id, owner_id, name, kind, currency, balance_minor, visibility, household_permission, created_at)
+      VALUES ('second', 'hh', 'u1', 'Savings', 'checking', 'EUR', 0, 'household', 'edit', 0);
+    UPDATE "transaction" SET account_id = 'second', description = 'First payment', date = '2026-02-01' WHERE id = '1';
+  `)
+  assert.equal((await listRuleSuggestions(partner))[0].example, "First payment")
 })
 
 test("budget suggestions use recent full months with activity, and any older transaction completes the first one", async () => {
