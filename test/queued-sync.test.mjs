@@ -25,7 +25,6 @@ const statement = (sql, bound = []) => ({
   all: async () => ({ results: sqlite.prepare(sql).all(...bound), success: true, meta: {} }),
   run: async () => {
     sqlite.prepare(sql).run(...bound)
-    if (sql.startsWith('update "financial_account"')) await world.afterAccount?.()
     if (sql.startsWith('insert into "balance_snapshot"')) await world.afterSnapshot?.()
     return { results: [], success: true, meta: {} }
   },
@@ -45,7 +44,7 @@ const world = (globalThis.__QUEUED_SYNC__ = {
         sqlite.exec("ROLLBACK")
         throw error
       }
-      world.afterBatch?.()
+      await world.afterBatch?.()
       return results
     },
   }),
@@ -247,8 +246,8 @@ for (const outcome of ["success", "failure"]) {
   })
 }
 
-for (const pause of ["afterAccount", "afterSnapshot"]) {
-  test(`lease loss ${pause} preserves both accounts and their latest snapshots`, async () => {
+for (const table of ["financial_account", "balance_snapshot"]) {
+  test(`lease loss after updating ${table} preserves both accounts and their latest snapshots`, async () => {
     const accounts = (amount) => ["a", "b"].map((externalId, index) => ({
       externalId, name: externalId, kind: "checking", currency: "EUR", balanceMinor: amount + index,
     }))
@@ -259,9 +258,12 @@ for (const pause of ["afterAccount", "afterSnapshot"]) {
     await dispatchSync("c1", "manual")
     const [message] = world.messages
     let retry
-    world[pause] = async () => {
-      world[pause] = undefined
-      sqlite.exec("DROP TABLE vitehub_leases")
+    // Lose the lease after either statement. A retry can only start once the batch commits.
+    sqlite.exec(`CREATE TEMP TRIGGER lose_lease AFTER UPDATE ON ${table} BEGIN DELETE FROM vitehub_leases; END`)
+    world.afterBatch = async () => {
+      world.afterBatch = undefined
+      sqlite.exec("DROP TRIGGER lose_lease")
+      assert.equal(sqlite.prepare("SELECT count(*) AS n FROM vitehub_leases").get().n, 0)
       world.bank = async () => ({ accounts: accounts(200) })
       retry = await deliveryAction(message, 2)
     }
@@ -276,6 +278,20 @@ for (const pause of ["afterAccount", "afterSnapshot"]) {
     assert.deepEqual(balances.all(), [[200, 200], [201, 201]])
   })
 }
+
+test("a failed snapshot rolls back the balance in the same request", async () => {
+  const account = { externalId: "a", name: "Cash", kind: "checking", currency: "EUR", balanceMinor: 100 }
+  world.bank = async () => ({ accounts: [account] })
+  await dispatchSync("c1", "manual")
+  await deliver()
+  world.bank = async () => ({ accounts: [{ ...account, balanceMinor: 200 }] })
+  await dispatchSync("c1", "manual")
+  sqlite.exec("CREATE TEMP TRIGGER fail_snapshot BEFORE INSERT ON balance_snapshot BEGIN SELECT RAISE(ABORT, 'snapshot failed'); END")
+  const action = await deliveryAction(world.messages[0], 1)
+  sqlite.exec("DROP TRIGGER fail_snapshot")
+  assert.deepEqual(action, [300])
+  assert.equal(sqlite.prepare("SELECT balance_minor FROM financial_account WHERE connection_id = 'c1'").get().balance_minor, 100)
+})
 
 for (const state of ["running", "succeeded"]) {
   test(`a failure delayed after its last lease lookup cannot overwrite a ${state} redelivery`, async (t) => {
