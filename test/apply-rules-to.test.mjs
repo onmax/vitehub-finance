@@ -58,7 +58,8 @@ const aliases = registerHooks({
     return next(specifier, context)
   },
 })
-const { applyRulesTo } = await import("../server/utils/categorize.ts")
+const { applyRule, applyRulesTo, matchesRule, ruleMatches } = await import("../server/utils/categorize.ts")
+const { transaction } = await import("../server/databases/default/index.ts")
 aliases.deregister()
 
 const now = Date.now()
@@ -164,4 +165,80 @@ test("applyRulesTo writes many rows in chunks", async () => {
   await applyRulesTo(who, ["mine"])
   assert.equal(sqlite.prepare(`SELECT count(*) AS n FROM "transaction" WHERE category_id = 'food' AND category_source = 'rule'`).get().n, 2100)
   assert.ok(sent.every((entry) => entry.params <= 100), "D1 binds at most 100 parameters")
+})
+
+// The JavaScript matcher (`matchesRule`, used by `applyRulesTo`) and the SQL one (`ruleMatches`, used by `applyRule`) are two
+// codings of one test. These run both over the same generated rows and rules, so a change to one that the other lacks fails.
+let seed = 7
+const random = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648
+const pick = (list) => list[Math.floor(random() * list.length)]
+const punctuation = Array.from({ length: 95 }, (_, index) => String.fromCharCode(32 + index)).filter((char) => !/[A-Za-z0-9]/.test(char))
+const pieces = [
+  "fee", "Bank", "COFFEE", "store", "Straße", "STRASSE", "strasse", "LØNOVERFØRSEL", "Lønoverførsel", "École", "ÉCOLE", "İstanbul", "ınternet", "Σίσυφος",
+  "ǆ", "ŉ", "ﬃ", "\u212a", "100%", "a_b", "50%off", "_x", "\\", "'", "\"", "\t", "\n", "\r", "\u00a0", "😀", "日本", "é", "É", "1", "٣", "ab", "AB", "a",
+]
+const text = () => Array.from({ length: 1 + Math.floor(random() * 5) }, () => pick(pieces) + (random() < 0.6 ? pick(punctuation) : "")).join(random() < 0.5 ? "" : " ")
+const mixCase = (value) => [...value].map((char) => (random() < 0.3 ? (random() < 0.5 ? char.toUpperCase() : char.toLowerCase()) : char)).join("")
+const needles = (texts) => [
+  "", " ", "%", "_", "\\", "'", "a", "fee", "FEE", "100%", "a_b", "%fee", "_fee", "straße", "STRASSE", "lønoverførsel", "LØNOVERFØRSEL", "école", "İSTANBUL", "ınternet", "ﬃ", "\u212a", "ǆ", "😀",
+  ...Array.from({ length: 150 }, () => {
+    const from = [...pick(texts)]
+    const start = Math.floor(random() * from.length)
+    return mixCase(from.slice(start, start + 1 + Math.floor(random() * 6)).join(""))
+  }),
+]
+
+test("matchesRule finds the same rows as the SQL ruleMatches", async () => {
+  sqlite.exec(`DELETE FROM "transaction"; DELETE FROM rule`)
+  const texts = [...Array.from({ length: 700 }, text), ...punctuation.map((char) => `x${char}fee`), ...punctuation.map((char) => `fee${char}x`), "", "fee", "Bank fee", "Coffee"]
+  texts.forEach((description, index) => row(`g${index}`, description, { counterparty: index % 3 === 0 ? null : index % 3 === 1 ? "" : text() }))
+  const rows = sqlite.prepare(`SELECT id, description, counterparty FROM "transaction"`).all()
+  let matched = 0
+  for (const needle of needles(texts)) {
+    const inSql = (await globalThis.__APPLY_RULES_MOCK__.db.select({ id: transaction.id }).from(transaction).where(ruleMatches(needle))).map((entry) => entry.id).sort()
+    const matches = matchesRule(needle)
+    const inJs = rows.filter(matches).map((entry) => entry.id).sort()
+    assert.deepEqual(inJs, inSql, `rule ${JSON.stringify(needle)}`)
+    matched += inSql.length
+  }
+  assert.ok(matched > 1000, "the generated rules match many rows, so the comparison is not empty")
+})
+
+test("applyRulesTo does what applyRule does rule by rule in SQL", async () => {
+  const everything = ["mine", "theirs", "viewonly", "secret"]
+  let changed = 0
+  for (let round = 0; round < 25; round++) {
+    sqlite.exec(`DELETE FROM "transaction"; DELETE FROM rule`)
+    const texts = Array.from({ length: 150 }, text)
+    texts.forEach((description, index) => {
+      const decided = random()
+      row(`r${round}-${index}`, description, {
+        accountId: pick(everything),
+        counterparty: random() < 0.4 ? null : text(),
+        categoryId: decided < 0.3 ? pick(["food", "bank", "other"]) : null,
+        source: decided < 0.3 ? pick(["rule", "ai", "manual"]) : decided < 0.4 ? "manual" : null,
+        locked: random() < 0.1 ? 1 : 0,
+        excludeSource: random() < 0.1 ? pick(["rule", "manual"]) : null,
+        hidden: random() < 0.1 ? 1 : 0,
+      })
+    })
+    // Several rules often match one row: needles taken from the rows themselves, some twice, with categories and excludes.
+    const entries = needles(texts).slice(24).slice(0, 12).map((match) => {
+      const kind = random()
+      return { match, categoryId: kind < 0.2 ? null : pick(["food", "bank", "other", "media", "work"]), exclude: kind < 0.2 || kind > 0.75 }
+    })
+    entries.push({ ...pick(entries), categoryId: "work" })
+    entries.forEach((entry, index) => addRule.run(`g${round}-${index}`, entry.match, entry.categoryId, entry.exclude ? 1 : 0))
+    const start = state()
+    const stored = sqlite.prepare(`SELECT match, category_id AS categoryId, exclude FROM rule`).all().map((entry) => ({ ...entry, exclude: Boolean(entry.exclude) }))
+    for (const entry of stored) await applyRule(who, entry)
+    const inSql = state()
+    sqlite.exec(`UPDATE "transaction" SET category_id = NULL, category_source = NULL, excluded = 0, exclude_source = NULL`)
+    for (const [id, [categoryId, source, excluded, excludeSource]] of Object.entries(start))
+      sqlite.prepare(`UPDATE "transaction" SET category_id = ?, category_source = ?, excluded = ?, exclude_source = ? WHERE id = ?`).run(categoryId, source, excluded, excludeSource, id)
+    await applyRulesTo(who, everything)
+    assert.deepEqual(state(), inSql, `round ${round}`)
+    changed += Object.keys(inSql).filter((id) => JSON.stringify(inSql[id]) !== JSON.stringify(start[id])).length
+  }
+  assert.ok(changed > 200, "the rules change many rows, so the comparison is not empty")
 })
