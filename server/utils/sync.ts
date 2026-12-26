@@ -420,6 +420,14 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
     log.set({ sync: { skipped: "duplicate" } })
     return { added: 0, error: null }
   }
+  // A redelivery of this same run gets a different lease. Check before applying the response
+  // and again before publishing the outcome, since account writes can also outlive ownership.
+  async function checkLease() {
+    if (!leaseId) return
+    const [error, holder] = await useLeases().get(syncLeaseKey(connectionId))
+    if (error || holder?.id !== leaseId) throw new SyncLeaseBusy()
+  }
+
   const started = Date.now()
   try {
     const credentials = await unseal<unknown>(row.credentials).catch(() => {
@@ -449,12 +457,8 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
       ? (await db.select({ currency: financialAccount.currency }).from(financialAccount).where(eq(financialAccount.connectionId, row.id)))
           .map((entry) => entry.currency)
       : undefined
-    const result = await provider(credentials, { since, initial, pendingPaymentIds, paymentCurrencies }).finally(async () => {
-      if (!leaseId) return
-      // Even a redelivery of this same run has a different lease. Never apply a stale response or failure.
-      const [error, holder] = await useLeases().get(syncLeaseKey(connectionId))
-      if (error || holder?.id !== leaseId) throw new SyncLeaseBusy()
-    })
+    const result = await provider(credentials, { since, initial, pendingPaymentIds, paymentCurrencies })
+    await checkLease()
     log.set({ sync: { runId, since, fetchMs: Date.now() - started, accounts: result.accounts.length } })
 
     const [settings] = await db.select().from(householdSettings).where(eq(householdSettings.householdId, row.householdId)).limit(1)
@@ -512,6 +516,7 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
         if (written) log.set({ sync: { historyDays: written } })
       })
 
+    await checkLease()
     const partial = failures.length
       ? `Couldn't sync ${failures.length} of ${result.accounts.length} accounts. ${failures.map((failure) => failure.detail).join(" ")}`.slice(0, 500)
       : null
@@ -535,6 +540,7 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
     return { added, error: partial }
   } catch (error) {
     if (error instanceof SyncLeaseBusy) throw error
+    await checkLease()
     // The provider's words (and failed accounts' names) for the run, which only the owner reads; the stable code's copy
     // for the connection, which members who share one of its accounts read (`AccountFailure`).
     const message = errorMessage(error).slice(0, 500)
