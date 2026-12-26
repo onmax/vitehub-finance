@@ -14,6 +14,7 @@ import type { CoinHistory } from "./holdings-history"
 import { bankConfig, englishError, errorMessage } from "./connections"
 import { errorCode } from "./error-codes"
 import { seal, unseal } from "./crypto"
+import { guardedRows } from "./batch"
 import { replaceHoldings } from "./holdings"
 import { saveStaking } from "./staking"
 import { valueCoinTransactions, valueHoldings } from "./prices"
@@ -206,26 +207,30 @@ async function applyAccount(context: Context, remote: ProviderAccount, checkLeas
   const existing = context.existing.get(remote.externalId)
   let account = existing
   if (!account) {
-    const [created] = await db
-      .insert(financialAccount)
-      .values({
-        id: crypto.randomUUID(),
-        householdId: row.householdId,
-        ownerId: row.ownerId,
-        connectionId: row.id,
-        externalId: remote.externalId,
-        name: context.single ? row.name : remote.name,
-        institution: remote.institution ?? row.institution,
-        kind: remote.kind,
-        currency,
-        balanceMinor: balance ?? 0,
-        paymentBalance: remote.paymentBalance,
-        iban: remote.iban ?? null,
-        visibility: household.shareNewAccounts ? "household" : "private",
-        balanceUpdatedAt: balance === undefined ? null : now,
-      })
-      .returning()
-    account = created!
+    const values: typeof financialAccount.$inferInsert = {
+      id: crypto.randomUUID(),
+      householdId: row.householdId,
+      ownerId: row.ownerId,
+      connectionId: row.id,
+      externalId: remote.externalId,
+      name: context.single ? row.name : remote.name,
+      institution: remote.institution ?? row.institution,
+      kind: remote.kind,
+      currency,
+      balanceMinor: balance ?? 0,
+      paymentBalance: remote.paymentBalance,
+      iban: remote.iban ?? null,
+      visibility: household.shareNewAccounts ? "household" : "private",
+      balanceUpdatedAt: balance === undefined ? null : now,
+    }
+    const keys = ["id", "householdId", "ownerId", "connectionId", "externalId", "name", "institution", "kind", "currency",
+      "balanceMinor", "paymentBalance", "iban", "visibility", "balanceUpdatedAt"] as const
+    const insert = currentDelivery
+      ? db.insert(financialAccount, ...keys).select(guardedRows(financialAccount, keys, [values], currentDelivery))
+      : db.insert(financialAccount).values(values)
+    const [created] = await insert.returning()
+    if (!created) throw new SyncLeaseBusy()
+    account = created
     context.existing.set(remote.externalId, account)
   } else {
     // Names and kinds may have been edited by hand; the provider only owns the numbers.
@@ -248,8 +253,8 @@ async function applyAccount(context: Context, remote: ProviderAccount, checkLeas
   }
   if (hasHoldings) {
     await checkLease()
-    await replaceHoldings(account.id, holdings)
-    if (remote.staking) await saveStaking(account.id, remote.staking)
+    await replaceHoldings(account.id, holdings, currentDelivery)
+    if (remote.staking) await saveStaking(account.id, remote.staking, currentDelivery)
   }
   if (!existing || hasHoldings) {
     await checkLease()

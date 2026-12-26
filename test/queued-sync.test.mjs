@@ -16,8 +16,12 @@ for (const entry of readdirSync(`${root}/server/databases/default/migrations`).s
   if (existsSync(path)) sqlite.exec(readFileSync(path, "utf8").replaceAll("--> statement-breakpoint", ""))
 }
 const statement = (sql, bound = []) => ({
-  bind: (...params) => statement(sql, params),
+  bind: (...params) => {
+    assert.ok(params.length <= 100, `D1 cannot bind ${params.length} parameters`)
+    return statement(sql, params)
+  },
   raw: async () => {
+    if (sql.startsWith('insert into "financial_account"')) await world.beforeAccountInsert?.()
     const prepared = sqlite.prepare(sql)
     prepared.setReturnArrays(true)
     return prepared.all(...bound)
@@ -279,6 +283,58 @@ for (const table of [null, "financial_account", "balance_snapshot"]) {
     `)
     balances.setReturnArrays(true)
     assert.deepEqual(balances.all(), [[200, 200], [201, 201]])
+  })
+}
+
+test("a queued account keeps payment details, timestamps and sharing defaults", async () => {
+  const paymentBalance = { availableMinor: 125, pendingMinor: 50 }
+  world.bank = async () => ({ accounts: [{ externalId: "eur", name: "EUR", kind: "checking", currency: "EUR", balanceMinor: 175, paymentBalance }] })
+  await dispatchSync("c1", "manual")
+  await deliver()
+  const row = sqlite.prepare("SELECT * FROM financial_account WHERE connection_id = 'c1'").get()
+  assert.deepEqual(JSON.parse(row.payment_balance), paymentBalance)
+  assert.ok(row.balance_updated_at > 0 && row.created_at > 0)
+  assert.equal(row.household_permission, "edit")
+  assert.equal(row.include_in_net_worth, 1)
+})
+
+for (const stage of ["account creation", "holdings replacement"]) {
+  test(`delayed ${stage} cannot restore an account or assets omitted by the retry`, async () => {
+    const asset = (symbol) => ({ symbol, quantity: 1, quote: { currency: "EUR", price: 2, value: 2 } })
+    const account = { externalId: "wallet", name: "Wallet", kind: "crypto", currency: "EUR" }
+    const staking = (validator) => ({
+      asset: { chain: "nimiq", symbol: "NIM", decimals: 5 }, validatorListed: true, notes: [],
+      from: "2026-01-01", to: "2026-02-01",
+      position: { validator, liquid: 0n, active: 10n, inactive: 0n, retired: 0n, observedAt: "2026-02-01" },
+      events: Array.from({ length: 14 }, (_, i) => ({
+        id: `${validator}-${i}`, at: "2026-01-02", kind: "reward_paid", atoms: 1n, counterparty: validator, evidence: "tx",
+      })),
+    })
+    world.bank = async () => ({ accounts: [{ ...account, staking: staking("old"), holdings: Array.from({ length: 13 }, (_, i) => asset(`OLD${i}`)) }] })
+    await dispatchSync("c1", "manual")
+    const [message] = world.messages
+    const creating = stage === "account creation"
+    const hook = creating ? "beforeAccountInsert" : "beforeBatch"
+    let retry
+    world[hook] = async () => {
+      world[hook] = undefined
+      sqlite.exec("DELETE FROM vitehub_leases")
+      world.bank = async () => ({ accounts: creating ? [] : [{ ...account, staking: staking("new"), holdings: [asset("NEW")] }] })
+      retry = await deliveryAction(message, 2)
+    }
+    const late = await deliveryAction(message, 1)
+    assert.deepEqual(retry, ["ack"])
+    assert.deepEqual(late, [900])
+    const rows = sqlite.prepare(`
+      SELECT a.external_id, h.symbol FROM financial_account a LEFT JOIN holding h ON h.account_id = a.id
+      WHERE a.connection_id = 'c1' ORDER BY h.symbol
+    `)
+    rows.setReturnArrays(true)
+    assert.deepEqual(rows.all(), creating ? [] : [["wallet", "NEW"]])
+    if (!creating) {
+      assert.equal(sqlite.prepare("SELECT validator FROM staking_position").get().validator, "new")
+      assert.equal(sqlite.prepare("SELECT count(*) AS n FROM staking_event WHERE counterparty = 'new'").get().n, 14)
+    }
   })
 }
 
