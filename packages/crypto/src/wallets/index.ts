@@ -2,7 +2,7 @@
 // signing.
 import { CryptoError, type CryptoErrorCode } from "../errors.ts"
 import { fromBaseUnits } from "../holdings.ts"
-import { describeBody, jsonRpc, readBody, requester, type ClientOptions, type Request } from "../http.ts"
+import { describeBody, jsonRpc, readBody, requester, rpcBody, rpcResponse, type ClientOptions, type Request } from "../http.ts"
 import type { ChainId, CryptoProvider, CryptoTransaction, CryptoTransactionKind, Holding } from "../model.ts"
 import { parseAddress } from "./address.ts"
 import { CHAINS, type ChainInfo } from "./chains.ts"
@@ -43,15 +43,20 @@ const PAGE_SIZE = 200
 
 const day = (milliseconds: number) => new Date(milliseconds).toISOString().slice(0, 10)
 
+function discard(response: Response) {
+  void response.body?.cancel().catch(() => {})
+}
+
 async function okJson(context: Context, url: string, label: string, init?: RequestInit) {
   const response = await context.request(url, init)
-  const body = await readBody(response)
-  if (response.status === 429) throw context.fail("rate_limited", `${label} is busy. Try again in a few minutes.`)
-  if (!response.ok) {
-    if (response.status === 400) throw context.fail("invalid_address", `${label} rejected the address. Check it and connect again. Details: ${describeBody(body, "HTTP 400")}`)
-    throw context.fail("unavailable", `${label} returned HTTP ${response.status}. Try again later.`)
+  if (response.ok) return readBody(response) as Promise<any>
+  if (response.status === 400) {
+    const body = await readBody(response)
+    throw context.fail("invalid_address", `${label} rejected the address. Check it and connect again. Details: ${describeBody(body, "HTTP 400")}`)
   }
-  return body as any
+  discard(response)
+  if (response.status === 429) throw context.fail("rate_limited", `${label} is busy. Try again in a few minutes.`)
+  throw context.fail("unavailable", `${label} returned HTTP ${response.status}. Try again later.`)
 }
 
 const liquid = (total: bigint): Balance => ({ total, staked: 0n })
@@ -277,16 +282,31 @@ const EVM: Record<"ethereum" | "polygon", { rpcs: string[]; tokens: Token[] }> =
 
 /** One EVM JSON-RPC call's result, from the first server that answers it without an error. */
 async function evmCall(context: Context, chain: "ethereum" | "polygon", method: string, params: unknown[]): Promise<string> {
-  const reasons: string[] = []
+  // Only a total failure needs the HTTP error bodies. Let the next node answer while they arrive.
+  const failures: Array<string | { host: string; response: Response }> = []
   for (const url of context.rpcUrl ? [context.rpcUrl] : EVM[chain].rpcs) {
     try {
-      const { response, body } = await jsonRpc(context.request, url, method, params)
-      if (response.ok && !body.error && typeof body.result === "string") return body.result
-      reasons.push(`${new URL(url).host}: ${describeBody(body.error, `HTTP ${response.status}`)}`)
+      const response = await rpcResponse(context.request, url, method, params)
+      if (!response.ok) {
+        failures.push({ host: new URL(url).host, response })
+        continue
+      }
+      const body = await rpcBody(response)
+      if (!body.error && typeof body.result === "string") {
+        for (const failure of failures) if (typeof failure !== "string") discard(failure.response)
+        return body.result
+      }
+      failures.push(`${new URL(url).host}: ${describeBody(body.error, `HTTP ${response.status}`)}`)
     } catch {
-      reasons.push(`${new URL(url).host} didn't answer`)
+      failures.push(`${new URL(url).host} didn't answer`)
     }
   }
+  const reasons = await Promise.all(failures.map(async (failure) => {
+    if (typeof failure === "string") return failure
+    const { host, response } = failure
+    const detail = await rpcBody(response)
+    return detail === null ? `${host} didn't answer` : `${host}: ${describeBody(detail.error, `HTTP ${response.status}`)}`
+  }))
   throw context.fail("unavailable", `The ${context.info.name} servers returned errors. Try again later. Details: ${reasons.join("; ")}`)
 }
 
@@ -338,9 +358,11 @@ const READERS: Record<ChainId, Reader> = {
   polygon: evmReader("polygon"),
   solana: {
     async balance({ request, fail, address, rpcUrl = "https://api.mainnet-beta.solana.com" }) {
-      const { response, body } = await jsonRpc(request, rpcUrl, "getBalance", [address])
+      const response = await rpcResponse(request, rpcUrl, "getBalance", [address])
+      if (!response.ok) discard(response)
       if (response.status === 429) throw fail("rate_limited", "The Solana server is busy. Try again in a few minutes.")
       if (!response.ok) throw fail("unavailable", `The Solana server returned HTTP ${response.status}. Try again later.`)
+      const body = await rpcBody(response)
       if (body.error) throw fail("invalid_address", `The Solana server rejected the address. Check it and connect again. Details: ${describeBody(body.error, "invalid address")}`)
       return liquid(BigInt(body.result?.value ?? 0))
     },

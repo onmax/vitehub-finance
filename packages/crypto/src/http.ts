@@ -51,12 +51,20 @@ export function describeBody(body: unknown, fallback: string) {
   return fallback
 }
 
-/** A JSON-RPC 2.0 call. Its `error` comes back as the result's `error`, for the caller to judge. */
-export async function jsonRpc(request: Request, url: string, method: string, params: unknown) {
-  const response = await request(url, {
+export function rpcResponse(request: Request, url: string, method: string, params: unknown) {
+  return request(url, {
     method: "POST",
     headers: { "content-type": "application/json", accept: "application/json" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
   })
-  return { response, body: (await readBody(response)) as { result?: any; error?: { code?: number; message?: string; data?: unknown } } }
+}
+
+export async function rpcBody(response: Response) {
+  return (await readBody(response)) as { result?: any; error?: { code?: number; message?: string; data?: unknown } }
+}
+
+/** A JSON-RPC 2.0 call. Its `error` comes back as the result's `error`, for the caller to judge. */
+export async function jsonRpc(request: Request, url: string, method: string, params: unknown) {
+  const response = await rpcResponse(request, url, method, params)
+  return { response, body: await rpcBody(response) }
 }

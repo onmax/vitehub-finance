@@ -37,6 +37,7 @@ const track = async (fn) => {
   }
 }
 
+let dropReviewRead = false
 const reads = []
 function statement(sqlStr, bound = []) {
   if (!bound.length) reads.push(sqlStr)
@@ -44,6 +45,10 @@ function statement(sqlStr, bound = []) {
   return {
     bind: (...params) => statement(sqlStr, params),
     raw: () => track(() => {
+      if (dropReviewRead && sqlStr.includes('join "transaction_review"')) {
+        dropReviewRead = false
+        throw new Error("disconnected")
+      }
       const s = sqlite.prepare(sqlStr)
       s.setReturnArrays(true)
       const rows = s.all(...bound)
@@ -113,6 +118,7 @@ const { moneyFlow } = await import("../server/utils/flow.ts")
 const { listBudgets } = await import("../server/utils/budgets.ts")
 const { listAlerts } = await import("../server/utils/alerts.ts")
 const { forecast } = await import("../server/utils/forecast.ts")
+const { setupStatus } = await import("../server/utils/setup.ts")
 aliases.deregister()
 
 const now = Date.now()
@@ -132,6 +138,39 @@ sqlite.prepare("INSERT INTO goal (id, household_id, owner_id, name, icon, target
   .run("g-1", "hh", "Reserve", "i-lucide-target", 100000, 50000, "acc-1", now)
 
 const who = { userId: "u1", householdId: "hh", role: "owner", via: "browser" }
+
+test("setup counts reviews in one pass over visible accounts", async (t) => {
+  sqlite.exec("SAVEPOINT inbox")
+  t.after(() => sqlite.exec("ROLLBACK TO inbox; RELEASE inbox"))
+  sqlite.exec(`
+    INSERT INTO user (id, name, email, email_verified, created_at, updated_at) VALUES ('partner', 'Bea', 'bea@example.org', 1, 1, 1);
+    INSERT INTO financial_account (id, household_id, owner_id, name, kind, currency, balance_minor, visibility, created_at)
+      VALUES ('shared', 'hh', 'partner', 'Shared', 'checking', 'EUR', 0, 'household', 1),
+             ('private', 'hh', 'partner', 'Private', 'checking', 'EUR', 0, 'private', 1);
+    WITH items(id, account) AS (VALUES ('mine', 'acc-1'), ('excluded', 'acc-1'), ('done', 'acc-1'),
+      ('open', 'shared'), ('theirs', 'shared'), ('hidden', 'shared'), ('secret', 'private'))
+    INSERT INTO "transaction" (id, household_id, account_id, dedupe_key, date, amount_minor, currency, description, status, excluded, hidden, created_at)
+      SELECT id, 'hh', account, id, '2026-01-01', 1, 'EUR', id, 'booked', id = 'excluded', id IN ('mine', 'hidden'), 1
+      FROM items;
+    INSERT INTO transaction_review (transaction_id, assigned_to, reviewed_at, revision)
+      SELECT id, CASE WHEN id = 'theirs' THEN 'partner' ELSE 'u1' END, CASE WHEN id = 'done' THEN 1 END, 'r'
+      FROM "transaction" WHERE id != 'tx-1';
+  `)
+  async function counts(scope) {
+    reads.length = 0
+    const { transactionCount, needsReview, assignedToMe } = await setupStatus(who, scope)
+    const queries = reads.filter(query => query.includes('from "transaction"'))
+    assert.equal(queries.length, 1)
+    const plan = sqlite.prepare("EXPLAIN QUERY PLAN " + queries[0]).all()
+    assert.ok(plan.some(row => row.detail.includes("transaction_account_date_idx")))
+    return [transactionCount, needsReview, assignedToMe]
+  }
+  assert.deepEqual(await counts("me"), [4, 2, 1])
+  assert.deepEqual(await counts("household"), [6, 4, 2])
+  dropReviewRead = true
+  await assert.rejects(setupStatus(who, "me"), error => error.cause?.message === "disconnected")
+  assert.deepEqual(await counts("me"), [4, 2, 1])
+})
 
 test("startup reads recurring payments once and matches the full forecast and carried budget without FX", async (t) => {
   sqlite.exec("SAVEPOINT alerts")
