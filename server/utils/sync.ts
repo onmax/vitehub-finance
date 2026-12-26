@@ -1,4 +1,4 @@
-import { and, eq, inArray, min, sql } from "drizzle-orm"
+import { and, eq, exists, inArray, min, sql } from "drizzle-orm"
 import { createLogger, type RequestLogger } from "evlog"
 import { db, useLeases } from "vite-hub/database"
 import { balanceSnapshot, connection, financialAccount, householdSettings, rule, syncRun, transaction, transactionActivity } from "../databases/default"
@@ -380,10 +380,11 @@ async function dropQueuedRun(queuedId: string | undefined) {
 async function resumeRun(id: string) {
   const [run] = await db
     .update(syncRun)
-    .set({ startedAt: new Date() })
+    // Even two deliveries in the same millisecond must have different start times.
+    .set({ startedAt: sql`max(${syncRun.startedAt} + 1, ${Date.now()})` })
     .where(and(eq(syncRun.id, id), eq(syncRun.status, "running")))
-    .returning({ id: syncRun.id })
-  return run?.id ?? null
+    .returning({ id: syncRun.id, startedAt: syncRun.startedAt })
+  return run ?? null
 }
 
 /** Starts the run the dispatch saved, or a new one for inline syncs and retries. */
@@ -401,8 +402,9 @@ async function startRun(connectionId: string, trigger: SyncTrigger, queuedId: st
     }
   }
   const id = retryId ?? crypto.randomUUID()
-  await db.insert(syncRun).values({ id, connectionId, trigger, status: "running" })
-  return id
+  const startedAt = new Date()
+  await db.insert(syncRun).values({ id, connectionId, trigger, status: "running", startedAt })
+  return { id, startedAt }
 }
 
 async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestLogger, queuedRunId?: string, leaseId?: string) {
@@ -415,11 +417,23 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
   }
   log.set({ householdId: row.householdId, sync: { provider: row.provider, initial: trigger === "link" || !row.lastSyncedAt } })
 
-  const runId = await startRun(connectionId, trigger, queuedRunId)
-  if (!runId) {
+  const run = await startRun(connectionId, trigger, queuedRunId)
+  if (!run) {
     log.set({ sync: { skipped: "duplicate" } })
     return { added: 0, error: null }
   }
+  const { id: runId, startedAt } = run
+  // The lease lookup can race a redelivery. Commit both updates together only while this
+  // delivery still owns the running row. A lost commit response must never undo success.
+  const running = and(eq(syncRun.id, runId), eq(syncRun.status, "running"), leaseId ? eq(syncRun.startedAt, startedAt) : undefined)
+  async function finish(connectionChanges: Partial<typeof connection.$inferInsert>, outcome: Partial<typeof syncRun.$inferInsert>) {
+    const current = db.select({ id: syncRun.id }).from(syncRun).where(running)
+    await db.batch([
+      db.update(connection).set(connectionChanges).where(and(eq(connection.id, connectionId), exists(current))),
+      db.update(syncRun).set({ ...outcome, finishedAt: new Date() }).where(running),
+    ])
+  }
+
   // A redelivery of this same run gets a different lease. Check before applying the response
   // and again before publishing the outcome, since account writes can also outlive ownership.
   async function checkLease() {
@@ -521,21 +535,17 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
       ? `Couldn't sync ${failures.length} of ${result.accounts.length} accounts. ${failures.map((failure) => failure.detail).join(" ")}`.slice(0, 500)
       : null
     if (partial) log.warn("Some accounts failed", { sync: { failures: loggable(failures) } })
-    await db
-      .update(connection)
-      .set({
+    await finish(
+      {
         status: "active",
         lastSyncedAt: new Date(),
         lastError: partial ? await englishError("providerPartial") : null,
         lastErrorCode: partial ? "providerPartial" : null,
         ...(result.consentExpiresAt === undefined ? {} : { consentExpiresAt: result.consentExpiresAt }),
         ...(result.credentials === undefined ? {} : { credentials: await seal(result.credentials) }),
-      })
-      .where(eq(connection.id, row.id))
-    await db
-      .update(syncRun)
-      .set({ status: "succeeded", added, error: partial, errorCode: partial ? "providerPartial" : null, finishedAt: new Date() })
-      .where(eq(syncRun.id, runId))
+      },
+      { status: "succeeded", added, error: partial, errorCode: partial ? "providerPartial" : null },
+    )
     log.set({ sync: { status: "succeeded" } })
     return { added, error: partial }
   } catch (error) {
@@ -555,11 +565,10 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
       if (error.failures.some((failure) => failure.internal)) log.error(new Error("Every account failed"), context)
       else log.warn("Every account failed", context)
     } else log.error(error instanceof Error ? error : new Error(message), { sync: { status: "failed", code } })
-    await db.update(syncRun).set({ status: "failed", error: message, errorCode: messageCode, finishedAt: new Date() }).where(eq(syncRun.id, runId))
-    await db
-      .update(connection)
-      .set({ status: expired ? "expired" : "error", lastError: await englishError(messageCode), lastErrorCode: messageCode })
-      .where(eq(connection.id, row.id))
+    await finish(
+      { status: expired ? "expired" : "error", lastError: await englishError(messageCode), lastErrorCode: messageCode },
+      { status: "failed", error: message, errorCode: messageCode },
+    )
     if (retryable(error)) throw error
     return { added: 0, error: message }
   }

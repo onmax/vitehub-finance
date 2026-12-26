@@ -32,7 +32,22 @@ const statement = (sql, bound = []) => ({
 
 /** What the Queue holds, and how the bank and the lease answer. */
 const world = (globalThis.__QUEUED_SYNC__ = {
-  db: drizzle({ prepare: (sql) => statement(sql) }),
+  db: drizzle({
+    prepare: (sql) => statement(sql),
+    async batch(statements) {
+      let results
+      sqlite.exec("BEGIN")
+      try {
+        results = await Promise.all(statements.map(statement => statement.all()))
+        sqlite.exec("COMMIT")
+      } catch (error) {
+        sqlite.exec("ROLLBACK")
+        throw error
+      }
+      world.afterBatch?.()
+      return results
+    },
+  }),
   messages: [],
   sendError: undefined,
   bank: undefined,
@@ -47,6 +62,8 @@ const world = (globalThis.__QUEUED_SYNC__ = {
 })
 
 const mocks = {
+  // Node does not load the translation JSON without import attributes.
+  "./translate": "export const translator = async () => code => code",
   "../../utils/identity": "export const requireMember = () => ({userId:'u1',householdId:'hh'})",
 
   "vite-hub/database": `
@@ -229,6 +246,57 @@ for (const outcome of ["success", "failure"]) {
   })
 }
 
+for (const state of ["running", "succeeded"]) {
+  test(`a failure delayed after its last lease lookup cannot overwrite a ${state} redelivery`, async (t) => {
+    await dispatchSync("c1", "manual")
+    const [message] = world.messages
+    world.bank = async () => { throw new Error("Old failure") }
+    const get = world.leases.get.bind(world.leases)
+    const started = Promise.withResolvers()
+    const bank = Promise.withResolvers()
+    let retry
+    const lookup = t.mock.method(world.leases, "get", async (key) => {
+      const result = await get(key)
+      lookup.mock.restore()
+      sqlite.exec("DROP TABLE vitehub_leases")
+      world.bank = () => {
+        started.resolve()
+        return bank.promise
+      }
+      retry = deliveryAction(message, 2)
+      await started.promise
+      if (state === "succeeded") {
+        bank.resolve({ accounts: [] })
+        await retry
+      }
+      return result
+    })
+    await deliveryAction(message, 1)
+    const during = runs()
+    bank.resolve({ accounts: [] })
+    assert.deepEqual(await retry, ["ack"])
+    assert.deepEqual(during, [{ id: message.runId, status: state }])
+    assert.deepEqual(runs(), [{ id: message.runId, status: "succeeded" }])
+    assert.equal(sqlite.prepare("SELECT status FROM connection").get().status, "active")
+  })
+}
+
+test("losing the success write response does not repeat the bank call", async () => {
+  let calls = 0
+  world.bank = async () => { calls++; return { accounts: [] } }
+  await dispatchSync("c1", "manual")
+  const [message] = world.messages
+  world.afterBatch = () => {
+    world.afterBatch = undefined
+    throw new Error("Lost commit response")
+  }
+  assert.deepEqual(await deliveryAction(message, 1), [300])
+  assert.deepEqual(await deliveryAction(message, 2), ["ack"])
+  assert.equal(calls, 1)
+  assert.deepEqual(runs(), [{ id: message.runId, status: "succeeded" }])
+  assert.equal(sqlite.prepare("SELECT status FROM connection").get().status, "active")
+})
+
 test("a lease database outage during the bank call leaves the run available for retry", async () => {
   await dispatchSync("c1", "manual")
   const [message] = world.messages
@@ -345,7 +413,8 @@ test("a retry after a failure is a new run; a message sent before this version s
   await dispatchSync("c1", "manual")
   const message = world.messages[0]
   world.bank = async () => { throw new Error("The bank is down.") }
-  await assert.rejects(deliver(message))
+  await assert.rejects(deliver(message), /The bank is down/)
+  assert.equal(sqlite.prepare("SELECT status FROM connection").get().status, "error")
   world.bank = async () => ({ accounts: [] })
   await deliver(message)
   await deliver(message)
