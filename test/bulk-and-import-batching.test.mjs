@@ -428,6 +428,9 @@ test("overview batches staking and quotes while respecting each wallet's hidden 
 
 test("CSV retries keep every occurrence across requests and only one activity per transaction", async () => {
   addAccount("csv")
+  const addRule = sqlite.prepare("INSERT INTO rule (id, household_id, match, category_id, exclude) VALUES (?, 'hh', ?, 'cat-food', 0)")
+  for (let i = 0; i < 100; i++) addRule.run(`shop-${i}`, `Shop ${i}`)
+  addRule.run("coffee", "coffee")
   const account = { id: "csv", householdId: "hh", currency: "EUR" }
   const lines = Array.from({ length: 5001 }, (_, i) =>
     `2026-03-01;-1.00;${i === 499 || i === 500 ? "Coffee" : i === 5000 ? "COFFEE" : `Shop ${i}`}`)
@@ -458,8 +461,9 @@ test("CSV retries keep every occurrence across requests and only one activity pe
   assert.equal(d1Batches, 11)
   assert.equal(batchedStatements, 42)
   const stats = sqlite.prepare(`SELECT count(*) n, count(distinct t.id) ids, sum(lower(description) = 'coffee') coffees,
+    sum(category_id = 'cat-food' AND category_source = 'rule') filed,
     sum(hidden AND excluded AND category_locked AND note = 'private' AND category_id = 'cat-work') edits
     FROM "transaction" t JOIN transaction_activity a ON a.transaction_id = t.id
     WHERE t.account_id = 'csv' AND a.user_id = 'u1' AND json_extract(a.event, '$.subject') = t.id AND json_extract(a.event, '$.action') = 'imported'`).get()
-  assert.deepEqual({ ...stats }, { n: 5001, ids: 5001, coffees: 3, edits: 1 })
+  assert.deepEqual({ ...stats }, { n: 5001, ids: 5001, coffees: 3, filed: 5000, edits: 1 })
 })

@@ -76,7 +76,9 @@ export interface CompiledRule {
   exclude: boolean
 }
 
-export function compileRules(rules: Rule[]): CompiledRule[] {
+type RuleSnapshot = readonly Readonly<Rule>[]
+
+export function compileRules(rules: RuleSnapshot): CompiledRule[] {
   const compiled: CompiledRule[] = []
   for (const rule of rules) {
     const needle = rule.match.toLowerCase()
@@ -101,14 +103,70 @@ export function ruleActionsFromHaystack(rules: CompiledRule[], haystack: string)
   return { categoryId, exclude }
 }
 
+type RankedRule = CompiledRule & { order: number }
+
+interface RuleNode {
+  next: Map<string, RuleNode>
+  filer?: RankedRule
+  exclude?: boolean
+}
+
+function indexRules(rules: RuleSnapshot) {
+  const root: RuleNode = { next: new Map() }
+  for (const [order, rule] of compileRules(rules).entries()) {
+    let node = root
+    for (let i = 0; i < rule.needle.length; i++) {
+      const char = rule.needle[i]!
+      let child = node.next.get(char)
+      if (!child) {
+        child = { next: new Map() }
+        node.next.set(char, child)
+      }
+      node = child
+    }
+    if (rule.exclude) node.exclude = true
+    if (rule.categoryId && (!node.filer || rule.length > node.filer.length)) node.filer = { ...rule, order }
+  }
+  return (text: string) => {
+    let best: RankedRule | undefined
+    let exclude = false
+    for (let start = 0; start < text.length; start++) {
+      if (start && isWordChar(text[start - 1]!)) continue
+      let node = root.next.get(text[start]!)
+      for (let i = start + 1; node; i++) {
+        if (node.exclude) exclude = true
+        const rule = node.filer
+        if (rule && (!best || rule.length > best.length || (rule.length === best.length && rule.order < best.order))) best = rule
+        if (i === text.length) break
+        node = node.next.get(text[i]!)
+      }
+    }
+    return { categoryId: best?.categoryId ?? null, exclude }
+  }
+}
+
+// Sync, imports and rule removal each read a fresh snapshot. Keep small lists and short
+// batches on the linear path to avoid building a prefix tree for just a few matches.
+const indexes = new WeakMap<RuleSnapshot, ReturnType<typeof indexRules> | number>()
+
 /**
  * What the rules do to a row. A rule matches when its `match` (case-insensitive) starts a word in the description or
  * counterparty, and each rule does its own part: the longest matching rule with a category gives the category, and any
  * matching rule that excludes excludes it. server/utils/categorize.ts `ruleMatches` does the bulk update in SQL and takes
  * fewer characters before a match (see there).
  */
-export function ruleActions(rules: Rule[], row: { description: string; counterparty?: string | null }) {
+export function ruleActions(rules: RuleSnapshot, row: { description: string; counterparty?: string | null }) {
   const haystack = `${row.description.toLowerCase()}\n${(row.counterparty ?? "").toLowerCase()}`
+  if (rules.length >= 32) {
+    const index = indexes.get(rules)
+    if (typeof index === "function") return index(haystack)
+    if (index === 32) {
+      const match = indexRules(rules)
+      indexes.set(rules, match)
+      return match(haystack)
+    }
+    indexes.set(rules, (index ?? 0) + 1)
+  }
   let filer: Rule | null = null
   let exclude = false
   for (const rule of rules) {
