@@ -95,6 +95,7 @@ function clear() {
     <div class="flex w-full min-w-0 flex-wrap gap-2 sm:w-auto sm:flex-nowrap">
     <USelectMenu
       :model-value="chosenAccount"
+      :placeholder="account"
       :items="accountItems"
       :virtualize="accounts.length > 50"
       by="id"
@@ -104,10 +105,11 @@ function clear() {
       :search-input="{ placeholder: $t('searchAccounts') }"
       class="w-full shrink-0 sm:w-60"
       :ui="{ content: 'min-w-56' }"
-      @update:model-value="account = $event.id"
+      @update:model-value="account = $event?.id ?? ''"
     />
     <USelectMenu
       :model-value="chosenCategory"
+      :placeholder="category"
       :items="categoryItems"
       by="id"
       label-key="name"
@@ -115,7 +117,7 @@ function clear() {
       :search-input="{ placeholder: $t('searchCategories') }"
       class="w-full shrink-0 sm:w-60"
       :ui="{ content: 'min-w-56' }"
-      @update:model-value="category = $event.id"
+      @update:model-value="category = $event?.id ?? ''"
     >
       <template #leading>
         <CategoryIcon v-if="chosenCategory?.id" :icon="chosenCategory.icon || null" :color="chosenCategory.color" size="sm" />
