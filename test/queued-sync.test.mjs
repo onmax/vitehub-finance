@@ -4,6 +4,8 @@ import { registerHooks } from "node:module"
 import { DatabaseSync } from "node:sqlite"
 import test, { beforeEach } from "node:test"
 import { fileURLToPath, pathToFileURL } from "node:url"
+import { createQueueClient, defineQueue } from "vite-hub/queue"
+import { createSqlLeaseStore } from "vite-hub/runtime"
 
 const root = fileURLToPath(new URL("..", import.meta.url))
 const { drizzle } = await import(pathToFileURL(realpathSync(`${root}/node_modules/drizzle-orm/d1.js`)).href)
@@ -30,7 +32,11 @@ const world = (globalThis.__QUEUED_SYNC__ = {
   messages: [],
   sendError: undefined,
   bank: undefined,
-  leased: false,
+  defineQueue,
+  leases: createSqlLeaseStore({
+    dialect: "sqlite",
+    query: async (sql, params) => sqlite.prepare(sql).all(...params),
+  }),
 })
 
 const mocks = {
@@ -40,16 +46,9 @@ const mocks = {
     const w = globalThis.__QUEUED_SYNC__
     export const db = w.db
     export const defineDatabase = (x) => x
-    export const useLeases = () => ({
-      acquire: async (_, { owner }) => {
-        if (w.leased) return [null, null]
-        w.leased = { owner }
-        return [null, { release: async () => { w.leased = false } }]
-      },
-      get: async () => [null, w.leased || null],
-    })
+    export const useLeases = () => w.leases
   `,
-  "vite-hub/queue": "const w = globalThis.__QUEUED_SYNC__; export const sendQueue = async (_, message) => w.sendError ? [w.sendError] : (w.messages.push(message), [null])",
+  "vite-hub/queue": "const w = globalThis.__QUEUED_SYNC__; export const defineQueue = w.defineQueue; export const sendQueue = async (_, message) => w.sendError ? [w.sendError] : (w.messages.push(message), [null])",
   "vite-hub/kv": "export const kv = {}",
   "vite-hub/cache": "export const defineCachedFunction = () => async (base) => ({ at: Date.now(), rates: { [base]: 1 } })",
   "vite-hub/env": "export const useServerEnv = () => ({ enableBanking: {}, finance: {}, coingecko: {} })",
@@ -73,7 +72,7 @@ const hooks = registerHooks({
   },
 })
 const { dispatchSync } = await import("../server/dispatch/queue.ts")
-const { syncConnection } = await import("../server/utils/sync.ts")
+const { default: queue } = await import("../server/queues/sync.ts")
 const { default: status } = await import("../server/api/sync/status.get.ts")
 hooks.deregister()
 
@@ -83,11 +82,26 @@ sqlite.exec(`
   INSERT INTO household_settings (household_id, currency) VALUES ('hh', 'EUR');
 `)
 const runs = () => sqlite.prepare("SELECT id, status FROM sync_run ORDER BY rowid").all().map((row) => ({ ...row }))
-/** Delivers the next message, as server/queues/sync.ts does. */
-const deliver = (message = world.messages.shift()) => syncConnection(message.connectionId, message.trigger, message.runId)
+const deliver = (payload = world.messages.shift()) => queue.handler({ payload, id: "message", attempts: 1 })
+
+// Use ViteHub's Cloudflare consumer to distinguish a retry from an acknowledged delivery.
+const client = await createQueueClient({ driver: "cloudflare", binding: { send() {}, sendBatch() {} } })
+const consume = client.createBatchHandler({
+  onError: queue.onError,
+  onMessage: ({ body, id, attempts }) => queue.handler({ payload: body, id, attempts }),
+})
+async function deliveryAction(body, attempts) {
+  const actions = []
+  await consume({ queue: "sync", messages: [{
+    body, attempts, id: "message",
+    ack: () => actions.push("ack"),
+    retry: ({ delaySeconds } = {}) => actions.push(delaySeconds),
+  }] })
+  return actions
+}
 
 beforeEach(() => {
-  Object.assign(world, { messages: [], sendError: undefined, bank: async () => ({ accounts: [] }), leased: false })
+  Object.assign(world, { messages: [], sendError: undefined, bank: async () => ({ accounts: [] }) })
   sqlite.exec("DELETE FROM connection; INSERT INTO connection (id, household_id, owner_id, provider, name, status, credentials) VALUES ('c1', 'hh', 'u1', 'kraken', 'Kraken', 'active', 'sealed')")
 })
 
@@ -124,24 +138,91 @@ test("a duplicate leaves the active manual run visible while another click is di
   const [message] = world.messages
   const first = deliver()
   await started.promise
-  await deliver(message)
+  const duplicate = await deliveryAction(message, 2)
   await dispatchSync("c1", "manual")
   await deliver()
   const active = runs()
   bank.resolve({ accounts: [] })
   await first
+  assert.deepEqual(duplicate, [600])
   assert.deepEqual({ active, finished: runs() }, {
     active: [{ id: message.runId, status: "running" }],
     finished: [{ id: message.runId, status: "succeeded" }],
   })
 })
 
-test("a manual delivery resumes a stalled run once its lease expires", async () => {
+test("a crashed worker's delivery retries while its lease lives and resumes after expiry", async () => {
   await dispatchSync("c1", "manual")
   const [message] = world.messages
-  sqlite.exec("UPDATE sync_run SET created_at = 0")
-  await deliver()
+  const [error] = await world.leases.acquire("sync:c1", { owner: message.runId, ttl: 600 })
+  assert.ifError(error)
+  const early = await deliveryAction(message, 2)
+  sqlite.exec("UPDATE vitehub_leases SET expires_at = 0")
+  assert.deepEqual(await deliveryAction(message, 3), ["ack"])
   assert.deepEqual(runs(), [{ id: message.runId, status: "succeeded" }])
+  assert.deepEqual(early, [600])
+})
+
+test("the holder can release between a refused acquisition and the owner lookup", async (t) => {
+  await dispatchSync("c1", "manual")
+  const [message] = world.messages
+  const [, lease] = await world.leases.acquire("sync:c1", { owner: message.runId, ttl: 600 })
+  const get = world.leases.get.bind(world.leases)
+  t.mock.method(world.leases, "get", async (key) => {
+    await lease.release()
+    return get(key)
+  })
+  assert.deepEqual(await deliveryAction(message, 2), [600])
+  assert.deepEqual(await deliveryAction(message, 3), ["ack"])
+  assert.deepEqual(runs(), [{ id: message.runId, status: "succeeded" }])
+})
+
+test("a stalled retry resumes its own row after two failures and never repeats success", async () => {
+  await dispatchSync("c1", "manual")
+  const [message] = world.messages
+  world.bank = async () => { throw new Error("The bank is down.") }
+  assert.deepEqual(await deliveryAction(message, 1), [300])
+  assert.deepEqual(await deliveryAction(message, 2), [300])
+  const id = message.runId + ":retry:retry"
+  sqlite.prepare("INSERT INTO sync_run (id, connection_id, trigger, status) VALUES (?, 'c1', 'manual', 'running')").run(id)
+  let calls = 0
+  world.bank = async () => { calls++; return { accounts: [] } }
+  assert.deepEqual(await deliveryAction(message, 3), ["ack"])
+  assert.deepEqual(await deliveryAction(message, 4), ["ack"])
+  assert.equal(calls, 1)
+  assert.deepEqual(runs().map(row => row.status), ["failed", "failed", "succeeded"])
+  assert.equal(runs().at(-1).id, id)
+})
+
+test("a click discarded during another sync stays discarded on redelivery", async () => {
+  await dispatchSync("c1", "manual")
+  const [message] = world.messages
+  const [, lease] = await world.leases.acquire("sync:c1", { owner: "other", ttl: 600 })
+  await deliver()
+  await lease.release()
+  await deliver(message)
+  assert.deepEqual(runs(), [])
+})
+
+test("a revoked connection drops a stalled retry and keeps its failure history", async () => {
+  await dispatchSync("c1", "manual")
+  const [message] = world.messages
+  world.bank = async () => { throw new Error("The bank is down.") }
+  assert.deepEqual(await deliveryAction(message, 1), [300])
+  sqlite.prepare("INSERT INTO sync_run (id, connection_id, trigger, status) VALUES (?, 'c1', 'manual', 'running')").run(message.runId + ":retry")
+  sqlite.exec("UPDATE connection SET status = 'revoked'")
+  assert.deepEqual(await deliveryAction(message, 3), ["ack"])
+  assert.deepEqual(runs(), [{ id: message.runId, status: "failed" }])
+})
+
+test("deleting a connection before a retry acknowledges it without fetching again", async () => {
+  await dispatchSync("c1", "manual")
+  const [message] = world.messages
+  world.bank = async () => { throw new Error("The bank is down.") }
+  assert.deepEqual(await deliveryAction(message, 1), [300])
+  sqlite.exec("DELETE FROM connection")
+  assert.deepEqual(await deliveryAction(message, 2), ["ack"])
+  assert.deepEqual(runs(), [])
 })
 
 test("a message the Queue refuses leaves nothing syncing", async () => {
@@ -152,11 +233,11 @@ test("a message the Queue refuses leaves nothing syncing", async () => {
 
 test("a queued sync with nothing to do leaves nothing syncing", async () => {
   await dispatchSync("c1", "manual")
-  world.leased = { owner: "another-click" }
+  const [, lease] = await world.leases.acquire("sync:c1", { owner: "another-click", ttl: 600 })
   await deliver()
   assert.deepEqual(runs(), [])
 
-  world.leased = false
+  await lease.release()
   await dispatchSync("c1", "manual")
   await dispatchSync("c1", "link")
   sqlite.exec("UPDATE connection SET status = 'revoked'")
