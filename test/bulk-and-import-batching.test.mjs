@@ -208,6 +208,36 @@ test("detectTransfers writes its pairs and marked rows in batches of at most 100
   assert.equal(d1Batches, 0, "nothing to write sends no batch")
 })
 
+test("detectRecurring skips sparse accounts and sees changes made during earlier writes", async () => {
+  const sparse = Array.from({ length: 81 }, (_, i) => `sparse-${i}`)
+  for (const id of sparse) {
+    addAccount(id)
+    addTx(id, id, dayAgo(10), -1299, "Streamco")
+  }
+  resetCounts()
+  await detectRecurring("hh", sparse)
+  assert.equal(d1Calls, 2, "one account lookup per 80 ids")
+
+  const ids = ["race-a", "race-b", "race-c"]
+  for (const id of ids) {
+    addAccount(id)
+    for (const day of [10, 375]) addTx(`${id}-${day}`, id, dayAgo(day), -1299, "Streamco")
+  }
+  await detectRecurring("hh", ["race-c"])
+  sqlite.exec(`
+    UPDATE "transaction" SET excluded = 1 WHERE account_id = 'race-c';
+    CREATE TEMP TRIGGER edit_during_detection AFTER INSERT ON recurring WHEN NEW.account_id = 'race-a'
+    BEGIN
+      UPDATE "transaction" SET hidden = 1 WHERE account_id = 'race-b';
+      UPDATE recurring SET status = 'confirmed' WHERE account_id = 'race-c';
+    END;
+  `)
+  await detectRecurring("hh", ids)
+  sqlite.exec("DROP TRIGGER edit_during_detection")
+  const rows = sqlite.prepare("SELECT account_id, status FROM recurring WHERE account_id LIKE 'race-%' ORDER BY account_id").all()
+  assert.deepEqual(rows.map((row) => [row.account_id, row.status]), [["race-a", "detected"], ["race-c", "confirmed"]])
+})
+
 test("detectRecurring updates, inserts and removes series in one batch per account", async () => {
   addAccount("acc-r1")
   const series = (name, count, amount, start = 10) => {
