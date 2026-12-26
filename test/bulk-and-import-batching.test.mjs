@@ -18,10 +18,12 @@ for (const entry of readdirSync(migrationsDir).sort()) {
   }
 }
 
+let rowsRead = 0
 let d1Calls = 0
 let d1Batches = 0
 let batchedStatements = 0
 const resetCounts = () => {
+  rowsRead = 0
   d1Calls = 0
   d1Batches = 0
   batchedStatements = 0
@@ -32,7 +34,15 @@ function statement(sqlStr, bound = []) {
     _sql: sqlStr,
     _bound: bound,
     bind: (...params) => statement(sqlStr, params),
-    raw: async () => { assert.ok(bound.length <= 100, "D1 parameter limit"); d1Calls++; const s = sqlite.prepare(sqlStr); s.setReturnArrays(true); return s.all(...bound) },
+    raw: async () => {
+      assert.ok(bound.length <= 100, "D1 parameter limit")
+      d1Calls++
+      const s = sqlite.prepare(sqlStr)
+      s.setReturnArrays(true)
+      const rows = s.all(...bound)
+      rowsRead += rows.length
+      return rows
+    },
     all: async () => { d1Calls++; return { results: sqlite.prepare(sqlStr).all(...bound), success: true, meta: {} } },
     first: async () => { d1Calls++; return sqlite.prepare(sqlStr).get(...bound) ?? null },
     run: async () => { d1Calls++; sqlite.prepare(sqlStr).run(...bound); return { results: [], success: true, meta: {} } },
@@ -280,6 +290,8 @@ test("detectRecurring updates, inserts and removes series in one batch per accou
 
 test("a deleted category leaves every split transaction in one batch", async () => {
   const insReview = sqlite.prepare("INSERT INTO transaction_review (transaction_id, splits, revision) VALUES (?, ?, 'before')")
+  insTx.run("unsplit", "dk-unsplit", -1000, "No split", now)
+  insReview.run("unsplit", null)
   for (let i = 0; i < 40; i++) {
     insTx.run(`split-${i}`, `dk-split-${i}`, -1000, `Split ${i}`, now)
     insReview.run(`split-${i}`, JSON.stringify([{ categoryId: "cat-food", amountMinor: -600 }, { categoryId: i % 2 ? "cat-gone" : "cat-work", amountMinor: -400 }]))
@@ -287,6 +299,7 @@ test("a deleted category leaves every split transaction in one batch", async () 
   resetCounts()
   await remapReviewCategories("hh", new Map([["cat-gone", null]]))
   assert.equal(d1Calls, 2)
+  assert.equal(rowsRead, 40, "only split reviews cross the database boundary")
   const rows = sqlite.prepare("SELECT r.splits, r.revision, t.category_locked AS locked FROM transaction_review r JOIN \"transaction\" t ON t.id = r.transaction_id WHERE t.id LIKE 'split-%' ORDER BY t.rowid").all()
   rows.forEach((row, i) => {
     assert.deepEqual(JSON.parse(row.splits).map((part) => part.categoryId), ["cat-food", i % 2 ? null : "cat-work"])
