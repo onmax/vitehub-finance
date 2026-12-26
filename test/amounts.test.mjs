@@ -10,7 +10,7 @@ const aliases = registerHooks({
     return next(specifier === "#shared/money" ? new URL("../shared/money.ts", import.meta.url).href : specifier, context)
   },
 })
-const { detectCsvDelimiter, detectCsvHeader, guessCsvColumns, mapCsvRows, suggestCsvMapping } = await import("../app/utils/csv.ts")
+const { csvRowError, detectCsvDelimiter, detectCsvHeader, guessCsvColumns, mapCsvRows, suggestCsvMapping } = await import("../app/utils/csv.ts")
 aliases.deregister()
 
 test("pasting a displayed expense preserves its sign", () => {
@@ -69,4 +69,34 @@ test("CSV header detection checks only the five rows after the first", () => {
   assert.equal(detectCsvHeader([data, data]), false)
   assert.equal(detectCsvHeader([...Array(5).fill(label), data]), true)
   assert.equal(detectCsvHeader([...Array(6).fill(label), data]), false)
+})
+
+test("CSV errors are translated only for displayed rows, including after a mapping change", (t) => {
+  const { rows, mapping } = suggestCsvMapping([
+    "Date;Amount;Description",
+    "2026-03-01 10:30;12.34;Card   purchase",
+    ";1.00;Bus",
+    "2026-02-29;1.00;Bus",
+    "2026-03-01;bad;Bus",
+    "2026-03-01;1.00;",
+    ...Array(500).fill("invalid;1.00;Bus"),
+  ].join("\n"))
+  mapping.dateFormat = "YYYY-MM-DD"
+  const calls = []
+  globalThis.translate = (...args) => calls.push(args)
+  t.after(() => { delete globalThis.translate })
+  const wrong = mapCsvRows(rows, { ...mapping, date: 2 })
+  const parsed = mapCsvRows(rows, mapping)
+  assert.equal(calls.length, 0)
+  assert.equal(parsed.filter(row => row.ok).length, 1)
+  assert.equal(parsed[0].row.date, "2026-03-01")
+  csvRowError(wrong[0])
+  parsed.slice(1, 5).forEach(csvRowError)
+  assert.deepEqual(calls, [
+    ["isnTADate", { value1: "Card purchase", value2: "YYYY-MM-DD" }],
+    ["noDate"],
+    ["isnTADate", { value1: "2026-02-29", value2: "YYYY-MM-DD" }],
+    ["noAmount"],
+    ["noDescription"],
+  ])
 })
