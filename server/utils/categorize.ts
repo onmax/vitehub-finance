@@ -51,8 +51,11 @@ const WORD_STARTS = [" ", "*", ".", "/", "-", ",", "(", ":"]
 /** SQLite's `lower()`, which `like` also applies to the pattern: ASCII letters only. */
 const asciiLower = (text: string) => text.replace(/[A-Z]+/g, (letters) => letters.toLowerCase())
 
-/** `ruleMatches` on one row in JS, for the same results without a statement per rule: it must stay the same test. */
-function matchesRule(text: string) {
+/**
+ * `ruleMatches` on one row in JS, so a rule needs no statement per rule: the same test, built from the same separators
+ * and lowercase forms. test/apply-rules-to.test.mjs runs both over generated rows and fails if they differ.
+ */
+export function matchesRule(text: string) {
   const forms = [...new Set(sqliteLowerForms(text).map(asciiLower))]
   const startsWith = (value: string) =>
     forms.some((form) => value.includes(form) && (value.startsWith(form) || WORD_STARTS.some((before) => value.includes(before + form))))
@@ -60,10 +63,12 @@ function matchesRule(text: string) {
 }
 
 /**
- * How a rule matches, as SQL: `match` starts a word in the description or counterparty, ignoring case
- * (server/providers/dedupe.ts `startsWord` in JS). "fee" matches "Bank fee" but not "Coffee".
+ * How a rule matches, as SQL: `match` starts the description or counterparty, or follows one of `WORD_STARTS`, ignoring
+ * case. "fee" matches "Bank fee" but not "Coffee". Not the same test as `startsWord` in server/providers/dedupe.ts,
+ * which the sync and the rule lists use: that one takes any character that is not a letter or digit before the match
+ * ("xx_fee", "x!fee"), this one only the characters listed.
  */
-function ruleMatches(text: string): SQL {
+export function ruleMatches(text: string): SQL {
   const patterns = sqliteLowerForms(text).flatMap((form) => {
     const needle = escapeLike(form)
     return [`${needle}%`, ...WORD_STARTS.map((before) => `%${escapeLike(before)}${needle}%`)]
