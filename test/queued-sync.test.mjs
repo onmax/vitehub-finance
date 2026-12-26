@@ -34,6 +34,8 @@ const world = (globalThis.__QUEUED_SYNC__ = {
 })
 
 const mocks = {
+  "../../utils/identity": "export const requireMember = () => ({userId:'u1',householdId:'hh'})",
+
   "vite-hub/database": "const w = globalThis.__QUEUED_SYNC__; export const db = w.db; export const defineDatabase = (x) => x; export const useLeases = () => ({ acquire: async () => w.leased ? [null, null] : [null, { release: async () => {} }] })",
   "vite-hub/queue": "const w = globalThis.__QUEUED_SYNC__; export const sendQueue = async (_, message) => w.sendError ? [w.sendError] : (w.messages.push(message), [null])",
   "vite-hub/kv": "export const kv = {}",
@@ -60,6 +62,7 @@ const hooks = registerHooks({
 })
 const { dispatchSync } = await import("../server/dispatch/queue.ts")
 const { syncConnection } = await import("../server/utils/sync.ts")
+const { default: status } = await import("../server/api/sync/status.get.ts")
 hooks.deregister()
 
 sqlite.exec(`
@@ -113,4 +116,41 @@ test("a retry after a failure is a new run; a message sent before this version s
   await deliver(message)
   await deliver({ connectionId: "c1", trigger: "schedule" })
   assert.deepEqual(runs().map((run) => run.status), ["failed", "succeeded", "succeeded"])
+})
+
+const poll = (scope = "household") => status({ url: new URL(`https://example.test/api/sync/status?scope=${scope}`) })
+
+test("sync status follows an older connection beyond the first 90 and ignores stale runs", async () => {
+  sqlite.exec("UPDATE connection SET created_at = 0")
+  const add = sqlite.prepare("INSERT INTO connection (id, household_id, owner_id, provider, name, status) VALUES (?, 'hh', 'u1', 'kraken', 'Kraken', 'active')")
+  for (let i = 0; i < 100; i++) add.run(`other${i}`)
+  await dispatchSync("c1", "manual")
+  await dispatchSync("c1", "schedule")
+  const result = await poll()
+  assert.equal(result.connections, 101)
+  assert.deepEqual(result.syncing.map(row => row.id), ["c1"])
+  sqlite.exec("UPDATE sync_run SET created_at = 0")
+  assert.deepEqual((await poll()).syncing, [])
+})
+
+test("status and warnings respect account visibility and personal scope", async () => {
+  sqlite.exec(`
+    INSERT INTO user (id, name, email, email_verified, created_at, updated_at) VALUES ('u2', 'Max', 'max@example.com', 1, 0, 0);
+    INSERT INTO connection (id, household_id, owner_id, provider, name, status)
+      VALUES ('shared', 'hh', 'u2', 'kraken', 'Shared', 'error'), ('private', 'hh', 'u2', 'kraken', 'Private', 'expired');
+    INSERT INTO financial_account (id, household_id, owner_id, connection_id, name, visibility)
+      VALUES ('a1', 'hh', 'u2', 'shared', 'Joint', 'household'), ('a2', 'hh', 'u2', 'shared', 'Hidden', 'private'),
+             ('a3', 'hh', 'u2', 'private', 'Hidden', 'private'), ('a4', 'hh', 'u1', 'c1', 'Mine', 'private');
+    UPDATE connection SET consent_expires_at = 1 WHERE id = 'c1';
+  `)
+  await dispatchSync("shared", "schedule")
+  await dispatchSync("private", "schedule")
+  const household = await poll()
+  assert.equal(household.connections, 2)
+  assert.deepEqual(household.syncing.map(row => row.id), ["shared"])
+  assert.deepEqual(household.attention.flatMap(row => row.accounts.map(account => account.name)).sort(), ["Joint", "Mine"])
+  const mine = await poll("me")
+  assert.equal(mine.connections, 1)
+  assert.deepEqual(mine.syncing, [])
+  assert.deepEqual(mine.attention.map(row => row.id), ["c1"])
 })

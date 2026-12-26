@@ -1,10 +1,9 @@
-import { and, eq, gt, inArray } from "drizzle-orm"
+import { and, eq, gt, inArray, max, or } from "drizzle-orm"
 import { defineHandler } from "h3"
 import { db } from "vite-hub/database"
 import type { SyncStatus } from "#shared/api"
-import { syncRun } from "../../databases/default"
-import { scopeOf } from "../../utils/access"
-import { listConnections } from "../../utils/connections"
+import { connection, financialAccount, syncRun } from "../../databases/default"
+import { scopeOf, visibleAccounts } from "../../utils/access"
 import { requireMember } from "../../utils/identity"
 import { needsAttention } from "../../utils/overview"
 
@@ -18,19 +17,26 @@ const STALE_MS = 15 * 60 * 1000
 export default defineHandler(async (event): Promise<SyncStatus> => {
   const who = await requireMember(event)
   const scope = scopeOf(event)
-  const [connections, attention] = await Promise.all([listConnections(who, { scope }), needsAttention(who, scope)])
-  const ids = connections.map((row) => row.id)
-  const running = ids.length
-    ? await db
-        .select({ connectionId: syncRun.connectionId, startedAt: syncRun.startedAt })
-        .from(syncRun)
-        .where(and(inArray(syncRun.connectionId, ids.slice(0, 90)), eq(syncRun.status, "running"), gt(syncRun.startedAt, new Date(Date.now() - STALE_MS))))
-    : []
-  const byId = new Map(connections.map((row) => [row.id, row]))
-  const syncing = [...new Map(running.map((run) => [run.connectionId, run])).values()].map((run) => {
-    const row = byId.get(run.connectionId)!
-    return { id: row.id, name: row.name, provider: row.provider, startedAt: run.startedAt.toISOString() }
-  })
-  const lastSyncedAt = connections.map((row) => row.lastSyncedAt).filter((at): at is string => Boolean(at)).sort().at(-1) ?? null
+  const shared = db
+    .select({ id: financialAccount.connectionId })
+    .from(financialAccount)
+    .where(and(visibleAccounts(who, scope), eq(financialAccount.visibility, "household")))
+  const [connections, attention] = await Promise.all([
+    db
+      .select({
+        id: connection.id,
+        name: connection.name,
+        provider: connection.provider,
+        lastSyncedAt: connection.lastSyncedAt,
+        startedAt: max(syncRun.startedAt),
+      })
+      .from(connection)
+      .leftJoin(syncRun, and(eq(syncRun.connectionId, connection.id), eq(syncRun.status, "running"), gt(syncRun.startedAt, new Date(Date.now() - STALE_MS))))
+      .where(and(eq(connection.householdId, who.householdId), or(eq(connection.ownerId, who.userId), scope === "household" ? inArray(connection.id, shared) : undefined)))
+      .groupBy(connection.id),
+    needsAttention(who, scope),
+  ])
+  const syncing = connections.flatMap(({ id, name, provider, startedAt }) => startedAt ? [{ id, name, provider, startedAt: startedAt.toISOString() }] : [])
+  const lastSyncedAt = connections.map((row) => row.lastSyncedAt?.toISOString()).filter((at): at is string => Boolean(at)).sort().at(-1) ?? null
   return { syncing, attention, lastSyncedAt, connections: connections.length }
 })
