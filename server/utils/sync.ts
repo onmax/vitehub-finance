@@ -319,7 +319,9 @@ const loggable = (failures: AccountFailure[]) => failures.map(({ accountId, code
 export async function syncConnection(connectionId: string, trigger: SyncTrigger, queuedRunId?: string) {
   const log = createLogger({ action: "sync", sync: { connectionId, trigger } })
   // A manual sync holds the connection's lease while it runs, so of two at once only one runs.
-  const [leaseError, lease] = trigger === "manual" ? await useLeases().acquire(syncLeaseKey(connectionId), { ttl: SYNC_LEASE_TTL, owner: queuedRunId }) : []
+  const [leaseError, lease] = trigger === "manual"
+    ? await useLeases().acquire(syncLeaseKey(connectionId), { ttl: queuedRunId ? QUEUE_LEASE_TTL : 10 * 60, owner: queuedRunId })
+    : []
   try {
     if (leaseError) throw leaseError
     if (lease === null) {
@@ -334,7 +336,7 @@ export async function syncConnection(connectionId: string, trigger: SyncTrigger,
       }
       return { added: 0, error: null }
     }
-    return await runSync(connectionId, trigger, log, queuedRunId)
+    return await runSync(connectionId, trigger, log, queuedRunId, queuedRunId ? lease?.id : undefined)
   } catch (error) {
     log.set({ sync: { retry: true } })
     throw error
@@ -344,14 +346,15 @@ export async function syncConnection(connectionId: string, trigger: SyncTrigger,
   }
 }
 
-// Long enough for a wallet's whole history; a sync that dies without releasing holds the connection this long.
-const SYNC_LEASE_TTL = 10 * 60
+// Cover the full Cloudflare Queue consumer wall time, including a stalled bank request.
+// https://developers.cloudflare.com/queues/platform/limits/
+const QUEUE_LEASE_TTL = 15 * 60
 
 export class SyncLeaseBusy extends Error {
-  readonly delay = `${SYNC_LEASE_TTL}s` as const
+  readonly delay = `${QUEUE_LEASE_TTL}s` as const
 
   constructor() {
-    super("The previous delivery still holds the sync lease.")
+    super("The delivery could not confirm ownership of the sync lease.")
   }
 }
 
@@ -402,7 +405,7 @@ async function startRun(connectionId: string, trigger: SyncTrigger, queuedId: st
   return id
 }
 
-async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestLogger, queuedRunId?: string) {
+async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestLogger, queuedRunId?: string, leaseId?: string) {
   const [row] = await db.select().from(connection).where(eq(connection.id, connectionId)).limit(1)
   // Deleted meanwhile, still waiting for its bank, or removed: nothing to do.
   if (!row || row.provider === "manual" || row.status === "pending" || row.status === "revoked") {
@@ -446,7 +449,12 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
       ? (await db.select({ currency: financialAccount.currency }).from(financialAccount).where(eq(financialAccount.connectionId, row.id)))
           .map((entry) => entry.currency)
       : undefined
-    const result = await provider(credentials, { since, initial, pendingPaymentIds, paymentCurrencies })
+    const result = await provider(credentials, { since, initial, pendingPaymentIds, paymentCurrencies }).finally(async () => {
+      if (!leaseId) return
+      // Even a redelivery of this same run has a different lease. Never apply a stale response or failure.
+      const [error, holder] = await useLeases().get(syncLeaseKey(connectionId))
+      if (error || holder?.id !== leaseId) throw new SyncLeaseBusy()
+    })
     log.set({ sync: { runId, since, fetchMs: Date.now() - started, accounts: result.accounts.length } })
 
     const [settings] = await db.select().from(householdSettings).where(eq(householdSettings.householdId, row.householdId)).limit(1)
@@ -526,6 +534,7 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
     log.set({ sync: { status: "succeeded" } })
     return { added, error: partial }
   } catch (error) {
+    if (error instanceof SyncLeaseBusy) throw error
     // The provider's words (and failed accounts' names) for the run, which only the owner reads; the stable code's copy
     // for the connection, which members who share one of its accounts read (`AccountFailure`).
     const message = errorMessage(error).slice(0, 500)

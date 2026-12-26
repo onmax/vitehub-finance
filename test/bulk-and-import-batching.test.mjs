@@ -32,7 +32,7 @@ function statement(sqlStr, bound = []) {
     _sql: sqlStr,
     _bound: bound,
     bind: (...params) => statement(sqlStr, params),
-    raw: async () => { d1Calls++; const s = sqlite.prepare(sqlStr); s.setReturnArrays(true); return s.all(...bound) },
+    raw: async () => { assert.ok(bound.length <= 100, "D1 parameter limit"); d1Calls++; const s = sqlite.prepare(sqlStr); s.setReturnArrays(true); return s.all(...bound) },
     all: async () => { d1Calls++; return { results: sqlite.prepare(sqlStr).all(...bound), success: true, meta: {} } },
     first: async () => { d1Calls++; return sqlite.prepare(sqlStr).get(...bound) ?? null },
     run: async () => { d1Calls++; sqlite.prepare(sqlStr).run(...bound); return { results: [], success: true, meta: {} } },
@@ -96,6 +96,8 @@ const { bulkUpdateTransactions, undoTransactionBulk } = await import("../server/
 const { insertTransactions } = await import("../server/utils/sync.ts")
 const { detectTransfers } = await import("../server/utils/transfers.ts")
 const { detectRecurring } = await import("../server/utils/recurring.ts")
+const { overview } = await import("../server/utils/overview.ts")
+const { stakingView, stakingOverview } = await import("../server/utils/staking.ts")
 const { remapReviewCategories } = await import("../server/utils/finance-lifecycle.ts")
 const { listForecastPlans } = await import("../server/utils/forecast-plans.ts")
 const { importRows, ImportRows } = await import("../server/utils/import.ts")
@@ -365,6 +367,50 @@ test("Stripe refreshes only changed settlement data and preserves private edits"
   resetCounts()
   assert.equal(await insertTransactions(account, [settled], []), 0)
   assert.equal(d1Batches, 0)
+})
+
+test("overview batches staking and quotes while respecting each wallet's hidden rewards", async (t) => {
+  const position = sqlite.prepare(`INSERT INTO staking_position
+    (account_id, chain, symbol, decimals, liquid, active, inactive, retired, observed_at, coverage_from, coverage_to, updated_at)
+    VALUES (?, 'nimiq', 'NIM', 5, '0', '12345678', '3', '2', '2026-03-01', '2025-01-01', '2026-03-01', 1)`)
+  const event = sqlite.prepare("INSERT INTO staking_event (account_id, id, at, kind, atoms, evidence) VALUES (?, ?, ?, ?, ?, 'test')")
+  const wallets = Array.from({ length: 101 }, (_, i) => ({ id: `wallet-${i}`, name: `wallet-${i}`, ownerId: "u1", currency: "EUR" }))
+  for (const { id } of wallets) {
+    addAccount(id)
+    position.run(id)
+    event.run(id, "same:hash:value", "2026-01-01", "reward_paid", "9007199254740993")
+    event.run(id, "restake:digest", "2026-01-02", "reward_restaked", "7")
+    event.run(id, "fee:fee", "2026-01-02", "fee", "20")
+    event.run(id, "late:value", "2026-03-01", "reward_paid", "10")
+  }
+  addTx("hidden-reward", "wallet-0", "2026-01-01", 100, "Reward")
+  sqlite.exec(`UPDATE "transaction" SET hidden = 1, external_id = 'same:hash' WHERE id = 'hidden-reward'`)
+  const partner = { ...who, userId: "partner" }
+  const fetchPrice = t.mock.method(globalThis, "fetch", async () => Response.json({ nim: { eur: 0.01, jpy: 2 } }))
+  resetCounts()
+  const rows = await stakingOverview(partner, wallets, (minor) => minor)
+  assert.equal(rows.length, 101)
+  assert.equal(d1Calls, 6, "two batches each for positions, rewards and hidden hashes")
+  assert.equal(fetchPrice.mock.callCount(), 1)
+  const first = rows.find((row) => row.accountId === "wallet-0")
+  assert.equal(first.rewards, "0.00007")
+  assert.equal(first.staked, "123.45683")
+  assert.equal(first.stakedValueMinor, 123)
+  assert.equal(rows.find((row) => row.accountId === "wallet-1").rewards, "90071992547.41")
+  assert.equal((await stakingView(partner, wallets[0], "EUR")).amounts.rewards, first.rewards)
+  assert.equal((await stakingOverview(who, [wallets[0]], (minor) => minor))[0].rewards, "90071992547.41")
+
+  const mixed = await stakingOverview(who, [wallets[0], { ...wallets[1], currency: "JPY" }], (minor, currency) => currency === "JPY" ? minor * 2 : minor)
+  assert.equal(mixed.find((row) => row.accountId === "wallet-1").stakedValueMinor, 494)
+  assert.equal(fetchPrice.mock.callCount(), 2)
+
+  sqlite.exec("UPDATE financial_account SET visibility = 'private' WHERE id = 'wallet-1'")
+  kvStore.clear()
+  fetchPrice.mock.mockImplementation(async () => { throw new Error("offline") })
+  const { staking } = await overview(partner, "household")
+  assert.equal(staking.length, 100)
+  assert.ok(staking.every((row) => row.accountId !== "wallet-1" && row.stakedValueMinor === null))
+  assert.equal(staking.find((row) => row.accountId === "wallet-0").rewards, first.rewards)
 })
 
 test("CSV retries keep every occurrence across requests and only one activity per transaction", async () => {

@@ -18,9 +18,11 @@ for (const entry of readdirSync(migrationsDir).sort()) {
   }
 }
 
+let rowsRead = 0
 let active = 0
 let maxParallel = 0
 const resetTracking = () => {
+  rowsRead = 0
   active = 0
   maxParallel = 0
 }
@@ -35,11 +37,19 @@ const track = async (fn) => {
   }
 }
 
+const reads = []
 function statement(sqlStr, bound = []) {
+  if (!bound.length) reads.push(sqlStr)
   assert.ok(bound.length <= 100, "D1 limits a statement to 100 parameters")
   return {
     bind: (...params) => statement(sqlStr, params),
-    raw: () => track(() => { const s = sqlite.prepare(sqlStr); s.setReturnArrays(true); return s.all(...bound) }),
+    raw: () => track(() => {
+      const s = sqlite.prepare(sqlStr)
+      s.setReturnArrays(true)
+      const rows = s.all(...bound)
+      rowsRead += rows.length
+      return rows
+    }),
     all: () => track(() => ({ results: sqlite.prepare(sqlStr).all(...bound), success: true, meta: {} })),
     first: () => track(() => sqlite.prepare(sqlStr).get(...bound) ?? null),
     run: () => track(() => { sqlite.prepare(sqlStr).run(...bound); return { results: [], success: true, meta: {} } }),
@@ -52,10 +62,12 @@ const kvStore = new Map([
   ["banks:FR", { at: Date.now(), banks: [{ name: "BNP", country: "FR", logo: "https://cdn.example/bnp.png", maxConsentDays: 90 }] }],
 ])
 
+let offline = false
 const fxReads = []
 globalThis.__READ_CONCURRENCY_MOCK__ = {
   rates: async (base) => {
     fxReads.push(base)
+    if (offline) throw new Error("offline")
     return { at: Date.now(), rates: { EUR: 1, USD: 2, [base]: 1 } }
   },
   db: drizzle({ prepare: statement, batch: (writes) => Promise.all(writes.map(write => write.run())) }),
@@ -67,6 +79,7 @@ globalThis.__READ_CONCURRENCY_MOCK__ = {
 }
 
 const mocks = {
+  "./connections": "export const summaryColumns = {}, toConnectionSummary = () => {};",
   "vite-hub/database": "export const db = globalThis.__READ_CONCURRENCY_MOCK__.db; export const defineDatabase = (x) => x;",
   "vite-hub/kv": "export const kv = globalThis.__READ_CONCURRENCY_MOCK__.kv;",
   "vite-hub/cache": "export const defineCachedFunction = () => globalThis.__READ_CONCURRENCY_MOCK__.rates;",
@@ -94,9 +107,12 @@ const aliases = registerHooks({
 const { bankLogos } = await import("../server/utils/bank-logos.ts")
 const { detectTransfers } = await import("../server/utils/transfers.ts")
 const { accountDetail, accountSummary, balanceHistory, listAccounts } = await import("../server/utils/accounts.ts")
+const { listRules } = await import("../server/utils/rules.ts")
 const { listGoals } = await import("../server/utils/goals.ts")
 const { moneyFlow } = await import("../server/utils/flow.ts")
 const { listBudgets } = await import("../server/utils/budgets.ts")
+const { listAlerts } = await import("../server/utils/alerts.ts")
+const { forecast } = await import("../server/utils/forecast.ts")
 aliases.deregister()
 
 const now = Date.now()
@@ -116,6 +132,58 @@ sqlite.prepare("INSERT INTO goal (id, household_id, owner_id, name, icon, target
   .run("g-1", "hh", "Reserve", "i-lucide-target", 100000, 50000, "acc-1", now)
 
 const who = { userId: "u1", householdId: "hh", role: "owner", via: "browser" }
+
+test("startup reads recurring payments once and matches the full forecast and carried budget without FX", async (t) => {
+  sqlite.exec("SAVEPOINT alerts")
+  t.after(() => sqlite.exec("ROLLBACK TO alerts; RELEASE alerts"))
+  sqlite.exec(`
+    UPDATE household_settings SET currency = 'CHF';
+    UPDATE financial_account SET currency = 'CHF', balance_minor = 100;
+    UPDATE budget_version SET effective_month = strftime('%Y-%m','now','start of month','-1 month'), carry_enabled = 1;
+    UPDATE "transaction" SET date = date('now'), currency = 'CHF', amount_minor = -58000;
+    INSERT INTO recurring (id, household_id, account_id, key, name, amount_minor, previous_amount_minor, currency, cadence, last_date, next_date, occurrences)
+      VALUES ('bill', 'hh', 'acc-1', 'out:bill', 'Bill', -5000, -4000, 'CHF', 'monthly', date('now','-30 days'), date('now','+1 day'), 4);
+  `)
+  reads.length = 0
+  const result = await listAlerts(who)
+  assert.equal(reads.filter(sql => sql.includes('from "recurring"')).length, 1)
+  assert.ok(!reads.some(sql => /from "(balance_snapshot|goal)"/.test(sql)))
+  assert.ok(!fxReads.includes("CHF"))
+  assert.equal(result.open, 4)
+  const alert = kind => result.alerts.find(row => row.kind === kind)
+  assert.equal(alert("price_increase").percent, 25)
+  assert.equal(alert("large_transaction").amountMinor, -58000)
+  assert.equal(alert("budget").amountMinor, 60000)
+  assert.equal(alert("budget").amountMinor, (await listBudgets(who, "household")).items[0].availableMinor)
+  const ahead = await forecast(who, "household", 2)
+  assert.equal(alert("low_balance").balanceMinor, ahead.days.find(day => day.date > ahead.today && day.balanceMinor < 0).balanceMinor)
+})
+
+test("foreign payments hidden from a member do not trigger FX, and visible ones retry after an outage", async (t) => {
+  sqlite.exec("SAVEPOINT payments")
+  t.after(() => {
+    offline = false
+    sqlite.exec("ROLLBACK TO payments; RELEASE payments")
+  })
+  sqlite.exec(`
+    UPDATE household_settings SET currency = 'AUD';
+    UPDATE financial_account SET currency = 'AUD';
+    UPDATE budget_version SET effective_month = strftime('%Y-%m','now');
+    UPDATE "transaction" SET date = date('now'), currency = 'USD', amount_minor = -80000, hidden = 1;
+  `)
+  offline = true
+  assert.equal((await listAlerts({ ...who, userId: "u2" })).open, 0)
+  assert.ok(!fxReads.includes("AUD"))
+  const failed = await listAlerts(who)
+  assert.equal(failed.alerts.find(row => row.kind === "budget").spentMinor, 80000)
+  assert.equal(fxReads.filter(base => base === "AUD").length, 1)
+  offline = false
+  const recovered = await listAlerts(who)
+  assert.equal(recovered.alerts.find(row => row.kind === "budget").spentMinor, 40000)
+  assert.ok(!recovered.alerts.some(row => row.kind === "large_transaction"))
+  assert.deepEqual(await listAlerts(who), recovered)
+  assert.equal(fxReads.filter(base => base === "AUD").length, 2)
+})
 
 test("only visible foreign balances need rates, and the same rates serve list, summary and detail", async (t) => {
   sqlite.exec("SAVEPOINT balances")
@@ -197,6 +265,30 @@ test("listGoals, moneyFlow, and listBudgets fan out independent database reads i
   assert.ok(maxParallel >= 4)
   assert.equal(budgets.items.length, 1)
   assert.equal(budgets.items[0]?.spentMinor, 4500)
+})
+
+test("rule counts skip history without rules and match only visible word starts", async (t) => {
+  sqlite.exec("SAVEPOINT rules")
+  t.after(() => sqlite.exec("ROLLBACK TO rules; RELEASE rules"))
+  sqlite.exec(`UPDATE "transaction" SET description = 'Pago CAFÉ', counterparty = 'Café Madrid'`)
+  sqlite.exec("INSERT INTO organization (id, name, slug, created_at) VALUES ('other', 'Other', 'other', 0)")
+  sqlite.exec("INSERT INTO rule (id, household_id, match, exclude, created_at) VALUES ('other', 'other', 'Café', 1, 0)")
+  resetTracking()
+  assert.deepEqual(await listRules(who), [])
+  assert.equal(rowsRead, 0)
+
+  sqlite.prepare("INSERT INTO rule (id, household_id, match, category_id, created_at) VALUES ('coffee', 'hh', 'Café', 'cat-food', ?)").run(now)
+  const add = sqlite.prepare(`INSERT INTO "transaction" (id, household_id, account_id, dedupe_key, date, amount_minor, currency, description, counterparty, hidden, status, created_at) VALUES (?, 'hh', 'acc-1', ?, '2026-02-05', -100, 'EUR', ?, ?, ?, 'booked', ?)`)
+  add.run("inside", "inside", "Écafé", null, 0, now)
+  add.run("payee", "payee", "Payment", "A-Café", 0, now)
+  add.run("hidden", "hidden", "Café", null, 1, now)
+  const other = { ...who, userId: "u2" }
+  resetTracking()
+  assert.equal((await listRules(other))[0].matches, 2)
+  assert.equal(maxParallel, 2)
+  assert.equal((await listRules(who))[0].matches, 3)
+  sqlite.exec("UPDATE financial_account SET visibility = 'private'")
+  assert.equal((await listRules(other))[0].matches, 0)
 })
 
 test("budget suggestions use recent full months with activity, and any older transaction completes the first one", async () => {

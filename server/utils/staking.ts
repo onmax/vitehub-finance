@@ -1,12 +1,14 @@
 // A crypto account's staking: what the provider read (server/providers/crypto.ts), stored as it came, and the summary
 // the account page and agents read. Nothing here sets a balance: the holdings already count every staked coin, and
 // rewards sit inside them. Values in money are today's price for the coins, not what they were worth when they arrived.
-import { and, asc, eq, isNotNull } from "drizzle-orm"
+import { and, asc, eq, inArray, isNotNull } from "drizzle-orm"
 import { db } from "vite-hub/database"
 import { formatUnits, summarizeStaking, type StakingEventKind, type StakingLedger } from "@vitehub-finance/crypto"
-import { currencyDigits } from "#shared/money"
-import type { StakingView } from "#shared/api"
+import { currencyDigits, toMinor } from "#shared/money"
+import type { Overview, StakingView } from "#shared/api"
 import { stakingEvent, stakingPosition, transaction } from "../databases/default"
+import type { Converter } from "./accounts"
+import { chunks } from "./finance-lifecycle"
 import type { Member } from "./identity"
 import { quotes } from "./prices"
 
@@ -53,19 +55,80 @@ export async function saveStaking(accountId: string, ledger: StakingLedger) {
  * `<transaction hash>:value` or `<transaction hash>:fee`, and a wallet transaction keeps its hash in `externalId`;
  * restakes (`restake:<digest>`) and moves into and out of staking have no transaction, so they always stay.
  */
+async function eventVisibility(sharedIds: string[]) {
+  const hidden = sharedIds.length
+    ? await db
+        .select({ accountId: transaction.accountId, hash: transaction.externalId })
+        .from(transaction)
+        .where(and(inArray(transaction.accountId, sharedIds), eq(transaction.hidden, true), isNotNull(transaction.externalId)))
+    : []
+  const hashes = new Map<string, Set<string>>()
+  for (const { accountId, hash } of hidden) {
+    if (!hashes.has(accountId)) hashes.set(accountId, new Set())
+    hashes.get(accountId)!.add(hash!)
+  }
+  return ({ accountId, id }: { accountId: string; id: string }) =>
+    id.startsWith("restake:") || !hashes.get(accountId)?.has(id.includes(":") ? id.slice(0, id.lastIndexOf(":")) : id)
+}
+
 async function visibleEvents(who: Pick<Member, "userId">, account: { id: string; ownerId: string }) {
   const eventsQuery = db.select().from(stakingEvent).where(eq(stakingEvent.accountId, account.id)).orderBy(asc(stakingEvent.at))
   if (who.userId === account.ownerId) return eventsQuery
-  const [rows, hidden] = await Promise.all([
-    eventsQuery,
-    db
-      .select({ hash: transaction.externalId })
-      .from(transaction)
-      .where(and(eq(transaction.accountId, account.id), eq(transaction.hidden, true), isNotNull(transaction.externalId))),
+  const [rows, visible] = await Promise.all([eventsQuery, eventVisibility([account.id])])
+  return rows.filter(visible)
+}
+
+type StakingAccount = { id: string; ownerId: string; name: string; currency: string }
+
+/** Only positions and identified rewards for the already visible accounts. Both are included in net worth. */
+export async function stakingOverview(who: Pick<Member, "userId">, accounts: StakingAccount[], convert: Converter): Promise<Overview["staking"]> {
+  const byId = new Map(accounts.map((account) => [account.id, account]))
+  const positions = (await Promise.all(chunks([...byId.keys()]).map((ids) =>
+    db.select().from(stakingPosition).where(inArray(stakingPosition.accountId, ids)),
+  ))).flat()
+  const currencyOf = (position: typeof stakingPosition.$inferSelect) => byId.get(position.accountId)!.currency
+  const currencies = Map.groupBy(positions, currencyOf)
+  const prices = new Map<string, Record<string, number | null>>()
+  const rewards = new Map<string, bigint>()
+  await Promise.all([
+    ...Array.from(currencies, async ([currency, group]) => {
+      prices.set(currency, await quotes(group.map((position) => position.symbol), currency))
+    }),
+    ...chunks(positions).map(async (group) => {
+      const ids = group.map((position) => position.accountId)
+      const [events, visible] = await Promise.all([
+        db.select({ accountId: stakingEvent.accountId, id: stakingEvent.id, atoms: stakingEvent.atoms, at: stakingEvent.at })
+          .from(stakingEvent)
+          .where(and(inArray(stakingEvent.accountId, ids), inArray(stakingEvent.kind, ["reward_paid", "reward_restaked"]))),
+        eventVisibility(ids.filter((id) => byId.get(id)!.ownerId !== who.userId)),
+      ])
+      // Stored ids are unique per account. Keep the same half-open interval as summarizeStaking.
+      const coverage = new Map(group.map((row) => [row.accountId, { from: Date.parse(row.coverageFrom), to: Date.parse(row.coverageTo) }]))
+      for (const event of events) {
+        const { from, to } = coverage.get(event.accountId)!
+        const at = Date.parse(event.at)
+        if (!visible(event) || !(at >= from && at < to)) continue
+        const atoms = BigInt(event.atoms)
+        if (atoms < 0n) throw new RangeError(`Staking event ${event.id} has a negative amount.`)
+        rewards.set(event.accountId, (rewards.get(event.accountId) ?? 0n) + atoms)
+      }
+    }),
   ])
-  const hashes = new Set(hidden.map((row) => row.hash))
-  const hashOf = (id: string) => (id.includes(":") ? id.slice(0, id.lastIndexOf(":")) : id)
-  return rows.filter((row) => row.id.startsWith("restake:") || !hashes.has(hashOf(row.id)))
+  return positions.map((position) => {
+    const { accountId, symbol, decimals, validatorListed } = position
+    const account = byId.get(accountId)!
+    const price = prices.get(account.currency)![symbol.toUpperCase()]
+    const staked = formatUnits(BigInt(position.active) + BigInt(position.inactive) + BigInt(position.retired), decimals)
+    return {
+      accountId,
+      accountName: account.name,
+      symbol,
+      staked,
+      stakedValueMinor: price == null ? null : convert(toMinor(Number(staked) * price, account.currency), account.currency),
+      rewards: formatUnits(rewards.get(accountId) ?? 0n, decimals),
+      validatorListed,
+    }
+  })
 }
 
 /**

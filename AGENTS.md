@@ -166,7 +166,7 @@ sends its id along, so `GET /api/sync/status` shows the sync while it waits and 
 handler that skips the sync must delete that run. After starting a sync, refresh `sync-status` in the browser.
 
 A manual sync holds the lease `sync:<connection id>` from ViteHub's `useLeases()` while it runs, so of two at once only
-one runs; it frees the lease when it ends (or the lease lapses after ten minutes). `POST /api/connections/:id/sync`
+one runs; it frees the lease when it ends (or the lease lapses after 15 minutes for queued runs and 10 minutes inline). `POST /api/connections/:id/sync`
 answers 409 while the lease is held. Rate limits use ViteHub's `requireRateLimit` with literal `limit` and `window` at the
 call site (ViteHub reads them at build time; Cloudflare windows are `10s` or `1m`) and `message: TOO_MANY_TRIES` with its
 code (server/utils/error-codes.ts), so the browser translates the 429.

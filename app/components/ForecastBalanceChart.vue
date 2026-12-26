@@ -45,7 +45,6 @@ const LANE = 30
 const pad = computed(() => ({ top: 20, right: narrow.value ? 8 : 12, bottom: AXIS + LANE, left: narrow.value ? 46 : 58 }))
 const plotBottom = computed(() => boxHeight.value - pad.value.bottom)
 
-const time = (date: string) => utcDay(date).getTime()
 interface Point {
   date: string
   actual: number | null
@@ -162,19 +161,12 @@ const laneY = computed(() => ({ in: plotBottom.value + AXIS + 9, out: plotBottom
 const active = ref<number | null>(null)
 const focused = ref(false)
 const todayIndex = computed(() => Math.max(0, points.value.findIndex((point) => point.date === props.today)))
+const times = computed(() => points.value.map(point => utcDay(point.date).getTime()))
 function pointAt(event: PointerEvent) {
   if (!box.value || points.value.length === 0) return
   const left = box.value.getBoundingClientRect().left
   const date = x.value.invert(event.clientX - left)
-  const target = date.getTime()
-  let best = 0
-  let distance = Infinity
-  // Points are one a day, in order: a binary search would do, but a year is 500 points.
-  points.value.forEach((point, index) => {
-    const gap = Math.abs(time(point.date) - target)
-    if (gap < distance) [best, distance] = [index, gap]
-  })
-  active.value = best
+  active.value = nearestForecastDay(times.value, date.getTime())
 }
 function onKey(event: KeyboardEvent) {
   const last = points.value.length - 1
@@ -206,7 +198,16 @@ function onFocus() {
 }
 
 const current = computed(() => (active.value === null ? null : (points.value[active.value] ?? null)))
-const currentPayments = computed(() => (current.value ? props.payments.filter((payment) => payment.date === current.value!.date) : []))
+const paymentsByDate = computed(() => {
+  const groups = new Map<string, ChartPayment[]>()
+  for (const payment of props.payments) {
+    const group = groups.get(payment.date)
+    if (group) group.push(payment)
+    else groups.set(payment.date, [payment])
+  }
+  return groups
+})
+const currentPayments = computed(() => current.value ? paymentsByDate.value.get(current.value.date) ?? [] : [])
 const currentY = computed(() => {
   const point = current.value
   if (!point) return null
@@ -219,18 +220,19 @@ const tooltipStyle = computed(() => {
   const at = px(current.value.date)
   return tooltipSide.value === "right" ? { left: `${Math.min(at + 12, width.value - 232)}px` } : { left: `${Math.max(0, at - 232)}px` }
 })
-const describe = (point: Point) => {
+const announcement = computed(() => {
+  const point = current.value
+  if (!point || !focused.value) return ""
   const parts: string[] = []
   if (point.actual !== null && point.date !== props.today) parts.push(translate('balance', { value1: props.format(point.actual) }))
   else if (point.expected !== null) {
     parts.push(translate('expected', { value1: props.format(point.expected) }))
     if (point.low !== null && point.high !== null && point.high > point.low) parts.push(translate('likelyTo', { value1: props.format(point.low), value2: props.format(point.high) }))
   }
-  const named = props.payments.filter((payment) => payment.date === point.date && payment.kind !== "transfer")
+  const named = currentPayments.value.filter((payment) => payment.kind !== "transfer")
   if (named.length) parts.push(named.map((payment) => `${payment.name} ${props.format(payment.amountMinor)}`).join(", "))
   return `${forecastDay(point.date, props.today)}: ${parts.join("; ")}`
-}
-const announcement = computed(() => (current.value && focused.value ? describe(current.value) : ""))
+})
 const summary = computed(() => {
   const end = props.days.at(-1)
   if (!end) return translate('noDataYet', { value1: props.label })
@@ -327,10 +329,12 @@ const lowestPoint = computed(() => {
       <g>
         <text :x="pad.left - 8" :y="laneY.in" text-anchor="end" dominant-baseline="middle" class="fill-emerald-600 text-[10px] font-medium dark:fill-emerald-400">{{ $t('in') }}</text>
         <text :x="pad.left - 8" :y="laneY.out" text-anchor="end" dominant-baseline="middle" class="fill-rose-600 text-[10px] font-medium dark:fill-rose-400">{{ $t('out') }}</text>
-        <template v-for="day in lanes" :key="day.date">
-          <circle v-if="day.in" :cx="px(day.date)" :cy="laneY.in" :r="Math.max(2, radius(day.in))" class="fill-emerald-500/80 dark:fill-emerald-400/80" />
-          <circle v-if="day.out" :cx="px(day.date)" :cy="laneY.out" :r="Math.max(2, radius(day.out))" class="fill-rose-500/75 dark:fill-rose-400/75" />
-        </template>
+        <g v-memo="[lanes, x, laneY, radius]">
+          <template v-for="day in lanes" :key="day.date">
+            <circle v-if="day.in" :cx="px(day.date)" :cy="laneY.in" :r="Math.max(2, radius(day.in))" class="fill-emerald-500/80 dark:fill-emerald-400/80" />
+            <circle v-if="day.out" :cx="px(day.date)" :cy="laneY.out" :r="Math.max(2, radius(day.out))" class="fill-rose-500/75 dark:fill-rose-400/75" />
+          </template>
+        </g>
       </g>
       <!-- Lowest point -->
       <circle

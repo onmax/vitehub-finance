@@ -3,7 +3,7 @@ import { db } from "vite-hub/database"
 import type { Alert, AlertSettings, AlertsResponse } from "#shared/api"
 import { alertDismissal, alertPreference, category, financialAccount, transaction } from "../databases/default"
 import { visibleTransactions } from "./access"
-import { baseCurrency, householdCurrency } from "./accounts"
+import { householdCurrency, type Converter } from "./accounts"
 import {
   budgetAlerts,
   connectionAlerts,
@@ -14,12 +14,14 @@ import {
   priceIncreaseAlerts,
   sortAlerts,
 } from "./alerts-core"
-import { listBudgets } from "./budgets"
+import { budgetItems, readBudgetMonth } from "./budgets"
 import { addDays, monthOf, todayIso } from "./dates"
-import { forecast } from "./forecast"
+import { projectionInputs, readProjection } from "./forecast"
+import { buildForecast } from "./forecast-core"
+import { converterTo } from "./fx"
 import type { Member } from "./identity"
 import { needsAttention } from "./overview"
-import { recurringOverview } from "./recurring"
+import { readRecurring, recurringInsights, recurringItems } from "./recurring"
 
 export async function alertSettings(who: Member): Promise<AlertSettings> {
   const [[row], currency] = await Promise.all([
@@ -42,28 +44,33 @@ export async function saveAlertSettings(who: Member, settings: Omit<AlertSetting
  * are shared with them and their own, never another member's private account or hidden transaction.
  */
 export async function listAlerts(who: Member): Promise<AlertsResponse> {
-  const [[pref], { currency, convert }] = await Promise.all([
-    db.select({ settings: alertPreference.settings }).from(alertPreference).where(eq(alertPreference.userId, who.userId)).limit(1),
-    baseCurrency(who),
-  ])
-  const settings = mergeAlertSettings(pref?.settings, currency)
+  const settings = await alertSettings(who)
+  const { currency } = settings
   const today = todayIso()
   const month = monthOf(today)
-  const budgetsPromise = settings.budget.enabled || settings.lowBalance.enabled ? listBudgets(who, "household", month) : undefined
   const [connections, budgets, ahead, recurring, payments, dismissed] = await Promise.all([
     needsAttention(who, "household"),
-    settings.budget.enabled ? budgetsPromise : null,
-    settings.lowBalance.enabled ? forecast(who, "household", 2, budgetsPromise) : null,
-    settings.priceIncrease.enabled ? recurringOverview(who, "household") : null,
-    settings.largeTransaction.enabled ? recentPayments(who, addDays(today, -LARGE_PAYMENT_DAYS), convert) : [],
+    settings.budget.enabled ? readBudgetMonth(who, "household", month) : null,
+    settings.lowBalance.enabled ? readProjection(who, "household", today) : null,
+    settings.priceIncrease.enabled || settings.lowBalance.enabled ? readRecurring(who, "household") : [],
+    settings.largeTransaction.enabled ? recentPayments(who, addDays(today, -LARGE_PAYMENT_DAYS)) : [],
     db.select({ key: alertDismissal.key, at: alertDismissal.dismissedAt }).from(alertDismissal).where(eq(alertDismissal.userId, who.userId)),
   ])
+  // Transactions and recurring payments can be in a different currency from their account.
+  const foreign = (row: { currency: string }) => row.currency !== currency
+  const needsRates = payments.some(foreign) || recurring.some(({ row }) => foreign(row)) ||
+    ahead?.rows.some(({ account }) => foreign(account)) || ahead?.transactions.some(foreign) ||
+    budgets?.household.some(foreign) || budgets?.personal?.some(foreign)
+  const convert: Converter = needsRates ? await converterTo(currency) : (minor) => minor
+  const series = recurringItems(recurring, convert)
+  const days = ahead ? buildForecast({ ...projectionInputs(ahead, series, convert), months: 2, history: [] }).days : []
+  const insights = settings.priceIncrease.enabled ? recurringInsights(series, currency, convert, null) : []
   const drafts = [
     ...connectionAlerts(connections, today),
-    ...budgetAlerts(budgets?.items ?? [], settings, currency, month, today),
-    ...lowBalanceAlert(ahead?.days ?? [], settings, currency, today),
-    ...largePaymentAlerts(payments, settings),
-    ...priceIncreaseAlerts(recurring?.insights ?? [], settings, today),
+    ...budgetAlerts(budgets ? budgetItems(budgets, convert, today).items : [], settings, currency, month, today),
+    ...lowBalanceAlert(days, settings, currency, today),
+    ...largePaymentAlerts(payments.map(row => ({ ...row, baseMinor: convert(-row.amountMinor, row.currency) })), settings),
+    ...priceIncreaseAlerts(insights, settings, today),
   ]
   const when = new Map(dismissed.map((row) => [row.key, row.at.toISOString()]))
   const alerts = sortAlerts(drafts.map((draft) => ({ ...draft, dismissedAt: when.get(draft.key) ?? null }) as Alert))
@@ -71,8 +78,8 @@ export async function listAlerts(who: Member): Promise<AlertsResponse> {
   return { alerts, open: open.length, severity: open[0]?.severity ?? null }
 }
 
-/** Money out of visible accounts since `from`, not a transfer between them, with its amount in the household's currency. */
-async function recentPayments(who: Member, from: string, convert: (minor: number, currency: string) => number) {
+/** Money out of visible accounts since `from`, not a transfer between them, in the transaction currency. */
+async function recentPayments(who: Member, from: string) {
   const rows = await db
     .select({
       id: transaction.id,
@@ -103,7 +110,6 @@ async function recentPayments(who: Member, from: string, convert: (minor: number
     account: row.account,
     amountMinor: row.amountMinor,
     currency: row.currency,
-    baseMinor: convert(-row.amountMinor, row.currency),
   }))
 }
 

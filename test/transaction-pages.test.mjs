@@ -200,3 +200,33 @@ test("totals seek by visible account without binding each account or counting pr
     sqlite.exec("ROLLBACK TO totals; RELEASE totals")
   }
 })
+
+test("transfer labels seek by transfer ID across batches and hide inaccessible partners", async () => {
+  sqlite.exec("SAVEPOINT transfers")
+  try {
+    insAccount.run("partner", "u2", "Partner", "household", now)
+    const pair = sqlite.prepare('UPDATE "transaction" SET transfer_id = ? WHERE id IN (?, ?)')
+    for (let i = 0; i < 200; i++) {
+      const from = `from-${i}`
+      const to = `to-${i}`
+      insTx.run(from, "shared", from, "2026-04-02", -100, "Transfer", 0, now)
+      insTx.run(to, i === 0 ? "private-u2" : "partner", to, "2026-04-01", 100, "Transfer", i === 1 ? 1 : 0, now)
+      pair.run(`pair-${i}`, from, to)
+    }
+    queries.length = 0
+    const page = await searchTransactions(u1, { limit: 200, scope: "me" }, { totals: false })
+    assert.equal(page.items.length, 200)
+    for (const item of page.items) {
+      assert.equal(item.transferWith, ["from-0", "from-1"].includes(item.id) ? null : "Partner")
+    }
+    const lookups = queries.filter(({ sql }) => sql.includes('"transaction"."transfer_id" in ('))
+    assert.equal(lookups.length, 3)
+    for (const { sql, bound } of lookups) {
+      assert.ok(bound.length <= 100)
+      const plan = sqlite.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...bound).map((row) => row.detail).join("\n")
+      assert.match(plan, /SEARCH transaction USING INDEX transaction_transfer_idx/)
+    }
+  } finally {
+    sqlite.exec("ROLLBACK TO transfers; RELEASE transfers")
+  }
+})
