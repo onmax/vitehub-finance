@@ -21,16 +21,7 @@ const scroller = () => root.value?.closest<HTMLElement>("[data-slot='body']") ??
 const { find } = useCategories()
 const title = (row: Transaction) => row.counterparty || row.description
 
-const editable = computed(() => props.rows.filter((row) => row.canEdit))
-const allSelected = computed(() => editable.value.length > 0 && editable.value.every((row) => selected.value.includes(row.id)))
-const partiallySelected = computed(() => editable.value.some((row) => selected.value.includes(row.id)) && !allSelected.value)
-function toggle(id: string, value: boolean) {
-  selected.value = value ? [...new Set([...selected.value, id])] : selected.value.filter((item) => item !== id)
-}
-function toggleAll(value: boolean) {
-  const ids = new Set(editable.value.map((row) => row.id))
-  selected.value = value ? [...new Set([...selected.value, ...ids])] : selected.value.filter((id) => !ids.has(id))
-}
+const { editable, selectedIds, allSelected, partiallySelected, toggle, toggleAll } = useTransactionSelection(props, selected)
 const columns = computed<TableColumn<Transaction>[]>(() => [
   { id: "select", meta: { class: { th: "w-12", td: "w-12" } } },
   { accessorKey: "date", header: translate('date'), meta: { class: { th: "w-24", td: "w-24 money text-muted" } } },
@@ -123,7 +114,7 @@ function onKeydown(event: KeyboardEvent) {
         <UCheckbox :model-value="partiallySelected ? 'indeterminate' : allSelected" :aria-label="$t('transactionSelectPage')" :disabled="!editable.length" @update:model-value="(value) => toggleAll(value === true)" @click.stop />
       </template>
       <template #select-cell="{ row }">
-        <UCheckbox :model-value="selected.includes(row.original.id)" :aria-label="$t('transactionSelectOne', { name: title(row.original) })" :disabled="!row.original.canEdit" @update:model-value="(value) => toggle(row.original.id, value === true)" @click.stop />
+        <UCheckbox :model-value="selectedIds.has(row.original.id)" :aria-label="$t('transactionSelectOne', { name: title(row.original) })" :disabled="!row.original.canEdit" @update:model-value="(value) => toggle(row.original.id, value === true)" @click.stop />
       </template>
       <template #date-cell="{ row }">{{ formatDay(row.original.date) }}</template>
       <template #description-cell="{ row }">
@@ -201,7 +192,7 @@ function onKeydown(event: KeyboardEvent) {
           {{ formatDay(item) }}
         </h3>
         <div v-else class="flex items-center ps-4" :class="typeof items[index - 1] !== 'string' && index > 0 && 'border-t border-default'">
-          <UCheckbox :model-value="selected.includes(item.id)" :aria-label="$t('transactionSelectOne', { name: title(item) })" :disabled="!item.canEdit" @update:model-value="(value) => toggle(item.id, value === true)" />
+          <UCheckbox :model-value="selectedIds.has(item.id)" :aria-label="$t('transactionSelectOne', { name: title(item) })" :disabled="!item.canEdit" @update:model-value="(value) => toggle(item.id, value === true)" />
           <button
             type="button"
             class="flex min-h-14 w-full cursor-pointer items-center gap-3 px-4 py-2 text-left transition-colors duration-150 active:bg-elevated"
