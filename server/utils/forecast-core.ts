@@ -76,11 +76,9 @@ const deviation = (values: number[]) => {
 /** How regular a series has been: its last payments (one per day), oldest first. */
 function regularity(
   series: Pick<CoreSeries, "amountMinor" | "cadence" | "status">,
-  payments: Array<{ date: string; amountMinor: number }>,
+  byDate = new Map<string, number>(),
 ): Pick<ForecastSeries, "confidence" | "occurrences" | "dayRange" | "amountRange" | "amountMinor"> & { amountSd: number } {
-  const byDate = new Map<string, number>()
-  for (const payment of [...payments].sort((a, b) => a.date.localeCompare(b.date))) byDate.set(payment.date, payment.amountMinor)
-  const dates = [...byDate.keys()]
+  const dates = [...byDate.keys()].sort()
   const recent = dates.slice(-7)
   // How far each payment landed from where the one before it said it would: a skipped month (a quiet August) counts
   // from the nearest expected date, not as a month late.
@@ -188,7 +186,7 @@ export function buildForecast(input: ForecastInput): Omit<Forecast, "currency"> 
   const seriesKeys = new Map(input.series.map((entry) => [`${entry.accountId}|${entry.key}`, entry]))
 
   // Each series' history, then what to expect from it.
-  const history = new Map<string, Array<{ date: string; amountMinor: number }>>()
+  const history = new Map<string, Map<string, number>>()
   const regularRows = new Map<string, CoreRow>()
   for (const [index, row] of input.rows.entries()) {
     const id = row.transactionId ?? `row:${index}`
@@ -197,13 +195,20 @@ export function buildForecast(input: ForecastInput): Omit<Forecast, "currency"> 
   }
   for (const row of regularRows.values()) {
     const series = row.key ? seriesKeys.get(`${row.accountId}|${row.key}`) : undefined
-    if (series) history.set(series.id, [...(history.get(series.id) ?? []), { date: row.date, amountMinor: row.amountMinor }])
+    if (!series) continue
+    // Keep the last transaction on each date, after combining split amounts.
+    let byDate = history.get(series.id)
+    if (!byDate) {
+      byDate = new Map()
+      history.set(series.id, byDate)
+    }
+    byDate.set(row.date, row.amountMinor)
   }
   const spreads = new Map<string, number>()
   const series: ForecastSeries[] = input.series
     .filter((entry) => projected.has(entry.accountId))
     .map(({ key: _, amountMinor, ...entry }) => {
-      const { amountSd, ...regular } = regularity({ ...entry, amountMinor }, history.get(entry.id) ?? [])
+      const { amountSd, ...regular } = regularity({ ...entry, amountMinor }, history.get(entry.id))
       spreads.set(entry.id, amountSd)
       return { ...entry, ...regular }
     })
