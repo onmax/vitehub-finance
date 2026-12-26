@@ -4,7 +4,7 @@
 import { BrokerError, type BrokerErrorCode } from "./errors.ts"
 import { requester, type ClientOptions } from "./http.ts"
 import type { BrokerAccount, BrokerProvider, CashBalance, CashMovement, DailyValue, Position, Trade } from "./model.ts"
-import { find, findAll, parseXml, type XmlElement } from "./xml.ts"
+import { find, findAll, parseXml, readXml, type XmlElement } from "./xml.ts"
 
 export interface IbkrCredentials {
   /** The Flex Web Service token (Flex Web Service Configuration in Client Portal). */
@@ -228,6 +228,12 @@ const SECTIONS = {
 } as const
 type Section = keyof typeof SECTIONS
 
+const statementFields = {
+  elements: new Set(["FlexQueryResponse", "FlexStatement", "Order", ...Object.keys(SECTIONS), ...Object.values(SECTIONS)]),
+  // Delimited reports map Quantity to position, but XML can supply both.
+  attributes: new Set([...Object.values(COLUMNS), "quantity"]),
+}
+
 /** Which section a row of column names starts, from the columns only it has. */
 function sectionOf(names: Array<string | undefined>): Section | null {
   const has = (name: string) => names.includes(name)
@@ -313,7 +319,7 @@ function readDelimited(text: string): XmlElement | null {
 export function parseFlexStatement(body: string): BrokerAccount[] {
   const needsSections = () =>
     new BrokerError("invalid_credentials", `The Flex Query needs the Open Positions and Cash Report sections. Add them in ${LABEL}'s Flex Queries and save.`, "ibkr")
-  const document = body.includes("<FlexQueryResponse") ? parseXml(body) : readDelimited(body)
+  const document = body.includes("<FlexQueryResponse") ? readXml(body, statementFields) : readDelimited(body)
   if (!document) throw needsSections()
   const response = find(document, "FlexQueryResponse")
   if (!response) throw new BrokerError("unavailable", `${LABEL} sent something other than a Flex statement. Try again later.`, "ibkr")
