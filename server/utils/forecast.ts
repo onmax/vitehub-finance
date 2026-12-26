@@ -28,7 +28,7 @@ const liquid = and(
  * with a likely range around it (server/utils/forecast-core.ts). Everything reads through `visibleAccounts` and
  * `visibleTransactions`: another member's private accounts and hidden transactions never shape it.
  */
-export async function forecast(who: Member, scope: Scope, months: number): Promise<PlanningForecast> {
+export async function forecast(who: Member, scope: Scope, months: number, budgetsPromise = listBudgets(who, scope)): Promise<PlanningForecast> {
   const today = todayIso()
   // The actual balance for about half as long as the forecast looks ahead, at least 45 days and at most 180.
   const historyDays = Math.min(180, Math.max(45, Math.round((months * 30.4) / 2)))
@@ -57,7 +57,7 @@ export async function forecast(who: Member, scope: Scope, months: number): Promi
       .where(and(visibleTransactions(who, scope), liquid)),
     db.select({ id: connection.id, lastSyncedAt: connection.lastSyncedAt }).from(connection).where(eq(connection.householdId, who.householdId)),
     listGoals(who),
-    listBudgets(who, scope),
+    budgetsPromise,
     basePromise.then(({ convert }) => listRecurringRows(who, scope, convert)),
     basePromise.then(({ currency }) => ratesWithTime(currency)),
     rowsPromise.then((filtered) =>

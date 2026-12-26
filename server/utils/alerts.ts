@@ -49,10 +49,11 @@ export async function listAlerts(who: Member): Promise<AlertsResponse> {
   const settings = mergeAlertSettings(pref?.settings, currency)
   const today = todayIso()
   const month = monthOf(today)
+  const budgetsPromise = settings.budget.enabled || settings.lowBalance.enabled ? listBudgets(who, "household", month) : undefined
   const [connections, budgets, ahead, recurring, payments, dismissed] = await Promise.all([
     needsAttention(who, "household"),
-    settings.budget.enabled ? listBudgets(who, "household", month) : null,
-    settings.lowBalance.enabled ? forecast(who, "household", 2) : null,
+    settings.budget.enabled ? budgetsPromise : null,
+    settings.lowBalance.enabled ? forecast(who, "household", 2, budgetsPromise) : null,
     settings.priceIncrease.enabled ? recurringOverview(who, "household") : null,
     settings.largeTransaction.enabled ? recentPayments(who, addDays(today, -LARGE_PAYMENT_DAYS), convert) : [],
     db.select({ key: alertDismissal.key, at: alertDismissal.dismissedAt }).from(alertDismissal).where(eq(alertDismissal.userId, who.userId)),
