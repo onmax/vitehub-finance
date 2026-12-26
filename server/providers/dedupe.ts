@@ -1,11 +1,10 @@
 // What makes a transaction "the same one" across fetches, and the rules that categorize new ones. Pure logic, so the
 // sync engine, the CSV import, and the tests share it.
+import { movementKey } from "../../shared/import.ts"
 export { decimalToMinor } from "@vitehub-finance/banking"
 
 const toHex = (bytes: Uint8Array) => Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("")
 const sha256 = async (text: string) => new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)))
-
-const normalizeText = (text: string) => text.toLowerCase().replace(/\s+/g, " ").trim()
 
 /**
  * One dedupe key per row, in order. A provider id wins (`id:<id>`); without one, a hash of date|amount|description|n,
@@ -13,7 +12,7 @@ const normalizeText = (text: string) => text.toLowerCase().replace(/\s+/g, " ").
  * the same window yields the same keys.
  */
 export async function dedupeKeys(
-  rows: Array<{ externalId?: string | null; date: string; amountMinor: number; description: string }>,
+  rows: Array<{ externalId?: string | null; date: string; amountMinor: number; description: string; occurrence?: number }>,
 ) {
   const seen = new Map<string, number>()
   const keys: string[] = []
@@ -22,8 +21,8 @@ export async function dedupeKeys(
       keys.push(`id:${row.externalId}`)
       continue
     }
-    const base = `${row.date}|${row.amountMinor}|${normalizeText(row.description)}`
-    const n = seen.get(base) ?? 0
+    const base = movementKey(row.date, row.amountMinor, row.description)
+    const n = seen.get(base) ?? row.occurrence ?? 0
     seen.set(base, n + 1)
     keys.push(`h:${toHex(await sha256(`${base}|${n}`)).slice(0, 32)}`)
   }
