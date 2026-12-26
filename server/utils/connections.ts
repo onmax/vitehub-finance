@@ -19,6 +19,19 @@ import { translator } from "./translate"
 import { linkOrigin, remembersRequestOrigin, type OriginSettings } from "./origin"
 
 export type ConnectionRow = typeof connection.$inferSelect
+export const summaryColumns = {
+  id: connection.id,
+  name: connection.name,
+  provider: connection.provider,
+  institution: connection.institution,
+  country: connection.country,
+  status: connection.status,
+  ownerId: connection.ownerId,
+  consentExpiresAt: connection.consentExpiresAt,
+  lastSyncedAt: connection.lastSyncedAt,
+  lastError: connection.lastError,
+  lastErrorCode: connection.lastErrorCode,
+}
 
 /** A failure message people can read: an HTTP error's text, a provider's explanation, or the error's own message. */
 export function errorMessage(error: unknown) {
@@ -195,7 +208,7 @@ export async function listConnections(who: Member, options: { scope?: Scope; onl
   const { scope = "household", onlyId } = options
   const [rows, accounts] = await Promise.all([
     db
-      .select({ connection, ownerName: users.name })
+      .select({ connection: summaryColumns, ownerName: users.name })
       .from(connection)
       .innerJoin(users, eq(users.id, connection.ownerId))
       .where(and(eq(connection.householdId, who.householdId), onlyId ? eq(connection.id, onlyId) : undefined))
@@ -222,7 +235,7 @@ export async function listConnections(who: Member, options: { scope?: Scope; onl
 /** A connection as `who` reads it: only the accounts given, its last failure as `lastErrorFor` says, never credentials. */
 export async function toConnectionSummary(
   who: Pick<Member, "userId">,
-  row: ConnectionRow,
+  row: Pick<ConnectionRow, keyof typeof summaryColumns>,
   ownerName: string,
   accounts: Array<{ id: string; name: string }>,
   logoOf: (bank: { institution: string | null; country: string | null }) => string | null,

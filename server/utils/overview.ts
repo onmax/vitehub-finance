@@ -1,11 +1,11 @@
-import { and, asc, eq, inArray, isNotNull } from "drizzle-orm"
+import { and, asc, eq, inArray, lte, or } from "drizzle-orm"
 import { db } from "vite-hub/database"
 import type { ConnectionSummary, Overview } from "#shared/api"
 import { category, connection, financialAccount, stakingPosition, user as users } from "../databases/default"
 import { visibleAccounts, type Scope } from "./access"
 import { balanceHistory, baseCurrency, selectAccounts, type Converter } from "./accounts"
 import { bankLogos } from "./bank-logos"
-import { toConnectionSummary } from "./connections"
+import { summaryColumns, toConnectionSummary } from "./connections"
 import { addDays, eachDay, monthEnd, monthLabel, monthOf, monthStart, shiftMonth, todayIso } from "./dates"
 import type { Member } from "./identity"
 import { listRecurringRows } from "./recurring"
@@ -155,37 +155,42 @@ async function netWorthHistory(
 
 /** Connections feeding visible accounts that failed, expired, or whose bank consent ends within 14 days. */
 export async function needsAttention(who: Member, scope: Scope): Promise<ConnectionSummary[]> {
+  const warning = and(
+    eq(connection.householdId, who.householdId),
+    or(
+      inArray(connection.status, ["expired", "error"]),
+      and(eq(connection.status, "active"), lte(connection.consentExpiresAt, new Date(Date.now() + SOON))),
+    ),
+  )
   const feeding = await db
-    .select({ id: financialAccount.id, name: financialAccount.name, connectionId: financialAccount.connectionId })
+    .select({ id: financialAccount.id, name: financialAccount.name, connectionId: connection.id })
     .from(financialAccount)
-    .where(and(visibleAccounts(who, scope), isNotNull(financialAccount.connectionId)))
+    .innerJoin(connection, eq(financialAccount.connectionId, connection.id))
+    .where(and(visibleAccounts(who, scope), warning))
     .orderBy(asc(financialAccount.name))
-  const counts = new Map<string, Array<{ id: string; name: string }>>()
-  for (const row of feeding) counts.set(row.connectionId!, [...(counts.get(row.connectionId!) ?? []), { id: row.id, name: row.name }])
-  const ids = [...counts.keys()]
-  if (!ids.length) return []
+  if (!feeding.length) return []
+  const accounts = new Map<string, ConnectionSummary["accounts"]>()
+  for (const { id, name, connectionId } of feeding) {
+    const group = accounts.get(connectionId)
+    if (group) group.push({ id, name })
+    else accounts.set(connectionId, [{ id, name }])
+  }
+  const ids = [...accounts.keys()]
   const chunks: string[][] = []
   for (let index = 0; index < ids.length; index += 90) chunks.push(ids.slice(index, index + 90))
-  const rows = (
+  const failing = (
     await Promise.all(
       chunks.map((chunk) =>
         db
-          .select({ connection, ownerName: users.name })
+          .select({ connection: summaryColumns, ownerName: users.name })
           .from(connection)
           .innerJoin(users, eq(users.id, connection.ownerId))
-          .where(and(eq(connection.householdId, who.householdId), inArray(connection.id, chunk))),
+          .where(and(warning, inArray(connection.id, chunk))),
       ),
     )
   ).flat()
-  const limit = Date.now() + SOON
-  const failing = rows.filter(
-    ({ connection: row }) =>
-      row.status === "expired" ||
-      row.status === "error" ||
-      (row.status === "active" && row.consentExpiresAt !== null && row.consentExpiresAt.getTime() <= limit),
-  )
   const logoOf = failing.length
     ? await bankLogos(failing.filter(({ connection: row }) => row.provider === "enable_banking").map(({ connection: row }) => row))
     : () => null
-  return Promise.all(failing.map(({ connection: row, ownerName }) => toConnectionSummary(who, row, ownerName, counts.get(row.id) ?? [], logoOf)))
+  return Promise.all(failing.map(({ connection: row, ownerName }) => toConnectionSummary(who, row, ownerName, accounts.get(row.id) ?? [], logoOf)))
 }
