@@ -51,15 +51,25 @@ const WORD_STARTS = [" ", "*", ".", "/", "-", ",", "(", ":"]
 /** SQLite's `lower()`, which `like` also applies to the pattern: ASCII letters only. */
 const asciiLower = (text: string) => text.replace(/[A-Z]+/g, (letters) => letters.toLowerCase())
 
+/** Fold the transaction once for all rules, keeping the fields separate like the SQL matcher. */
+export function ruleText(row: { description: string; counterparty: string | null }) {
+  return { lowerDescription: asciiLower(row.description), lowerCounterparty: asciiLower(row.counterparty ?? "") }
+}
+
 /**
  * `ruleMatches` on one row in JS, so a rule needs no statement per rule: the same test, built from the same separators
  * and lowercase forms. test/apply-rules-to.test.mjs runs both over generated rows and fails if they differ.
  */
 export function matchesRule(text: string) {
   const forms = [...new Set(sqliteLowerForms(text).map(asciiLower))]
-  const startsWith = (value: string) =>
-    forms.some((form) => value.includes(form) && (value.startsWith(form) || WORD_STARTS.some((before) => value.includes(before + form))))
-  return (row: { description: string; counterparty: string | null }) => startsWith(asciiLower(row.description)) || startsWith(asciiLower(row.counterparty ?? ""))
+  const startsWith = (value: string) => {
+    for (const form of forms) {
+      if (!value.includes(form)) continue
+      if (value.startsWith(form) || WORD_STARTS.some((before) => value.includes(before + form))) return true
+    }
+    return false
+  }
+  return (row: ReturnType<typeof ruleText>) => startsWith(row.lowerDescription) || startsWith(row.lowerCounterparty)
 }
 
 /**
@@ -191,10 +201,11 @@ export async function applyRulesTo(who: Pick<Member, "userId" | "householdId">, 
       )
     for (const row of rows) {
       let { categoryId, categorySource, excludeSource } = row
+      const text = ruleText(row)
       for (const entry of rules) {
         const exclude = entry.exclude && excludeSource === null && categorySource !== "manual"
         const file = entry.categoryId && categoryId === null
-        if (!(exclude || file) || !entry.matches(row)) continue
+        if (!(exclude || file) || !entry.matches(text)) continue
         if (exclude) {
           excludeSource = "rule"
           excluded.push(row.id)
@@ -206,6 +217,7 @@ export async function applyRulesTo(who: Pick<Member, "userId" | "householdId">, 
           if (list) list.push(row.id)
           else filed.set(entry.categoryId!, [row.id])
         }
+        if ((!files || categoryId !== null) && (!excludes || excludeSource !== null)) break
       }
     }
   }
