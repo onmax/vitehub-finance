@@ -7,7 +7,11 @@ export interface WalletCredentials {
   address: string
 }
 
-const coins = (quantity: number, symbol: string) => `${Math.abs(quantity).toLocaleString("en-US", { maximumFractionDigits: 8 })} ${symbol}`
+let coinFormatter: Intl.NumberFormat | undefined
+function coins(quantity: number, symbol: string) {
+  coinFormatter ??= new Intl.NumberFormat("en-US", { maximumFractionDigits: 8 })
+  return `${coinFormatter.format(Math.abs(quantity))} ${symbol}`
+}
 
 /** Enough of an address to recognize it: "rUrYCc…Yiws", "NQ08 ACT8 … NVXY". */
 export function shortAddress(address: string) {
