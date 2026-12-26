@@ -72,7 +72,7 @@ export const connection = sqliteTable(
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
-  (table) => [index("connection_household_idx").on(table.householdId)],
+  (table) => [index("connection_household_idx").on(table.householdId), index("connection_owner_idx").on(table.ownerId)],
 )
 
 export const ACCOUNT_KINDS = ["checking", "savings", "credit", "investment", "crypto", "cash", "loan", "other"] as const
@@ -109,6 +109,7 @@ export const financialAccount = sqliteTable(
   },
   (table) => [
     index("financial_account_household_idx").on(table.householdId),
+    index("financial_account_owner_idx").on(table.ownerId),
     uniqueIndex("financial_account_external_idx").on(table.connectionId, table.externalId),
   ],
 )
@@ -255,6 +256,10 @@ export const transaction = sqliteTable(
     index("transaction_household_date_idx").on(table.householdId, table.date),
     index("transaction_account_date_idx").on(table.accountId, table.date),
     index("transaction_transfer_idx").on(table.transferId),
+    // SQLite looks for the rows that point at a deleted category, once per column. Without these it reads every
+    // household's transactions each time.
+    index("transaction_category_idx").on(table.categoryId).where(sql`${table.categoryId} is not null`),
+    index("transaction_ai_guess_idx").on(table.aiGuessId).where(sql`${table.aiGuessId} is not null`),
   ],
 )
 
@@ -273,7 +278,7 @@ export const rule = sqliteTable(
     exclude: integer("exclude", { mode: "boolean" }).notNull().default(false),
     createdAt: createdAt(),
   },
-  (table) => [index("rule_household_idx").on(table.householdId)],
+  (table) => [index("rule_household_idx").on(table.householdId), index("rule_category_idx").on(table.categoryId)],
 )
 
 /** Rule suggestions someone dismissed, by key (server/utils/rule-suggestions-core.ts), so they don't come back. */
@@ -303,6 +308,8 @@ export const budget = sqliteTable(
   (table) => [
     uniqueIndex("budget_scope_category_idx").on(table.householdId, table.ownerId, table.categoryId),
     uniqueIndex("budget_household_category_idx").on(table.householdId, table.categoryId).where(sql`${table.ownerId} is null`),
+    index("budget_owner_idx").on(table.ownerId),
+    index("budget_category_idx").on(table.categoryId),
   ],
 )
 
@@ -324,7 +331,11 @@ export const goal = sqliteTable(
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
-  (table) => [index("goal_household_idx").on(table.householdId)],
+  (table) => [
+    index("goal_household_idx").on(table.householdId),
+    index("goal_owner_idx").on(table.ownerId),
+    index("goal_account_idx").on(table.accountId),
+  ],
 )
 
 /**
@@ -355,7 +366,11 @@ export const recurring = sqliteTable(
       .default("detected"),
     updatedAt: updatedAt(),
   },
-  (table) => [uniqueIndex("recurring_account_key_idx").on(table.accountId, table.key)],
+  (table) => [
+    uniqueIndex("recurring_account_key_idx").on(table.accountId, table.key),
+    index("recurring_household_idx").on(table.householdId),
+    index("recurring_category_idx").on(table.categoryId),
+  ],
 )
 
 /** One sync of one connection: when, what it found, and why it failed. */
