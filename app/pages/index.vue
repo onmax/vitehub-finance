@@ -3,6 +3,8 @@
 // what's due soon, connections that need someone, and the latest transactions. A new household sees how to start instead.
 useHead({ get title() { return translate('overview') } })
 const { data: overview, status, error, refresh } = useOverview()
+// Start alongside the layout so both share its in-flight request, even when the overview arrives later.
+const { data: accounts, status: accountsStatus } = useAccounts()
 const { data: me } = useMe()
 const greeting = computed(() => {
   const hour = new Date().getHours()
@@ -36,7 +38,7 @@ const cells = computed(() => (["wide", "off"].includes(String(route.query.cells)
         <template v-else-if="overview">
           <OverviewMetrics :overview="overview" />
           <div class="grid gap-x-10 gap-y-12 lg:grid-cols-3">
-            <OverviewNetWorth :overview="overview" class="lg:col-span-3" />
+            <OverviewNetWorth :overview="overview" :accounts="accountsStatus === 'success' ? accounts : []" class="lg:col-span-3" />
             <OverviewSetup class="lg:col-span-3" />
             <OverviewSpendingCells v-if="cells === 'wide'" :overview="overview" wide class="lg:col-span-3" />
             <OverviewFlow id="money-flow" class="lg:col-span-3" />

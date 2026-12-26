@@ -5,7 +5,8 @@ withDefaults(defineProps<{ title: string; scoped?: boolean }>(), { scoped: true 
 const route = useRoute()
 const scope = useScope()
 const { data: me } = useMe()
-const { data: alerts } = useAlerts()
+// The alerts inbox loads its own list. On other pages this request feeds both badges.
+const alerts = route.path === "/alerts" ? null : useAlerts().data
 const ALERT_COLOR = { critical: "error", warning: "warning", info: "neutral" } as const
 </script>
 
