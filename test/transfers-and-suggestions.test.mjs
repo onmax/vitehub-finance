@@ -70,6 +70,23 @@ test("pairTransfers matches cross-currency transfers within FX tolerance", () =>
   assert.deepEqual(pairs.map((p) => [p.out.id, p.in.id]), [["out-fx", "in-fx"]])
 })
 
+test("pairTransfers keeps repeated amounts in order and considers FX on single and mixed currency days", () => {
+  const row = (id, amountMinor, currency = "EUR", date = "2026-03-10") => ({
+    id, amountMinor, currency, date, accountId: amountMinor < 0 ? "a" : "b", ownerId: "u", private: false,
+    description: "Card payment", counterparty: null, transfer: amountMinor < 0,
+  })
+  const rows = [
+    row("first", -100), row("second", -100), row("third", -100),
+    row("near", 99), row("one", 100), row("two", 100),
+    row("fx", 200, "USD", "2026-03-11"), row("other", 101, "EUR", "2026-03-11"),
+    row("dollars", -400, "USD"), row("euros", 200),
+  ]
+  const pairs = pairTransfers(rows, (minor, currency) => currency === "USD" ? minor / 2 : minor)
+  assert.deepEqual(pairs.map((p) => [p.out.id, p.in.id]), [
+    ["dollars", "euros"], ["first", "one"], ["second", "two"], ["third", "fx"],
+  ])
+})
+
 test("suggestRules finds automatic exclusions and payee filing rules while respecting existing rules and word boundaries", () => {
   const row = (description, counterparty = null, extra = {}) => ({
     description,
