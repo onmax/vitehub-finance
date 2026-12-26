@@ -52,8 +52,13 @@ const kvStore = new Map([
   ["banks:FR", { at: Date.now(), banks: [{ name: "BNP", country: "FR", logo: "https://cdn.example/bnp.png", maxConsentDays: 90 }] }],
 ])
 
+const fxReads = []
 globalThis.__READ_CONCURRENCY_MOCK__ = {
-  db: drizzle({ prepare: (sqlStr) => statement(sqlStr) }),
+  rates: async (base) => {
+    fxReads.push(base)
+    return { at: Date.now(), rates: { EUR: 1, USD: 2, [base]: 1 } }
+  },
+  db: drizzle({ prepare: statement, batch: (writes) => Promise.all(writes.map(write => write.run())) }),
   kv: {
     get: (key) => track(() => [null, kvStore.get(key) ?? null]),
     set: async (key, value) => { kvStore.set(key, value); return [null] },
@@ -64,7 +69,7 @@ globalThis.__READ_CONCURRENCY_MOCK__ = {
 const mocks = {
   "vite-hub/database": "export const db = globalThis.__READ_CONCURRENCY_MOCK__.db; export const defineDatabase = (x) => x;",
   "vite-hub/kv": "export const kv = globalThis.__READ_CONCURRENCY_MOCK__.kv;",
-  "vite-hub/cache": "export const defineCachedFunction = () => async (base) => ({ at: Date.now(), rates: { [base]: 1, EUR: 1 } });",
+  "vite-hub/cache": "export const defineCachedFunction = () => globalThis.__READ_CONCURRENCY_MOCK__.rates;",
   "vite-hub/env": "export const useServerEnv = () => ({ enableBanking: {}, finance: {}, coingecko: {} });",
   "evlog": "export const log = { warn() {}, info() {}, error() {} };",
 }
@@ -87,7 +92,8 @@ const aliases = registerHooks({
 })
 
 const { bankLogos } = await import("../server/utils/bank-logos.ts")
-const { balanceHistory } = await import("../server/utils/accounts.ts")
+const { detectTransfers } = await import("../server/utils/transfers.ts")
+const { accountDetail, accountSummary, balanceHistory, listAccounts } = await import("../server/utils/accounts.ts")
 const { listGoals } = await import("../server/utils/goals.ts")
 const { moneyFlow } = await import("../server/utils/flow.ts")
 const { listBudgets } = await import("../server/utils/budgets.ts")
@@ -110,6 +116,45 @@ sqlite.prepare("INSERT INTO goal (id, household_id, owner_id, name, icon, target
   .run("g-1", "hh", "Reserve", "i-lucide-target", 100000, 50000, "acc-1", now)
 
 const who = { userId: "u1", householdId: "hh", role: "owner", via: "browser" }
+
+test("only visible foreign balances need rates, and the same rates serve list, summary and detail", async (t) => {
+  sqlite.exec("SAVEPOINT balances")
+  t.after(() => sqlite.exec("ROLLBACK TO balances; RELEASE balances"))
+  sqlite.exec("UPDATE household_settings SET currency = 'GBP'; UPDATE financial_account SET currency = 'GBP'")
+  const other = { ...who, userId: "u2" }
+  sqlite.exec("UPDATE financial_account SET visibility = 'private'")
+  assert.deepEqual(await listAccounts(other), [])
+  assert.equal(await accountSummary(other, "acc-1"), null)
+  assert.equal(await accountDetail(other, "acc-1"), null)
+  assert.equal((await accountSummary(who, "acc-1")).balanceBaseMinor, 250000)
+  assert.equal((await accountDetail(who, "acc-1")).balanceBaseMinor, 250000)
+  assert.equal((await listAccounts(who))[0].balanceBaseMinor, 250000)
+  assert.ok(!fxReads.includes("GBP"))
+
+  sqlite.prepare("INSERT INTO financial_account (id, household_id, owner_id, name, kind, currency, balance_minor, created_at) VALUES ('usd', 'hh', 'u1', 'Cash', 'checking', 'USD', 200, ?)").run(now)
+  assert.equal((await listAccounts(who)).find(row => row.id === "usd").balanceBaseMinor, 100)
+  assert.equal((await accountSummary(who, "usd")).balanceBaseMinor, 100)
+  assert.equal((await accountDetail(who, "usd")).balanceBaseMinor, 100)
+  assert.equal(fxReads.filter(base => base === "GBP").length, 1)
+})
+
+test("transfer pairing uses candidate currencies even when both accounts use another currency", async (t) => {
+  sqlite.exec("SAVEPOINT transfers")
+  t.after(() => sqlite.exec("ROLLBACK TO transfers; RELEASE transfers"))
+  sqlite.exec(`DELETE FROM "transaction"; UPDATE household_settings SET currency = 'CAD'`)
+  sqlite.prepare("INSERT INTO financial_account (id, household_id, owner_id, name, kind, currency, balance_minor, created_at) VALUES ('other', 'hh', 'u1', 'Cash', 'checking', 'EUR', 100, ?)").run(now)
+  const add = sqlite.prepare(`INSERT INTO "transaction" (id, household_id, account_id, dedupe_key, date, amount_minor, currency, description, status, created_at) VALUES (?, 'hh', ?, ?, date('now'), ?, ?, 'Transfer to my savings', 'booked', ?)`)
+  add.run("out", "acc-1", "out", -200, "USD", now)
+  add.run("in", "other", "in", 200, "USD", now)
+  add.run("zero", "other", "zero", 0, "EUR", now)
+  assert.deepEqual(await detectTransfers("hh"), { paired: 1, marked: 0 })
+  assert.ok(!fxReads.includes("CAD"))
+
+  add.run("usd", "acc-1", "usd", -200, "USD", now)
+  add.run("cad", "other", "cad", 100, "CAD", now)
+  assert.deepEqual(await detectTransfers("hh"), { paired: 1, marked: 0 })
+  assert.equal(fxReads.filter(base => base === "CAD").length, 1)
+})
 
 test("bankLogos fetches distinct country caches concurrently", async () => {
   resetTracking()
