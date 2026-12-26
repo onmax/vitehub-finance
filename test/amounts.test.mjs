@@ -10,7 +10,7 @@ const aliases = registerHooks({
     return next(specifier === "#shared/money" ? new URL("../shared/money.ts", import.meta.url).href : specifier, context)
   },
 })
-const { guessCsvColumns, mapCsvRows, suggestCsvMapping } = await import("../app/utils/csv.ts")
+const { detectCsvDelimiter, detectCsvHeader, guessCsvColumns, mapCsvRows, suggestCsvMapping } = await import("../app/utils/csv.ts")
 aliases.deregister()
 
 test("pasting a displayed expense preserves its sign", () => {
@@ -51,4 +51,22 @@ test("auto detection keeps a third decimal for dinars and grouping for euros", (
   assert.deepEqual(dinars.map((entry) => entry.row.amount), [-0.007, 12.345])
   assert.deepEqual(dinars.map((entry) => entry.amountMinor), [-7, 12345])
   assert.deepEqual(mapCsvRows(rows, mapping, "EUR").map((entry) => entry.row.amount), [-7, 12345])
+})
+
+test("CSV delimiter detection counts the first 20 nonblank lines", () => {
+  const sample = "\uFEFF" + "  \r\n".repeat(25) + 'Date;"Details, with commas";Amount\r\n'.repeat(20)
+  assert.equal(detectCsvDelimiter(sample + "a,b,c,d,e,f,g,h,i,j,k,l,m,n,o\n".repeat(100)), ";")
+  assert.equal(detectCsvDelimiter("  \n\r\n"), ",")
+  assert.equal(detectCsvDelimiter('a|b|c\n1|"two\nlines"|3'), "|")
+  assert.equal(detectCsvDelimiter("a\tb\tc\n1\t2\t3"), "\t")
+})
+
+test("CSV header detection checks only the five rows after the first", () => {
+  const label = ["Date", "Amount"]
+  const data = ["2026-03-01", "12.00"]
+  assert.equal(detectCsvHeader([]), false)
+  assert.equal(detectCsvHeader([label]), false)
+  assert.equal(detectCsvHeader([data, data]), false)
+  assert.equal(detectCsvHeader([...Array(5).fill(label), data]), true)
+  assert.equal(detectCsvHeader([...Array(6).fill(label), data]), false)
 })

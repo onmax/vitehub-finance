@@ -2,7 +2,7 @@
 // so an agent sees exactly what its user sees, and returns the text an agent reads plus the same data as structured
 // content.
 import { HTTPError } from "h3"
-import { currencyDigits } from "#shared/money"
+import { fromMinor } from "#shared/money"
 import type { Scope } from "#shared/access"
 import { accountDetail, baseCurrency, householdCurrency, listAccounts } from "../utils/accounts"
 import { addDays, isIsoMonth, monthLabel, monthOf, todayIso } from "../utils/dates"
@@ -13,10 +13,6 @@ import { recurringOverview } from "../utils/recurring"
 import { accountLine, money, recurringLine, signed, text } from "./format"
 
 const SURE = { high: "sure", medium: "likely", low: "unsure" } as const
-
-// A coin's price can be a fraction of a cent (NIM): from the holding's value, to four significant digits.
-const unitPrice = (valueMinor: number, quantity: number, currency: string) =>
-  new Intl.NumberFormat("en", { style: "currency", currency, maximumSignificantDigits: 4 }).format(quantity ? valueMinor / 10 ** currencyDigits(currency) / quantity : 0)
 
 export async function overviewView(who: Member, scope: Scope) {
   const data = await overview(who, scope)
@@ -138,12 +134,18 @@ export async function accountView(who: Member, accountId: string) {
   if (!account) throw new HTTPError({ status: 404, message: `No account with id ${accountId}. Take ids from get_finances view "accounts".` })
   const base = await householdCurrency(who.householdId)
   const c = account.currency
+  // A coin's price can be a fraction of a cent. All holdings use the account currency.
+  let priceFormatter: Intl.NumberFormat | undefined
+  function unitPrice(valueMinor: number, quantity: number) {
+    priceFormatter ??= new Intl.NumberFormat("en", { style: "currency", currency: c, maximumSignificantDigits: 4 })
+    return priceFormatter.format(quantity ? fromMinor(valueMinor, c) / quantity : 0)
+  }
   const first = account.history[0]
   const lines = [
     accountLine(account, base).slice(2),
     ...(first && first.date !== account.history.at(-1)?.date ? [`Balance on ${first.date}: ${money(first.balanceMinor, c)}; now ${money(account.balanceMinor, c)}.`] : []),
     ...(account.holdings.length
-      ? ["Holdings:", ...account.holdings.map((row) => `- ${row.symbol}${row.name ? ` (${row.name})` : ""}: ${row.quantity}${row.priceMinor === null ? ", no price" : ` at ${unitPrice(row.valueMinor, row.quantity, c)}`} = ${money(row.valueMinor, c)}`)]
+      ? ["Holdings:", ...account.holdings.map((row) => `- ${row.symbol}${row.name ? ` (${row.name})` : ""}: ${row.quantity}${row.priceMinor === null ? ", no price" : ` at ${unitPrice(row.valueMinor, row.quantity)}`} = ${money(row.valueMinor, c)}`)]
       : []),
   ]
   const staking = account.staking

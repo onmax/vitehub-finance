@@ -58,7 +58,13 @@ export function parseCsv(text: string, delimiter: CsvDelimiter): string[][] {
 
 /** The delimiter that splits the first lines into the most, and most consistent, columns. */
 export function detectCsvDelimiter(text: string): CsvDelimiter {
-  const sample = text.replace(/^﻿/, "").split(/\r?\n/).filter((line) => line.trim()).slice(0, 20).join("\n")
+  const lines: string[] = []
+  for (const [line] of text.matchAll(/[^\n]+/g)) {
+    if (!line.trim()) continue
+    lines.push(line.replace(/\r$/, ""))
+    if (lines.length === 20) break
+  }
+  const sample = lines.join("\n")
   let best: CsvDelimiter = ","
   let bestScore = -1
   for (const { value } of CSV_DELIMITERS) {
@@ -84,11 +90,11 @@ function mostCommon(values: number[]) {
 
 /** A header row has no dates or amounts in it, while the rows below do. */
 export function detectCsvHeader(rows: string[][]) {
-  const [first, ...rest] = rows
+  const [first, ...rest] = rows.slice(0, 6)
   if (!first || !rest.length) return false
   const looksLikeData = (cell: string) => looksLikeDate(cell) || (/\d/.test(cell) && parseAmount(cell) !== null && amountChars.test(cell))
   const firstData = first.filter(looksLikeData).length
-  const restData = rest.slice(0, 5).map((row) => row.filter(looksLikeData).length)
+  const restData = rest.map((row) => row.filter(looksLikeData).length)
   return firstData === 0 && restData.some((count) => count > 0)
 }
 

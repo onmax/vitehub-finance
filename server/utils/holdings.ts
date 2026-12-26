@@ -60,10 +60,19 @@ export async function revalueManualHoldings() {
     .where(isNull(financialAccount.connectionId))
   const accounts = new Map<string, typeof rows>()
   for (const row of rows) accounts.set(row.accountId, [...(accounts.get(row.accountId) ?? []), row])
+  // A provider outage leaves no quote in KV. Retry next run, once per currency and set of symbols.
+  // A failed multi-symbol request says nothing about which individual prices are unavailable.
+  const unpriced = new Set<string>()
   let revalued = 0
   for (const [id, holdings] of accounts) {
-    const today = await priced(holdings, holdings[0]!.currency)
-    if (today.some((entry) => entry.priceMinor === null)) continue
+    const currency = holdings[0]!.currency
+    const key = JSON.stringify([currency, holdings.map((entry) => entry.symbol).sort()])
+    if (unpriced.has(key)) continue
+    const today = await priced(holdings, currency)
+    if (today.some((entry) => entry.priceMinor === null)) {
+      unpriced.add(key)
+      continue
+    }
     await saveManual(id, today)
     revalued++
   }
