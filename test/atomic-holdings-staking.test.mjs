@@ -58,8 +58,9 @@ const d1Client = {
 globalThis.__ATOMIC_HOLDINGS_MOCK__ = { db: drizzle(d1Client) }
 
 const mocks = {
+  "vite-hub/kv": "export const kv = { get: async () => [null, null], set: async () => [null] };",
   "vite-hub/database": "export const db = globalThis.__ATOMIC_HOLDINGS_MOCK__.db; export const defineDatabase = (x) => x;",
-  "vite-hub/cache": "export const defineCachedFunction = () => async () => ({ at: Date.now(), rates: { EUR: 1 } });",
+  "vite-hub/cache": "export const defineCachedFunction = () => async () => ({ at: Date.now(), rates: { EUR: 1, USD: 1 } });",
   "vite-hub/env": "export const useServerEnv = () => ({ coingecko: {} });",
   "evlog": "export const log = { warn() {}, info() {}, error() {} }; export const createLogger = () => log;",
 }
@@ -80,7 +81,7 @@ const aliases = registerHooks({
   },
 })
 
-const { replaceHoldings } = await import("../server/utils/holdings.ts")
+const { replaceHoldings, revalueManualHoldings } = await import("../server/utils/holdings.ts")
 const { saveStaking } = await import("../server/utils/staking.ts")
 aliases.deregister()
 
@@ -154,4 +155,33 @@ test("saveStaking preserves previous position and events when an event chunk ins
   const evs = sqlite.prepare("SELECT id FROM staking_event WHERE account_id = 'acc-1' ORDER BY id").all()
   assert.equal(pos?.validator, "val-old")
   assert.deepEqual(evs.map((r) => r.id), ["ev-val-old-0", "ev-val-old-1"])
+})
+
+test("daily revaluation skips repeated unavailable prices only for the same currency and symbols until the next run", async (t) => {
+  sqlite.exec("DELETE FROM holding")
+  const add = sqlite.prepare("INSERT INTO financial_account (id, household_id, owner_id, name, kind, currency, balance_minor, created_at) VALUES (?, 'hh', 'u1', 'Metals', 'investment', ?, 500, ?)")
+  for (const [id, currency, symbols] of [
+    ["one", "USD", ["XAG", "XAU"]],
+    ["two", "USD", ["XAU", "XAG"]],
+    ["three", "USD", ["XAG"]],
+    ["four", "EUR", ["XAG", "XAU"]],
+  ]) {
+    add.run(id, currency, now)
+    await replaceHoldings(id, symbols.map((symbol) => ({ symbol, quantity: 2, priceMinor: 125, valueMinor: 250 })))
+  }
+
+  let offline = true
+  const requests = t.mock.method(globalThis, "fetch", async () => {
+    if (offline) throw new Error("offline")
+    return Response.json({ price: 10 })
+  })
+  assert.equal(await revalueManualHoldings(), 0)
+  assert.equal(requests.mock.callCount(), 3)
+  assert.equal(sqlite.prepare("SELECT count(*) AS n FROM financial_account WHERE balance_minor = 500").get().n, 4)
+  assert.equal(sqlite.prepare("SELECT count(*) AS n FROM balance_snapshot").get().n, 0)
+
+  offline = false
+  assert.equal(await revalueManualHoldings(), 4)
+  const snapshots = sqlite.prepare("SELECT balance_minor FROM balance_snapshot ORDER BY account_id").all()
+  assert.deepEqual(snapshots.map((row) => row.balance_minor), [4000, 4000, 2000, 4000])
 })
