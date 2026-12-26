@@ -25,9 +25,8 @@ interface BudgetInput {
 
 const mine = (who: Member) => and(eq(budget.householdId, who.householdId), or(isNull(budget.ownerId), eq(budget.ownerId, who.userId)))
 
-function versionsFor(row: BudgetRow, versions: (typeof budgetVersion.$inferSelect)[]): MonthlyBudgetPlan[] {
-  const own = versions.filter((version) => version.budgetId === row.id)
-  return own.length ? own : [{ effectiveMonth: monthOf(row.createdAt.toISOString()), amountMinor: row.amountMinor, carryEnabled: false }]
+function versionsFor(row: BudgetRow, versions: MonthlyBudgetPlan[]): MonthlyBudgetPlan[] {
+  return versions.length ? versions : [{ effectiveMonth: monthOf(row.createdAt.toISOString()), amountMinor: row.amountMinor, carryEnabled: false }]
 }
 
 /** Activity in the three months before `beforeMonth`. Any older transaction means the first of them was a full month. */
@@ -73,8 +72,10 @@ export async function readBudgetMonth(who: Member, scope: Scope, month: string, 
     db.select({ budgetId: budgetVersion.budgetId, effectiveMonth: budgetVersion.effectiveMonth, amountMinor: budgetVersion.amountMinor, carryEnabled: budgetVersion.carryEnabled })
       .from(budgetVersion).innerJoin(budget, eq(budget.id, budgetVersion.budgetId)).where(mine(who)).orderBy(budgetVersion.effectiveMonth),
   ])
-  for (const row of rows) {
-    const start = activeBudgetPlan(versionsFor(row, versions), month)?.carryStartMonth
+  const byBudget = Map.groupBy(versions, (version) => version.budgetId)
+  const budgets = rows.map((row) => ({ row, plans: versionsFor(row, byBudget.get(row.id) ?? []) }))
+  for (const { plans } of budgets) {
+    const start = activeBudgetPlan(plans, month)?.carryStartMonth
     if (start && start < fromMonth) fromMonth = start
   }
   const range = { from: monthStart(fromMonth), to: monthEnd(month) }
@@ -82,15 +83,15 @@ export async function readBudgetMonth(who: Member, scope: Scope, month: string, 
     spendingByMonthCategory(who, { scope, ...range }),
     scope === "me" ? null : spendingByMonthCategory(who, { scope: "me", ...range }),
   ])
-  return { rows, versions, household, personal, month }
+  return { budgets, household, personal, month }
 }
 
 export function budgetItems(data: Awaited<ReturnType<typeof readBudgetMonth>>, convert: Converter, today: string) {
-  const { rows, versions, month } = data
+  const { budgets, month } = data
   const household = monthlyTotals(data.household, convert)
   const personal = data.personal ? monthlyTotals(data.personal, convert) : household
-  const items = rows.flatMap((row) => {
-    const item = toBudget(row, versionsFor(row, versions), row.ownerId ? personal : household, month, today)
+  const items = budgets.flatMap(({ row, plans }) => {
+    const item = toBudget(row, plans, row.ownerId ? personal : household, month, today)
     return item ? [item] : []
   })
   return { items, household, personal }
@@ -112,11 +113,9 @@ export async function listBudgets(who: Member, scope: Scope, month = monthOf(tod
   const personalHistory = maybePersonalHistory ?? sharedHistory
   const sharedMonths = suggestionMonths(beforeMonth, sharedHistory.firstDate, sharedHistory.activity)
   const personalMonths = suggestionMonths(beforeMonth, personalHistory.firstDate, personalHistory.activity)
-  const { rows, versions } = data
   const spent = budgetItems(data, convert, today)
   const { items } = spent
-  const scheduled = rows.flatMap((row) => {
-    const plans = versionsFor(row, versions)
+  const scheduled = data.budgets.flatMap(({ row, plans }) => {
     const first = plans[0]
     if (!first || first.effectiveMonth <= month) return []
     const item = toBudget(row, plans, new Map(), first.effectiveMonth, today)
