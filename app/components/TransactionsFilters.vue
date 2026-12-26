@@ -4,7 +4,7 @@ import type { AccountSummary } from "#shared/api"
 // The transactions filters: who and which direction (chips), words, account, category, and dates.
 type TransactionsView = "all" | "mine" | "in" | "out" | "needs-review" | "assigned-to-me"
 
-defineProps<{ accounts: AccountSummary[] }>()
+const props = defineProps<{ accounts: AccountSummary[] }>()
 const view = defineModel<TransactionsView>("view", { required: true })
 const search = defineModel<string>("search", { required: true })
 const account = defineModel<string>("account", { required: true })
@@ -29,7 +29,13 @@ const categoryItems = computed(() => [
   { id: "none", get name() { return translate('uncategorized') }, icon: "", color: "neutral" },
   ...[...categories.value].sort((a, b) => a.name.localeCompare(b.name)),
 ])
-const accountItems = (list: AccountSummary[]) => [{ id: "", get name() { return translate('allAccounts') } }, ...list.map(({ id, name }) => ({ id, name }))]
+// The virtual list compares whole options to find the selected row when it reopens.
+// The menu reserves an empty string for clearing, so pass the “All” options as objects too.
+const accountItems = computed(() => [
+  { id: "", get name() { return translate('allAccounts') } },
+  ...props.accounts.map(({ id, name }) => ({ id, name })),
+])
+const chosenAccount = computed(() => accountItems.value.find((item) => item.id === account.value))
 const chosenCategory = computed(() => categoryItems.value.find((item) => item.id === category.value))
 const searchInput = useTemplateRef("searchInput")
 defineShortcuts({ "/": () => searchInput.value?.inputRef?.focus() })
@@ -88,25 +94,28 @@ function clear() {
     </UInput>
     <div class="flex w-full min-w-0 flex-wrap gap-2 sm:w-auto sm:flex-nowrap">
     <USelectMenu
-      v-model="account"
-      :items="accountItems(accounts)"
-      value-key="id"
+      :model-value="chosenAccount"
+      :items="accountItems"
+      :virtualize="accounts.length > 50"
+      by="id"
       label-key="name"
       icon="i-lucide-landmark"
       :aria-label="$t('account')"
       :search-input="{ placeholder: $t('searchAccounts') }"
       class="w-full shrink-0 sm:w-60"
       :ui="{ content: 'min-w-56' }"
+      @update:model-value="account = $event.id"
     />
     <USelectMenu
-      v-model="category"
+      :model-value="chosenCategory"
       :items="categoryItems"
-      value-key="id"
+      by="id"
       label-key="name"
       :aria-label="$t('category')"
       :search-input="{ placeholder: $t('searchCategories') }"
       class="w-full shrink-0 sm:w-60"
       :ui="{ content: 'min-w-56' }"
+      @update:model-value="category = $event.id"
     >
       <template #leading>
         <CategoryIcon v-if="chosenCategory?.id" :icon="chosenCategory.icon || null" :color="chosenCategory.color" size="sm" />
