@@ -86,7 +86,7 @@ export interface ProviderResult<C = unknown> {
 
 export interface FetchOptions {
   /** Processor rows still awaiting settlement, including those outside the incremental date window. */
-  pendingPaymentIds?: string[]
+  pendingPaymentIds?: { id: string; date: string }[]
   /** Previously seen processor currencies, including accounts whose current balance is now zero. */
   paymentCurrencies?: string[]
   /** `YYYY-MM-DD`: fetch transactions from this day on. Null fetches whatever the provider gives by default: for a wallet, its whole history. */

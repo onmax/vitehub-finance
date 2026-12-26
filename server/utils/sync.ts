@@ -485,11 +485,11 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
           : dayString(row.lastSyncedAt!.getTime() - 10 * DAY)
     const provider = providerFor(row.provider, { enableBanking: bankConfig() })
     const pendingPaymentIds = row.provider === "stripe"
-      ? (await db.select({ externalId: transaction.externalId })
+      ? (await db.select({ externalId: transaction.externalId, date: transaction.date })
           .from(transaction)
           .innerJoin(financialAccount, eq(financialAccount.id, transaction.accountId))
           .where(and(eq(financialAccount.connectionId, row.id), eq(transaction.status, "pending"))))
-          .flatMap((entry) => entry.externalId ? [entry.externalId] : [])
+          .flatMap((entry) => entry.externalId ? [{ id: entry.externalId, date: entry.date }] : [])
       : undefined
     const paymentCurrencies = row.provider === "stripe"
       ? (await db.select({ currency: financialAccount.currency }).from(financialAccount).where(eq(financialAccount.connectionId, row.id)))
