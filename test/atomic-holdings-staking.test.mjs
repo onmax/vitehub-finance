@@ -55,10 +55,17 @@ const d1Client = {
   },
 }
 
-globalThis.__ATOMIC_HOLDINGS_MOCK__ = { db: drizzle(d1Client) }
+const cache = new Map()
+globalThis.__ATOMIC_HOLDINGS_MOCK__ = {
+  db: drizzle(d1Client),
+  kv: {
+    get: async (key) => [null, cache.get(key)],
+    set: async (key, value) => { cache.set(key, value); return [null] },
+  },
+}
 
 const mocks = {
-  "vite-hub/kv": "export const kv = { get: async () => [null, null], set: async () => [null] };",
+  "vite-hub/kv": "export const kv = globalThis.__ATOMIC_HOLDINGS_MOCK__.kv;",
   "vite-hub/database": "export const db = globalThis.__ATOMIC_HOLDINGS_MOCK__.db; export const defineDatabase = (x) => x;",
   "vite-hub/cache": "export const defineCachedFunction = () => async () => ({ at: Date.now(), rates: { EUR: 1, USD: 1 } });",
   "vite-hub/env": "export const useServerEnv = () => ({ coingecko: {} });",
@@ -157,7 +164,7 @@ test("saveStaking preserves previous position and events when an event chunk ins
   assert.deepEqual(evs.map((r) => r.id), ["ev-val-old-0", "ev-val-old-1"])
 })
 
-test("daily revaluation skips repeated unavailable prices only for the same currency and symbols until the next run", async (t) => {
+test("daily revaluation retries shared quotes once and saves only fully priced accounts", async (t) => {
   sqlite.exec("DELETE FROM holding")
   const add = sqlite.prepare("INSERT INTO financial_account (id, household_id, owner_id, name, kind, currency, balance_minor, created_at) VALUES (?, 'hh', 'u1', 'Metals', 'investment', ?, 500, ?)")
   for (const [id, currency, symbols] of [
@@ -167,21 +174,38 @@ test("daily revaluation skips repeated unavailable prices only for the same curr
     ["four", "EUR", ["XAG", "XAU"]],
   ]) {
     add.run(id, currency, now)
-    await replaceHoldings(id, symbols.map((symbol) => ({ symbol, quantity: 2, priceMinor: 125, valueMinor: 250 })))
+    await replaceHoldings(id, symbols.map((symbol) => ({ symbol, quantity: id === "two" ? 3 : 2, priceMinor: 125, valueMinor: 250 })))
   }
 
   let offline = true
-  const requests = t.mock.method(globalThis, "fetch", async () => {
-    if (offline) throw new Error("offline")
-    return Response.json({ price: 10 })
+  let partial = false
+  let dropNext = false
+  const requests = t.mock.method(globalThis, "fetch", async (url) => {
+    if (offline || dropNext) {
+      dropNext = false
+      throw new Error("offline")
+    }
+    return Response.json(partial && url.endsWith("/XAU") ? {} : { price: 10 })
   })
   assert.equal(await revalueManualHoldings(), 0)
-  assert.equal(requests.mock.callCount(), 3)
+  // Two attempts for the shared USD pair, one each for USD silver and the EUR pair.
+  assert.equal(requests.mock.callCount(), 4)
   assert.equal(sqlite.prepare("SELECT count(*) AS n FROM financial_account WHERE balance_minor = 500").get().n, 4)
-  assert.equal(sqlite.prepare("SELECT count(*) AS n FROM balance_snapshot").get().n, 0)
+  const snapshots = () => sqlite.prepare("SELECT balance_minor FROM balance_snapshot ORDER BY account_id").all().map((row) => row.balance_minor)
+  assert.deepEqual(snapshots(), [])
 
   offline = false
-  assert.equal(await revalueManualHoldings(), 4)
-  const snapshots = sqlite.prepare("SELECT balance_minor FROM balance_snapshot ORDER BY account_id").all()
-  assert.deepEqual(snapshots.map((row) => row.balance_minor), [4000, 4000, 2000, 4000])
+  partial = true
+  assert.equal(await revalueManualHoldings(), 1)
+  assert.deepEqual(snapshots(), [2000])
+
+  // Leave the two matching accounts and start cold so the first lookup drops regardless of row order.
+  sqlite.exec("DELETE FROM financial_account WHERE id IN ('three', 'four')")
+  cache.clear()
+  partial = false
+  dropNext = true
+  requests.mock.resetCalls()
+  assert.equal(await revalueManualHoldings(), 2)
+  assert.equal(requests.mock.callCount(), 3)
+  assert.deepEqual(snapshots(), [4000, 6000])
 })
