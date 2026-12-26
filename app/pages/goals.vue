@@ -16,7 +16,6 @@ const currency = computed(() => me.value?.household.currency ?? "EUR")
 const notify = useNotify()
 const confirm = useConfirm()
 const overlay = useOverlay()
-const modal = overlay.create(GoalModal, { destroyOnClose: true })
 const accountOf = (id: string | null) => (id ? accounts.value.find((account) => account.id === id) : undefined)
 
 const totals = computed(() => {
@@ -29,6 +28,7 @@ const totals = computed(() => {
 })
 
 async function open(goal?: Goal) {
+  const modal = overlay.create(GoalModal, { destroyOnClose: true })
   const saved = await modal.open({ goal, currency: currency.value, accounts: accounts.value, goals: goals.value ?? [] }).result
   if (saved) notify.success(goal ? translate('goalSaved') : translate('goalCreated'), saved.name)
 }

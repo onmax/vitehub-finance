@@ -12,8 +12,8 @@ export interface ConfirmOptions {
 /** An AlertDialog-style confirm. Resolves `{ confirmed, checked }`. */
 export function useConfirm() {
   const overlay = useOverlay()
-  const modal = overlay.create(ConfirmModal, { destroyOnClose: true })
   return async (options: ConfirmOptions) => {
+    const modal = overlay.create(ConfirmModal, { destroyOnClose: true })
     const result = (await modal.open(options).result) as { confirmed: boolean; checked: boolean } | boolean | undefined
     if (typeof result === "object" && result) return result
     return { confirmed: Boolean(result), checked: false }

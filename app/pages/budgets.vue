@@ -24,7 +24,6 @@ const notify = useNotify()
 const confirm = useConfirm()
 const { find, categories } = useCategories()
 const overlay = useOverlay()
-const modal = overlay.create(BudgetModal, { destroyOnClose: true })
 const { format } = useMoney()
 const opening = ref(false)
 
@@ -70,6 +69,7 @@ async function open(budget?: Budget, personalDefault = false, suggestion?: Budge
       availableSuggestions = current.suggestions
       if (!editableBudget) return
     }
+    const modal = overlay.create(BudgetModal, { destroyOnClose: true })
     const saved = await modal.open({ budget: editableBudget, currency: currency.value, personal: personalDefault, month: month.value, suggestions: availableSuggestions, suggestion }).result
     if (saved) {
       if (saved.effectiveMonth && saved.effectiveMonth > month.value) month.value = saved.effectiveMonth
