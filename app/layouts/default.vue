@@ -35,7 +35,8 @@ const toItem = (page: { label: string; icon: string; to: string }): NavigationMe
 // connection with several accounts (a bank's currency pockets) folds them under one row named for the bank, open while
 // you're on one of them, each labeled without the bank's name in front. The menu only reads which items start open when
 // it mounts, so it mounts again once the accounts arrive and as you move between those groups.
-const { data: accounts } = useAccounts()
+const { data: accounts, status: accountsStatus } = useAccounts()
+provideAccountMarks(accounts, accountsStatus)
 const inAccounts = computed(() => isActive("/accounts"))
 const accountLink = (account: AccountSummary, label = account.name, ui?: NavigationMenuItem["ui"]): NavigationMenuItem => ({
   label,
