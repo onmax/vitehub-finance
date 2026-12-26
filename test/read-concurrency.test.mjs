@@ -36,6 +36,7 @@ const track = async (fn) => {
 }
 
 function statement(sqlStr, bound = []) {
+  assert.ok(bound.length <= 100, "D1 limits a statement to 100 parameters")
   return {
     bind: (...params) => statement(sqlStr, params),
     raw: () => track(() => { const s = sqlite.prepare(sqlStr); s.setReturnArrays(true); return s.all(...bound) }),
@@ -171,4 +172,29 @@ test("budget suggestions use recent full months with activity, and any older tra
   sqlite.exec(`DELETE FROM "transaction" WHERE id = 'first'`)
   add("older", "2024-07-10")
   assert.deepEqual(await months(), ["2026-02", "2026-04"])
+})
+
+test("balanceHistory keeps opening balances separate across batches of visible accounts", async () => {
+  const ids = Array.from({ length: 101 }, (_, i) => `history-${i}`)
+  const account = sqlite.prepare("INSERT INTO financial_account (id, household_id, owner_id, name, kind, currency, balance_minor, created_at) VALUES (?, 'hh', 'u1', 'Cash', 'checking', 'EUR', 100, ?)")
+  const snapshot = sqlite.prepare("INSERT INTO balance_snapshot (account_id, date, balance_minor) VALUES (?, ?, ?)")
+  for (const id of ids) account.run(id, now)
+  snapshot.run(ids[0], "2025-01-01", 100)
+  snapshot.run(ids[0], "2026-01-31", 0)
+  snapshot.run(ids[0], "2026-02-03", 15)
+  snapshot.run(ids[0], "2026-02-04", 20)
+  snapshot.run(ids[49], "2026-02-01", -1)
+  snapshot.run(ids[50], "2026-02-02", 5)
+  snapshot.run(ids[100], "2024-01-01", -200)
+
+  resetTracking()
+  const series = await balanceHistory(ids, "2026-02-01", "2026-02-03")
+  assert.equal(maxParallel, 6)
+  assert.deepEqual([...series.keys()], ids)
+  const values = (index) => series.get(ids[index]).map((day) => day.value)
+  assert.deepEqual(values(0), [0, 0, 15])
+  assert.deepEqual(values(1), [null, null, null])
+  assert.deepEqual(values(49), [-1, -1, -1])
+  assert.deepEqual(values(50), [null, 5, 5])
+  assert.deepEqual(values(100), [-200, -200, -200])
 })

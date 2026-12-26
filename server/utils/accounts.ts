@@ -1,4 +1,4 @@
-import { and, asc, eq, gte, inArray, lt, sql, type SQL } from "drizzle-orm"
+import { and, asc, desc, eq, gte, inArray, lt, sql, type SQL } from "drizzle-orm"
 import { db } from "vite-hub/database"
 import type { AccountDetail, AccountSummary } from "#shared/api"
 import { canEdit, canManage } from "#shared/access"
@@ -121,18 +121,23 @@ export async function balanceHistory(accountIds: string[], from: string, to = to
   for (let index = 0; index < accountIds.length; index += 50) chunks.push(accountIds.slice(index, index + 50))
   const loaded = await Promise.all(
     chunks.map(async (ids) => {
+      // Seek to each account's last snapshot instead of grouping its entire history.
+      const opening = db
+        .select({ balanceMinor: balanceSnapshot.balanceMinor })
+        .from(balanceSnapshot)
+        .where(and(eq(balanceSnapshot.accountId, financialAccount.id), lt(balanceSnapshot.date, from)))
+        .orderBy(desc(balanceSnapshot.date))
+        .limit(1)
       const [inWindow, before] = await Promise.all([
         db
           .select({ accountId: balanceSnapshot.accountId, date: balanceSnapshot.date, balanceMinor: balanceSnapshot.balanceMinor })
           .from(balanceSnapshot)
           .where(and(inArray(balanceSnapshot.accountId, ids), gte(balanceSnapshot.date, from)))
           .orderBy(asc(balanceSnapshot.date)),
-        // SQLite returns the other columns of the row that holds max(date): each account's last balance before the window.
         db
-          .select({ accountId: balanceSnapshot.accountId, balanceMinor: balanceSnapshot.balanceMinor, date: sql<string>`max(${balanceSnapshot.date})` })
-          .from(balanceSnapshot)
-          .where(and(inArray(balanceSnapshot.accountId, ids), lt(balanceSnapshot.date, from)))
-          .groupBy(balanceSnapshot.accountId),
+          .select({ accountId: financialAccount.id, balanceMinor: sql<number | null>`${opening}` })
+          .from(financialAccount)
+          .where(inArray(financialAccount.id, ids)),
       ])
       return { ids, inWindow, before }
     }),
