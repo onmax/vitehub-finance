@@ -1,4 +1,4 @@
-import { and, desc, eq, gte, sql } from "drizzle-orm"
+import { and, desc, eq, gte, sql, type SQL } from "drizzle-orm"
 import { db } from "vite-hub/database"
 import { balanceSnapshot, financialAccount, transaction } from "../databases/default"
 import { currencyDigits } from "#shared/money"
@@ -9,14 +9,15 @@ import { rates } from "./fx"
 import { closingPrices } from "./prices"
 
 /** Today's balance for an account; a later write the same day replaces it. Feeds the net worth chart. */
-export function recordSnapshot(accountId: string, balanceMinor: number, date = todayIso()) {
-  return db
-    .insert(balanceSnapshot)
-    .values({ accountId, date, balanceMinor })
-    .onConflictDoUpdate({
-      target: [balanceSnapshot.accountId, balanceSnapshot.date],
-      set: { balanceMinor: sql`excluded.balance_minor` },
-    })
+export function recordSnapshot(accountId: string, balanceMinor: number, date = todayIso(), guard?: SQL) {
+  const insert = db.insert(balanceSnapshot)
+  const snapshot = guard
+    ? insert.select(sql`select ${accountId}, ${date}, ${balanceMinor} where ${guard}`)
+    : insert.values({ accountId, date, balanceMinor })
+  return snapshot.onConflictDoUpdate({
+    target: [balanceSnapshot.accountId, balanceSnapshot.date],
+    set: { balanceMinor: sql`excluded.balance_minor` },
+  })
 }
 
 /**
