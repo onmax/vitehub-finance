@@ -31,7 +31,12 @@ export function brokerHoldings(account: BrokerAccount): ProviderHolding[] {
 }
 
 const quantityText = (quantity: number) => String(Math.abs(quantity))
-const priceText = (price: number, currency: string) => `${price.toLocaleString("en", { maximumFractionDigits: 4 })} ${currency}`
+
+let priceFormatter: Intl.NumberFormat | undefined
+function priceText(price: number, currency: string) {
+  priceFormatter ??= new Intl.NumberFormat("en", { maximumFractionDigits: 4 })
+  return `${priceFormatter.format(price)} ${currency}`
+}
 
 /**
  * Trades and cash movements as the account's transactions. A trade swaps cash for an instrument inside the account and a
