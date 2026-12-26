@@ -78,15 +78,14 @@ type Joined = Awaited<ReturnType<typeof selectVisible>>[number]
 async function transferPartners(who: Pick<Member, "userId" | "householdId">, rows: Joined[]) {
   const ids = [...new Set(rows.map((row) => row.row.transferId).filter((id): id is string => !!id))]
   const partners = new Map<string, Array<{ id: string; accountName: string }>>()
-  const chunks: string[][] = []
-  for (let index = 0; index < ids.length; index += 90) chunks.push(ids.slice(index, index + 90))
+  // Keep SQLite on the transfer index even for a page with many transfer IDs.
   const batches = await Promise.all(
-    chunks.map((chunk) =>
+    chunks(ids, 90).map((chunk) =>
       db
         .select({ id: transaction.id, transferId: transaction.transferId, accountName: financialAccount.name })
         .from(transaction)
-        .innerJoin(financialAccount, eq(financialAccount.id, transaction.accountId))
-        .where(and(visibleTransactions(who, "household"), inArray(transaction.transferId, chunk))),
+        .innerJoin(financialAccount, sql`${financialAccount.id} = +${transaction.accountId}`)
+        .where(and(visibleTransactionsByAccount(who, "household"), inArray(transaction.transferId, chunk))),
     ),
   )
   for (const found of batches) for (const row of found) partners.set(row.transferId!, [...(partners.get(row.transferId!) ?? []), row])
