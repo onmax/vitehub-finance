@@ -83,19 +83,26 @@ function roughAmount(amountMinor: number, currency: string) {
   return `about ${(Math.round(major / magnitude) * magnitude).toLocaleString("en")} ${currency}`
 }
 
-function describe(category: AiCategory) {
+function describe(category: AiCategory, names: string[]) {
   const what = category.kind === "income" ? `Money received: ${category.name.toLowerCase()}.` : `Money spent on ${category.name.toLowerCase()}.`
-  const keywords = category.keywords.slice(0, KEYWORDS_PER_OPTION)
+  const keywords: string[] = []
+  for (const keyword of category.keywords) {
+    // A rule can name a household member. Only usable examples count toward the limit.
+    const example = scrub(keyword, names)
+    if (!example || example.includes("[")) continue
+    keywords.push(example)
+    if (keywords.length === KEYWORDS_PER_OPTION) break
+  }
   return keywords.length ? `${what} For example: ${keywords.join(", ")}.` : what
 }
 
 /** Option names must be unique; two categories with one name get a number. */
-function optionsFor(categories: AiCategory[]) {
-  const options = new Map<string, AiCategory>()
+function optionsFor(categories: AiCategory[], names: string[]) {
+  const options = new Map<string, { id: string; description: string }>()
   for (const category of categories) {
     let name = category.name.trim().slice(0, 80) || "Unnamed"
     for (let n = 2; options.has(name); n++) name = `${category.name.trim().slice(0, 76)} (${n})`
-    options.set(name, category)
+    options.set(name, { id: category.id, description: describe(category, names) })
   }
   return options
 }
@@ -109,13 +116,8 @@ function optionsFor(categories: AiCategory[]) {
  */
 function buildBatches(rows: AiRow[], categories: AiCategory[], options: { names?: string[]; batchSize?: number } = {}): Batch[] {
   const names = options.names ?? []
-  // Rule keywords are household text too ("apply to similar" saves a payee): a keyword naming a member is left out.
-  const described = categories.map((category) => ({
-    ...category,
-    keywords: category.keywords.map((keyword) => scrub(keyword, names)).filter((keyword) => keyword && !keyword.includes("[")),
-  }))
-  const spending = optionsFor(described.filter((category) => category.kind === "expense"))
-  const income = optionsFor(described.filter((category) => category.kind === "income"))
+  const spending = optionsFor(categories.filter((category) => category.kind === "expense"), names)
+  const income = optionsFor(categories.filter((category) => category.kind === "income"), names)
   const size = options.batchSize ?? BATCH_SIZE
   const sendable = rows.filter((row) => row.amountMinor !== 0 && (row.amountMinor < 0 ? spending : income).size >= 2)
   const batches: Batch[] = []
@@ -146,7 +148,7 @@ function buildBatches(rows: AiRow[], categories: AiCategory[], options: { names?
       batch.questions[choice] = {
         type: "choice",
         instructions: `Which category does the bank transaction \`transactions[${index}]\` belong to?`,
-        criteria: Object.fromEntries(rotated.map(([name, category]) => [name, describe(category)])),
+        criteria: Object.fromEntries(rotated.map(([name, category]) => [name, category.description])),
       }
       // A chance question is TypeSafe's Noul: the probability of "yes".
       batch.questions[fits] = {
