@@ -17,6 +17,10 @@ export default defineNuxtPlugin((nuxtApp) => {
   nuxtApp.hook("vue:error", (error, _instance, info) => reportClientError("vue", error, { info }))
   // What breaks the whole page (error.vue), such as a plugin or a chunk that failed to load.
   nuxtApp.hook("app:error", (error) => reportClientError("unhandled", error))
+  // Offline imports are handled by the app. ViteHub's stale-build reload would lose the page while disconnected.
+  useEventListener(window, "vite:preloadError", (event) => {
+    if (!navigator.onLine) event.preventDefault()
+  })
   useEventListener(window, "unhandledrejection", (event) => reportClientError("unhandled", event.reason))
   useEventListener(window, "error", (event) => {
     // A failed <img> or <script> load has no error object and nothing to report.
