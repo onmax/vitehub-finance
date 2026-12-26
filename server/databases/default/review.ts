@@ -11,11 +11,11 @@ export const transactionReview = sqliteTable("transaction_review", {
   splits: text("splits", { mode: "json" }).$type<TransactionSplit[]>(),
   reimbursementOf: text("reimbursement_of").references(() => transaction.id, { onDelete: "set null" }),
   revision: text("revision").notNull(),
-}, (table) => [index("transaction_review_assigned_idx").on(table.assignedTo), index("transaction_review_reimbursement_idx").on(table.reimbursementOf)])
+}, (table) => [index("transaction_review_assigned_idx").on(table.assignedTo), index("transaction_review_reimbursement_idx").on(table.reimbursementOf), index("transaction_review_reviewer_idx").on(table.reviewedBy)])
 
 export const transactionActivity = sqliteTable("transaction_activity", {
   id: integer("id").primaryKey(),
   transactionId: text("transaction_id").notNull().references(() => transaction.id, { onDelete: "cascade" }),
   userId: text("user_id").notNull().references(() => user.id, { onDelete: "cascade" }),
   event: text("event", { mode: "json" }).notNull().$type<TransactionEvent>(),
-}, table => [index("transaction_activity_subject").on(table.transactionId, table.id)])
+}, table => [index("transaction_activity_subject").on(table.transactionId, table.id), index("transaction_activity_user_idx").on(table.userId)])

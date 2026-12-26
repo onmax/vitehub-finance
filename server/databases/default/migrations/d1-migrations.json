@@ -18,5 +18,6 @@
   "20261117132318_drop_sync_reservation": "0016_drop_sync_reservation.sql",
   "20261123084532_site_access_role": "0017_site_access_role.sql",
   "20261215200417_transaction_activity": "0018_transaction_activity.sql",
-  "20261225124834_transaction_review_reimbursement_idx": "0019_transaction_review_reimbursement_idx.sql"
+  "20261225124834_transaction_review_reimbursement_idx": "0019_transaction_review_reimbursement_idx.sql",
+  "20261226020311_delete_lookup_indexes": "0020_delete_lookup_indexes.sql"
 }
