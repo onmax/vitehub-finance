@@ -1,4 +1,4 @@
-import { and, eq, inArray, ne, sql, type SQL } from "drizzle-orm"
+import { and, eq, inArray, isNotNull, ne, sql, type SQL } from "drizzle-orm"
 import { db } from "vite-hub/database"
 import type { BatchItem } from "drizzle-orm/batch"
 import type { ForecastScenario } from "#shared/forecast"
@@ -48,10 +48,11 @@ export async function eraseAccounts(accountIds: string[]) {
 
 /** Splits keep their exact amounts when a category disappears or changes household. */
 export async function remapReviewCategories(householdId: string, mapping: Map<string, string | null>) {
-  const rows = await db.select({ review: transactionReview }).from(transactionReview)
-    .innerJoin(transaction, eq(transaction.id, transactionReview.transactionId)).where(eq(transaction.householdId, householdId))
+  const rows = await db.select({ transactionId: transactionReview.transactionId, splits: transactionReview.splits }).from(transactionReview)
+    .innerJoin(transaction, eq(transaction.id, transactionReview.transactionId))
+    .where(and(eq(transaction.householdId, householdId), isNotNull(transactionReview.splits)))
   const writes: Array<BatchItem<"sqlite">> = []
-  for (const { review } of rows) {
+  for (const review of rows) {
     if (!review.splits?.length) continue
     const splits = review.splits.map(part => ({ ...part, categoryId: part.categoryId && mapping.has(part.categoryId) ? mapping.get(part.categoryId) ?? null : part.categoryId }))
     if (JSON.stringify(splits) !== JSON.stringify(review.splits))
