@@ -1,6 +1,5 @@
 // Rows someone brings in by hand: a CSV the browser parsed, or a statement an agent read (the MCP add_transactions
 // tool). One path for both, so dedupe, rules, transfers, AI categories, and recurring detection behave the same.
-import { IMPORT_LIMIT } from "../../shared/import"
 import { eq } from "drizzle-orm"
 import type { RequestLogger } from "evlog"
 import * as v from "valibot"
@@ -15,6 +14,8 @@ import { detectTransfers } from "./transfers"
 import type { Agent } from "whoacted"
 import type { Member } from "./identity"
 import type { AccountRow } from "./accounts"
+
+const IMPORT_LIMIT = 5000
 
 const ImportRow = v.object({
   date: v.pipe(v.string(), v.trim(), v.check(isDate, "Dates must be YYYY-MM-DD.")),

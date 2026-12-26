@@ -20,9 +20,11 @@ for (const entry of readdirSync(migrationsDir).sort()) {
 
 let d1Calls = 0
 let d1Batches = 0
+let batchedStatements = 0
 const resetCounts = () => {
   d1Calls = 0
   d1Batches = 0
+  batchedStatements = 0
 }
 
 function statement(sqlStr, bound = []) {
@@ -40,6 +42,7 @@ function statement(sqlStr, bound = []) {
 const d1Client = {
   prepare: (sqlStr) => statement(sqlStr),
   batch: async (stmts) => {
+    batchedStatements += stmts.length
     d1Batches++
     d1Calls++
     return stmts.map((st) => {
@@ -372,14 +375,15 @@ test("CSV retries keep every occurrence across requests and only one activity pe
   const { rows, mapping } = suggestCsvMapping(["Date;Amount;Description", ...lines].join("\n"))
   const parsed = mapCsvRows(rows, mapping)
   const batches = [...csvBatches(parsed)]
-  assert.deepEqual(batches.map((batch) => batch.length), [5000, 1])
+  assert.deepEqual(batches.map((batch) => batch.length), [...Array(10).fill(500), 1])
+  assert.equal(parse(ImportRows, batches.slice(0, 10).flat()).length, 5000)
   const send = (chunk) => importRows(account, parse(ImportRows, JSON.parse(JSON.stringify(chunk))), { set() {}, warn: assert.fail }, who)
   const batch = d1Client.batch
   resetCounts()
   try {
     d1Client.batch = async (statements) => {
       const result = await batch(statements)
-      if (d1Batches === 2) throw new Error("response dropped after commit")
+      if (d1Batches === 1) throw new Error("response dropped after commit")
       return result
     }
     await assert.rejects(send(batches[0]), /response dropped/)
@@ -388,14 +392,15 @@ test("CSV retries keep every occurrence across requests and only one activity pe
   }
   sqlite.exec(`UPDATE "transaction" SET hidden = 1, note = 'private', excluded = 1, category_locked = 1, category_id = 'cat-work'
     WHERE account_id = 'csv' AND description = 'Coffee'`)
-  assert.deepEqual(await send(batches[0]), { added: 3000, skipped: 2000 })
-  assert.deepEqual(await send(batches[1]), { added: 1, skipped: 0 })
+  assert.deepEqual(await send(batches[0]), { added: 0, skipped: 500 })
+  for (const chunk of batches.slice(1)) assert.deepEqual(await send(chunk), { added: chunk.length, skipped: 0 })
   resetCounts()
   for (const chunk of csvBatches(parsed)) assert.deepEqual(await send(chunk), { added: 0, skipped: chunk.length })
-  assert.equal(d1Batches, 6)
+  assert.equal(d1Batches, 11)
+  assert.equal(batchedStatements, 42)
   const stats = sqlite.prepare(`SELECT count(*) n, count(distinct t.id) ids, sum(lower(description) = 'coffee') coffees,
     sum(hidden AND excluded AND category_locked AND note = 'private' AND category_id = 'cat-work') edits
     FROM "transaction" t JOIN transaction_activity a ON a.transaction_id = t.id
     WHERE t.account_id = 'csv' AND a.user_id = 'u1' AND json_extract(a.event, '$.subject') = t.id AND json_extract(a.event, '$.action') = 'imported'`).get()
-  assert.deepEqual({ ...stats }, { n: 5001, ids: 5001, coffees: 3, edits: 2 })
+  assert.deepEqual({ ...stats }, { n: 5001, ids: 5001, coffees: 3, edits: 1 })
 })

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { IMPORT_LIMIT } from "#shared/import"
+import { CSV_BATCH_SIZE, csvBatches } from "../utils/csv"
 import type { AccountSummary } from "#shared/api"
 
 // A bank's CSV export into an account, in three steps: pick the file, say which column is which (guessed from the
@@ -386,7 +386,7 @@ function back() {
         </div>
         <p v-if="bad.length" class="flex items-center gap-1.5 text-sm text-muted">
           <UIcon name="i-lucide-triangle-alert" class="size-4 shrink-0 text-warning" /> {{ $t('rowCanTBeReadAndWillBeSkippedCheck', { count: formatCount(bad.length) }, bad.length) }} </p>
-        <UProgress v-if="importing && good.length > IMPORT_LIMIT" :model-value="progress * 100" size="sm" :aria-label="$t('importProgress')" />
+        <UProgress v-if="importing && good.length > CSV_BATCH_SIZE" :model-value="progress * 100" size="sm" :aria-label="$t('importProgress')" />
         <p v-if="importError" class="text-sm text-error" role="alert">{{ importError }}</p>
       </div>
     </template>
