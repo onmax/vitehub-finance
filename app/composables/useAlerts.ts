@@ -1,6 +1,6 @@
 import type { AlertsResponse, ConnectionSummary } from "#shared/api"
 
-/** The caller's alerts, shared by the sidebar's badge and the Alerts page; mounting either fetches them again. */
+/** The page header or the alerts inbox loads the caller's alerts. The sidebar reads the same key. */
 export function useAlerts() {
   return useFetch<AlertsResponse | null>("/api/alerts", { key: "alerts", default: () => null })
 }

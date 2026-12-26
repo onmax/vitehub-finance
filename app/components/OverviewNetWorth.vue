@@ -1,13 +1,12 @@
 <script setup lang="ts">
-import type { Overview } from "#shared/api"
+import type { AccountSummary, Overview } from "#shared/api"
 
-const props = defineProps<{ overview: Overview }>()
+const props = defineProps<{ overview: Overview; accounts: AccountSummary[] }>()
 const { format } = useMoney()
 const points = computed(() => props.overview.netWorthSeries.map((point) => ({ date: point.date, value: point.valueMinor })))
 // Where the money is: each kind of account's share of net worth, or each account's when they're all one kind.
-const { data: accounts } = useAccounts()
 const parts = computed(() => {
-  const counted = accounts.value.filter((account) => account.includeInNetWorth && !account.archived)
+  const counted = props.accounts.filter((account) => account.includeInNetWorth && !account.archived)
   const totals = new Map<string, { label: string; value: number }>()
   const byGroup = new Set(counted.map((account) => ACCOUNT_KINDS[account.kind].group)).size > 1
   for (const account of counted) {

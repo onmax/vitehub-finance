@@ -14,8 +14,9 @@ function component(path) {
 const { default: Layout } = await component("../app/layouts/default.vue")
 const { default: Sidebar } = await component("../app/components/SidebarSyncStatus.vue")
 
-test("connection badges follow the existing status request without subscribing to the overview", async t => {
+test("sidebar badges follow existing status and alert data without starting requests", async t => {
   const data = vue.shallowRef(null)
+  const alerts = vue.shallowRef(null)
   const scope = vue.ref("household")
   const effects = vue.effectScope()
   t.after(() => effects.stop())
@@ -33,25 +34,30 @@ test("connection badges follow the existing status request without subscribing t
     useTimeoutFn: () => ({ start() {} }),
     useEventListener() {},
     useNuxtData: key => {
+      if (key === "alerts") return { data: alerts }
       assert.equal(key, "sync-status")
       return { data }
     },
     useScope: () => scope,
-    useAlerts: () => ({}),
     useAccounts: () => ({}),
     useDemoPerson: () => false,
     provideAccountMarks() {},
     defineShortcuts() {},
     connectPageOf: provider => provider === "bitcoin" ? "/connect/crypto" : "/connect/banks",
-    MAIN_PAGES: [],
+    MAIN_PAGES: [{ to: "/alerts" }],
     CONNECT_PAGES: [{ to: "/connect/banks" }, { to: "/connect/crypto" }],
     SECONDARY_PAGES: [],
   })
-  const { connect } = effects.run(() => {
+  const { connect, main } = effects.run(() => {
     const layout = Layout.setup({}, { expose() {} })
     Sidebar.setup({}, { expose() {} })
     return layout
   })
+  assert.equal(main.value[0].badge, undefined)
+  alerts.value = { open: 3, severity: "critical" }
+  assert.equal(main.value[0].badge.label, "3")
+  alerts.value = { open: 0 }
+  assert.equal(main.value[0].badge, undefined)
   const counts = () => connect.value.slice(1).map(item => item.badge?.label)
   assert.deepEqual(counts(), [undefined, undefined])
   data.value = { syncing: [{}], attention: [{ provider: "bitcoin" }, { provider: "bitcoin" }, { provider: "enable_banking" }] }
@@ -65,4 +71,34 @@ test("connection badges follow the existing status request without subscribing t
   assert.deepEqual(counts(), [undefined, "1"])
   data.value = null
   assert.deepEqual(counts(), [undefined, undefined])
+})
+
+test("the header loads alerts once outside the inbox and the balance breakdown uses the page's accounts", async t => {
+  const { default: Navbar } = await component("../app/components/PageNavbar.vue")
+  const { default: NetWorth } = await component("../app/components/OverviewNetWorth.vue")
+  const route = { path: "/" }
+  const alerts = vue.ref({ open: 2 })
+  const useAlerts = t.mock.fn(() => ({ data: alerts }))
+  Object.assign(globalThis, vue, {
+    useRoute: () => route,
+    useMe: () => ({}),
+    useScope: () => vue.ref("me"),
+    useAlerts,
+    useMoney: () => ({}),
+    useAccounts: () => assert.fail("the chart must not fetch accounts again"),
+    ACCOUNT_KINDS: { checking: { group: "cash" } },
+  })
+  const context = { expose() {} }
+  assert.equal(Navbar.setup({}, context).alerts, alerts)
+  route.path = "/alerts"
+  Navbar.setup({}, context)
+  assert.equal(useAlerts.mock.callCount(), 1)
+
+  const props = vue.shallowReactive({ accounts: [] })
+  const { parts } = NetWorth.setup(props, context)
+  assert.deepEqual(parts.value, [])
+  props.accounts = [{ id: "bank", name: "Bank", kind: "checking", includeInNetWorth: true, balanceBaseMinor: 1200 }]
+  assert.equal(parts.value[0].value, 1200)
+  props.accounts = []
+  assert.deepEqual(parts.value, [])
 })

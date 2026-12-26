@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { NavigationMenuItem } from "@nuxt/ui"
-import type { AccountSummary, SyncStatus } from "#shared/api"
+import type { AccountSummary, AlertsResponse, SyncStatus } from "#shared/api"
 
 // The signed-in shell: shadcn's sidebar (whose money it shows, main pages, what's syncing, Household and Settings, the
 // account menu) on Nuxt UI's dashboard, collapsible to icons and resizable on desktop, a drawer on phones. ⌘K opens AppSearch; `g` then
@@ -12,7 +12,7 @@ const isActive = (to: string) => (to === "/" ? route.path === "/" : route.path =
 const { data: syncStatus } = useNuxtData<SyncStatus | null>("sync-status")
 const attention = (to: string) => syncStatus.value?.attention.filter((connection) => connectPageOf(connection.provider) === to).length ?? 0
 // Open alerts badge their page, in the color of the most urgent one.
-const { data: alerts } = useAlerts()
+const { data: alerts } = useNuxtData<AlertsResponse | null>("alerts")
 const ALERT_COLOR = { critical: "error", warning: "warning", info: "neutral" } as const
 
 // The public demo's banner sits above the whole shell, which starts below it.
