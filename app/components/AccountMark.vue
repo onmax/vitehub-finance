@@ -1,8 +1,7 @@
 <script setup lang="ts">
 // The bank, exchange, or wallet behind an account, small, for rows that name the account. Nothing while accounts load.
 const props = withDefaults(defineProps<{ accountId: string; size?: "xs" | "sm" }>(), { size: "sm" })
-const { data: accounts } = useAccounts()
-const account = computed(() => accounts.value.find((item) => item.id === props.accountId))
+const account = useAccountMark(() => props.accountId)
 </script>
 
 <template>
