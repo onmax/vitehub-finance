@@ -1,7 +1,19 @@
+import { computed, inject, provide, type InjectionKey } from "vue"
 import type { Category } from "#shared/api"
+
+const categoryList: InjectionKey<ReturnType<typeof fetchCategories>> = Symbol("categories")
 
 /** The household's categories, fetched once, with lookups by id. */
 export function useCategories() {
+  // Editable rows can reuse their table's request, sorted choices and index until the table unmounts.
+  const inherited = inject(categoryList, null)
+  if (inherited) return inherited
+  const list = fetchCategories()
+  provide(categoryList, list)
+  return list
+}
+
+function fetchCategories() {
   const request = useFetch<Category[]>("/api/categories", {
     key: "categories",
     default: () => [],
