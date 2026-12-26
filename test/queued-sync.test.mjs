@@ -36,7 +36,19 @@ const world = (globalThis.__QUEUED_SYNC__ = {
 const mocks = {
   "../../utils/identity": "export const requireMember = () => ({userId:'u1',householdId:'hh'})",
 
-  "vite-hub/database": "const w = globalThis.__QUEUED_SYNC__; export const db = w.db; export const defineDatabase = (x) => x; export const useLeases = () => ({ acquire: async () => w.leased ? [null, null] : [null, { release: async () => {} }] })",
+  "vite-hub/database": `
+    const w = globalThis.__QUEUED_SYNC__
+    export const db = w.db
+    export const defineDatabase = (x) => x
+    export const useLeases = () => ({
+      acquire: async (_, { owner }) => {
+        if (w.leased) return [null, null]
+        w.leased = { owner }
+        return [null, { release: async () => { w.leased = false } }]
+      },
+      get: async () => [null, w.leased || null],
+    })
+  `,
   "vite-hub/queue": "const w = globalThis.__QUEUED_SYNC__; export const sendQueue = async (_, message) => w.sendError ? [w.sendError] : (w.messages.push(message), [null])",
   "vite-hub/kv": "export const kv = {}",
   "vite-hub/cache": "export const defineCachedFunction = () => async (base) => ({ at: Date.now(), rates: { [base]: 1 } })",
@@ -89,6 +101,49 @@ test("a sync shows as running while it waits in the Queue, and finishes that sam
   assert.ok(sqlite.prepare("SELECT created_at FROM sync_run").get().created_at > 0, "the run starts when the sync does")
 })
 
+test("ten deliveries of one manual sync call the bank once, and another click syncs again", async () => {
+  let calls = 0
+  world.bank = async () => { calls++; return { accounts: [] } }
+  await dispatchSync("c1", "manual")
+  const [message] = world.messages
+  for (let i = 0; i < 10; i++) await deliver(message)
+  assert.deepEqual({ calls, runs: runs().length }, { calls: 1, runs: 1 })
+  await dispatchSync("c1", "manual")
+  await deliver(world.messages[1])
+  assert.equal(calls, 2)
+})
+
+test("a duplicate leaves the active manual run visible while another click is discarded", async () => {
+  const started = Promise.withResolvers()
+  const bank = Promise.withResolvers()
+  world.bank = () => {
+    started.resolve()
+    return bank.promise
+  }
+  await dispatchSync("c1", "manual")
+  const [message] = world.messages
+  const first = deliver()
+  await started.promise
+  await deliver(message)
+  await dispatchSync("c1", "manual")
+  await deliver()
+  const active = runs()
+  bank.resolve({ accounts: [] })
+  await first
+  assert.deepEqual({ active, finished: runs() }, {
+    active: [{ id: message.runId, status: "running" }],
+    finished: [{ id: message.runId, status: "succeeded" }],
+  })
+})
+
+test("a manual delivery resumes a stalled run once its lease expires", async () => {
+  await dispatchSync("c1", "manual")
+  const [message] = world.messages
+  sqlite.exec("UPDATE sync_run SET created_at = 0")
+  await deliver()
+  assert.deepEqual(runs(), [{ id: message.runId, status: "succeeded" }])
+})
+
 test("a message the Queue refuses leaves nothing syncing", async () => {
   world.sendError = new Error("Queue unavailable")
   await assert.rejects(dispatchSync("c1", "manual"), /Queue unavailable/)
@@ -97,12 +152,15 @@ test("a message the Queue refuses leaves nothing syncing", async () => {
 
 test("a queued sync with nothing to do leaves nothing syncing", async () => {
   await dispatchSync("c1", "manual")
-  world.leased = true
+  world.leased = { owner: "another-click" }
   await deliver()
   assert.deepEqual(runs(), [])
 
+  world.leased = false
+  await dispatchSync("c1", "manual")
   await dispatchSync("c1", "link")
   sqlite.exec("UPDATE connection SET status = 'revoked'")
+  await deliver()
   await deliver()
   assert.deepEqual(runs(), [])
 })
@@ -114,8 +172,10 @@ test("a retry after a failure is a new run; a message sent before this version s
   await assert.rejects(deliver(message))
   world.bank = async () => ({ accounts: [] })
   await deliver(message)
+  await deliver(message)
+  await deliver({ connectionId: "c1", trigger: "manual" })
   await deliver({ connectionId: "c1", trigger: "schedule" })
-  assert.deepEqual(runs().map((run) => run.status), ["failed", "succeeded", "succeeded"])
+  assert.deepEqual(runs().map((run) => run.status), ["failed", "succeeded", "succeeded", "succeeded"])
 })
 
 const poll = (scope = "household") => status({ url: new URL(`https://example.test/api/sync/status?scope=${scope}`) })
