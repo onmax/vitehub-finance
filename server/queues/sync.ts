@@ -1,5 +1,5 @@
 import { defineQueue } from "vite-hub/queue"
-import { syncConnection, type SyncTrigger } from "../utils/sync"
+import { syncConnection, SyncLeaseBusy, type SyncTrigger } from "../utils/sync"
 
 /** One connection's sync (Cloudflare builds only; elsewhere server/dispatch/inline.ts calls the sync directly). */
 export default defineQueue<{ connectionId: string; trigger: SyncTrigger; runId?: string }>({
@@ -8,5 +8,5 @@ export default defineQueue<{ connectionId: string; trigger: SyncTrigger; runId?:
   },
   concurrency: 3,
   // A bank that's down now is often up in a few minutes; the sync run records the failure either way.
-  onError: () => ({ retry: { delay: "5m" } }),
+  onError: (error) => ({ retry: { delay: error instanceof SyncLeaseBusy ? error.delay : "5m" } }),
 })

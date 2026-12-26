@@ -316,7 +316,9 @@ export async function syncConnection(connectionId: string, trigger: SyncTrigger,
         // Only a different click has a waiting row to discard. The holder is still writing its own.
         const [error, holder] = await useLeases().get(syncLeaseKey(connectionId))
         if (error) throw error
-        if (holder?.owner !== queuedRunId) await dropQueuedRun(queuedRunId)
+        // A crashed Worker leaves its lease behind. Acknowledging here would lose its only retry.
+        if (!holder || holder.owner === queuedRunId) throw new SyncLeaseBusy()
+        await dropQueuedRun(queuedRunId)
       }
       return { added: 0, error: null }
     }
@@ -333,32 +335,57 @@ export async function syncConnection(connectionId: string, trigger: SyncTrigger,
 // Long enough for a wallet's whole history; a sync that dies without releasing holds the connection this long.
 const SYNC_LEASE_TTL = 10 * 60
 
+export class SyncLeaseBusy extends Error {
+  readonly delay = `${SYNC_LEASE_TTL}s` as const
+
+  constructor() {
+    super("The previous delivery still holds the sync lease.")
+  }
+}
+
 /** The lease a manual sync of the connection holds. `useLeases().get()` on it tells whether one runs now. */
 export const syncLeaseKey = (connectionId: string) => `sync:${connectionId}`
 
-/** A sync that turns out to have nothing to do leaves no run behind, so nothing shows as syncing. */
-async function dropQueuedRun(id: string | undefined) {
-  if (id) await db.delete(syncRun).where(and(eq(syncRun.id, id), eq(syncRun.status, "running")))
+/** The Queue keeps the original id across retries. A failed attempt stays in history. */
+async function currentAttempt(id: string) {
+  while (true) {
+    const [run] = await db.select({ status: syncRun.status }).from(syncRun).where(eq(syncRun.id, id))
+    if (run?.status !== "failed") return { id, status: run?.status }
+    id += ":retry"
+  }
 }
 
-/** Starts the run the dispatch saved, or a new one: inline syncs have none, and a retry keeps the failed one it follows. */
-async function startRun(connectionId: string, trigger: SyncTrigger, queuedId: string | undefined) {
-  while (queuedId) {
-    const [queued] = await db
-      .update(syncRun)
-      .set({ startedAt: new Date() })
-      .where(and(eq(syncRun.id, queuedId), eq(syncRun.status, "running")))
-      .returning({ id: syncRun.id })
-    if (queued) return queued.id
-    if (trigger !== "manual") break
+/** A sync that turns out to have nothing to do leaves no unfinished run behind. */
+async function dropQueuedRun(queuedId: string | undefined) {
+  if (!queuedId) return
+  const { id, status } = await currentAttempt(queuedId)
+  if (status === "running") await db.delete(syncRun).where(and(eq(syncRun.id, id), eq(syncRun.status, "running")))
+}
 
-    // The manual lease serializes deliveries. Follow failed attempts so a successful retry also ends the message.
-    const [run] = await db.select({ status: syncRun.status }).from(syncRun).where(eq(syncRun.id, queuedId))
-    if (run?.status === "succeeded") return null
-    if (!run) break
-    queuedId += ":retry"
+async function resumeRun(id: string) {
+  const [run] = await db
+    .update(syncRun)
+    .set({ startedAt: new Date() })
+    .where(and(eq(syncRun.id, id), eq(syncRun.status, "running")))
+    .returning({ id: syncRun.id })
+  return run?.id ?? null
+}
+
+/** Starts the run the dispatch saved, or a new one for inline syncs and retries. */
+async function startRun(connectionId: string, trigger: SyncTrigger, queuedId: string | undefined) {
+  let retryId: string | undefined
+  if (queuedId) {
+    const resumed = await resumeRun(queuedId)
+    if (resumed) return resumed
+    if (trigger === "manual") {
+      const attempt = await currentAttempt(queuedId)
+      // Dispatch always persists the first attempt. Its absence means another delivery discarded this click.
+      if (attempt.id === queuedId || attempt.status === "succeeded") return null
+      if (attempt.status === "running") return resumeRun(attempt.id)
+      retryId = attempt.id
+    }
   }
-  const id = trigger === "manual" && queuedId ? queuedId : crypto.randomUUID()
+  const id = retryId ?? crypto.randomUUID()
   await db.insert(syncRun).values({ id, connectionId, trigger, status: "running" })
   return id
 }
@@ -375,7 +402,7 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
 
   const runId = await startRun(connectionId, trigger, queuedRunId)
   if (!runId) {
-    log.set({ sync: { skipped: "succeeded" } })
+    log.set({ sync: { skipped: "duplicate" } })
     return { added: 0, error: null }
   }
   const started = Date.now()
