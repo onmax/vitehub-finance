@@ -25,6 +25,7 @@ const statement = (sql, bound = []) => ({
   all: async () => ({ results: sqlite.prepare(sql).all(...bound), success: true, meta: {} }),
   run: async () => {
     sqlite.prepare(sql).run(...bound)
+    if (sql.startsWith('update "financial_account"')) await world.afterAccount?.()
     if (sql.startsWith('insert into "balance_snapshot"')) await world.afterSnapshot?.()
     return { results: [], success: true, meta: {} }
   },
@@ -243,6 +244,36 @@ for (const outcome of ["success", "failure"]) {
     assert.deepEqual(retry, ["ack"])
     assert.equal(sqlite.prepare("SELECT balance_minor FROM financial_account WHERE connection_id = 'c1'").get().balance_minor, 200)
     assert.deepEqual({ status, runs: runs(), late }, { status: "active", runs: [{ id: message.runId, status: "succeeded" }], late: [900] })
+  })
+}
+
+for (const pause of ["afterAccount", "afterSnapshot"]) {
+  test(`lease loss ${pause} preserves both accounts and their latest snapshots`, async () => {
+    const accounts = (amount) => ["a", "b"].map((externalId, index) => ({
+      externalId, name: externalId, kind: "checking", currency: "EUR", balanceMinor: amount + index,
+    }))
+    world.bank = async () => ({ accounts: accounts(10) })
+    await dispatchSync("c1", "manual")
+    await deliver()
+    world.bank = async () => ({ accounts: accounts(100) })
+    await dispatchSync("c1", "manual")
+    const [message] = world.messages
+    let retry
+    world[pause] = async () => {
+      world[pause] = undefined
+      sqlite.exec("DROP TABLE vitehub_leases")
+      world.bank = async () => ({ accounts: accounts(200) })
+      retry = await deliveryAction(message, 2)
+    }
+    const late = await deliveryAction(message, 1)
+    assert.deepEqual(retry, ["ack"])
+    assert.deepEqual(late, [900])
+    const balances = sqlite.prepare(`
+      SELECT a.balance_minor, s.balance_minor FROM financial_account a
+      JOIN balance_snapshot s ON s.account_id = a.id WHERE a.connection_id = 'c1' ORDER BY a.external_id
+    `)
+    balances.setReturnArrays(true)
+    assert.deepEqual(balances.all(), [[200, 200], [201, 201]])
   })
 }
 

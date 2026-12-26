@@ -191,7 +191,7 @@ interface Context {
 }
 
 /** One provider account into the database: the account row, its holdings, balance, snapshot, and new transactions. */
-async function applyAccount(context: Context, remote: ProviderAccount) {
+async function applyAccount(context: Context, remote: ProviderAccount, checkLease: () => Promise<void>) {
   const { row, household } = context
   const hasHoldings = remote.holdings !== undefined
   const holdings = hasHoldings ? await valueHoldings(remote.holdings!, household.currency) : []
@@ -200,6 +200,8 @@ async function applyAccount(context: Context, remote: ProviderAccount) {
   const balance = hasHoldings ? holdings.reduce((sum, entry) => sum + entry.valueMinor, 0) : remote.balanceMinor
   const now = new Date()
 
+  // A retry can take over while pricing holdings or writing the previous account.
+  await checkLease()
   let account = context.existing.get(remote.externalId)
   if (!account) {
     const [created] = await db
@@ -236,8 +238,12 @@ async function applyAccount(context: Context, remote: ProviderAccount) {
       })
       .where(eq(financialAccount.id, account.id))
   }
-  if (hasHoldings) await replaceHoldings(account.id, holdings)
-  if (hasHoldings && remote.staking) await saveStaking(account.id, remote.staking)
+  await checkLease()
+  if (hasHoldings) {
+    await replaceHoldings(account.id, holdings)
+    if (remote.staking) await saveStaking(account.id, remote.staking)
+    await checkLease()
+  }
   await recordSnapshot(account.id, balance ?? account.balanceMinor)
   // A broker's own daily values fill the chart's past; only days without a snapshot, so it runs every time.
   if (hasHoldings && remote.dailyValues?.length) await backfillDailyValues(account.id, currency, remote.dailyValues)
@@ -472,7 +478,6 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
           .map((entry) => entry.currency)
       : undefined
     const result = await provider(credentials, { since, initial, pendingPaymentIds, paymentCurrencies })
-    await checkLease()
     log.set({ sync: { runId, since, fetchMs: Date.now() - started, accounts: result.accounts.length } })
 
     const [settings] = await db.select().from(householdSettings).where(eq(householdSettings.householdId, row.householdId)).limit(1)
@@ -500,12 +505,13 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
         continue
       }
       try {
-        const outcome = await applyAccount(context, remote)
+        const outcome = await applyAccount(context, remote, checkLease)
         added += outcome.added
         touched.push(outcome.accountId)
         if (!outcome.hasHoldings) backfill.push(outcome.accountId)
         if (outcome.history) histories.push({ accountId: outcome.accountId, history: outcome.history })
       } catch (error) {
+        if (error instanceof SyncLeaseBusy) throw error
         failed(remote, errorMessage(error), providerMessageCode(error), !(error instanceof ProviderError))
       }
     }
