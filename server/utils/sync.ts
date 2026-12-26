@@ -32,9 +32,40 @@ const dayString = (time: number) => new Date(time).toISOString().slice(0, 10)
 const TRANSACTION_CHUNK = 4
 // Group multiple 4-row inserts into one D1 batch round-trip while keeping per-batch memory bounded.
 const INSERT_BATCH_ROWS = TRANSACTION_CHUNK * 20
+const LOOKUP_ROWS = 1000
 
 export async function householdRules(householdId: string): Promise<Rule[]> {
   return db.select({ match: rule.match, categoryId: rule.categoryId, exclude: rule.exclude }).from(rule).where(eq(rule.householdId, householdId))
+}
+
+const settlementStatus = (payment: ProviderTransaction["payment"]): "pending" | "booked" => payment?.status === "pending" ? "pending" : "booked"
+
+// Probe the account's unique index in chunks. Return only positions, so an unchanged history
+// sends no rows back and never needs rules, generated ids, or writes.
+async function changedTransactions<T extends ProviderTransaction & { dedupeKey: string }>(accountId: string, rows: T[]) {
+  const changed: T[] = []
+  for (let start = 0; start < rows.length; start += LOOKUP_ROWS) {
+    const chunk = rows.slice(start, start + LOOKUP_ROWS)
+    const keys = chunk.map(({ dedupeKey, payment }) => ({
+      dedupeKey,
+      payment: JSON.stringify(payment),
+      status: payment && settlementStatus(payment),
+    }))
+    const missing = await db
+      .select({ position: sql<number>`incoming.key` })
+      .from(sql`json_each(${JSON.stringify(keys)}) incoming`)
+      .where(sql`not exists (
+        select 1 from ${transaction}
+        where ${transaction.accountId} = ${accountId}
+          and ${transaction.dedupeKey} = json_extract(incoming.value, '$.dedupeKey')
+          and (json_extract(incoming.value, '$.payment') is null or (
+            ${transaction.payment} = json_extract(incoming.value, '$.payment')
+            and ${transaction.status} = json_extract(incoming.value, '$.status')
+          ))
+      )`)
+    for (const { position } of missing) changed.push(chunk[position]!)
+  }
+  return changed
 }
 
 /**
@@ -54,9 +85,10 @@ export async function insertTransactions(
   const keyed = valid.map((row, index) => ({ ...row, dedupeKey: row.dedupeKey ?? computed[index]! }))
   // The same key twice in one batch (a bank repeating an id) would abort the whole insert otherwise.
   const unique = [...new Map(keyed.map((row) => [row.dedupeKey, row] as const)).values()]
+  const pending = writer ? unique : await changedTransactions(account.id, unique)
   let added = 0
-  for (let batchStart = 0; batchStart < unique.length; batchStart += INSERT_BATCH_ROWS) {
-    const batchRows = unique.slice(batchStart, batchStart + INSERT_BATCH_ROWS)
+  for (let batchStart = 0; batchStart < pending.length; batchStart += INSERT_BATCH_ROWS) {
+    const batchRows = pending.slice(batchStart, batchStart + INSERT_BATCH_ROWS)
     const statements = []
     const insertResultIndices: number[] = []
     for (let index = 0; index < batchRows.length; index += TRANSACTION_CHUNK) {
@@ -73,7 +105,7 @@ export async function insertTransactions(
           date: row.date,
           amountMinor: row.amountMinor,
           payment: row.payment,
-          status: row.payment?.status === "pending" ? ("pending" as const) : ("booked" as const),
+          status: settlementStatus(row.payment),
           currency: row.currency,
           description: row.description.slice(0, 500),
           counterparty: row.counterparty || undefined,
@@ -120,7 +152,7 @@ export async function insertTransactions(
           .update(transaction)
           .set({
             payment: row.payment,
-            status: row.payment!.status === "pending" ? "pending" : "booked",
+            status: settlementStatus(row.payment),
           })
           .where(and(eq(transaction.accountId, account.id), eq(transaction.dedupeKey, row.dedupeKey))),
       )
