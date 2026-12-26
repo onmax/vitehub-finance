@@ -13,7 +13,7 @@ const aliases = registerHooks({
     return next(specifier, context)
   },
 })
-const { formatCoins, formatCount, formatDate, formatDateTime, formatDay, formatMonth, formatPercent, formatQuantity } = await import("../app/utils/format.ts")
+const { formatCoins, formatCount, formatDate, formatDateTime, formatDay, formatMonth, formatPercent, formatQuantity, timeAgo } = await import("../app/utils/format.ts")
 aliases.deregister()
 
 test("changing language updates grouping, exact coin fractions and month names", () => {
@@ -53,6 +53,30 @@ test("holding quantities and shares keep their precision, signs and locale acros
     assert.equal(created - start, 4)
   }
   for (const value of [null, Infinity, NaN]) assert.equal(formatPercent(value), null)
+})
+
+test("sync labels share a formatter until the language changes", t => {
+  const RelativeTimeFormat = Intl.RelativeTimeFormat
+  let created = 0
+  t.mock.method(Intl, "RelativeTimeFormat", function (...args) {
+    created++
+    return new RelativeTimeFormat(...args)
+  })
+  t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 0, 15, 12) })
+  for (const language of [...Object.keys(FORMAT_LOCALES), "en"]) {
+    activeLocale.value = language
+    const expected = new RelativeTimeFormat(FORMAT_LOCALES[language], { numeric: "auto" })
+    const start = created
+    assert.equal(timeAgo(null), "never")
+    assert.equal(timeAgo(new Date()), "justNow")
+    const old = new Date(Date.now() - 7 * 86_400_000)
+    assert.equal(timeAgo(old), formatDate(old))
+    assert.equal(created, start)
+    assert.equal(timeAgo(new Date(Date.now() - 60_000)), expected.format(-1, "minute"))
+    assert.equal(timeAgo(new Date(Date.now() - 7_200_000).toISOString()), expected.format(-2, "hour"))
+    assert.equal(timeAgo(new Date(Date.now() - 86_400_000)), expected.format(-1, "day"))
+    assert.equal(created, start + 1)
+  }
 })
 
 test("warm formatters follow the local zone across midnight and both DST transitions", t => {
