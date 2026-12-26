@@ -25,7 +25,7 @@ useEventListener(document, "visibilitychange", () => document.visibilityState ==
 watch(
   () => syncing.value.length,
   (now, before) => {
-    if (before && !now) void refreshStems("overview", "accounts", "transactions", "flow", "budgets", "alerts", "forecast", "recurring", "connections", "goals")
+    if (before && !now) void refreshStems("overview", "accounts", "account", "transactions", "flow", "budgets", "alerts", "forecast", "recurring", "connections", "goals")
   },
 )
 

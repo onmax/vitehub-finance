@@ -19,7 +19,7 @@ export function useReconnect() {
       }
       await $fetch(`/api/connections/${connection.id}/sync`, { method: "POST" })
       notify.success(translate('synced2'), connection.name)
-      await refreshStems("overview", "accounts", "connections", "alerts")
+      await refreshStems("overview", "accounts", "connections", "alerts", "sync-status")
     } catch (error) {
       notify.error(error, connection.provider === "enable_banking" ? translate('couldnTReconnect', { value1: connection.name }) : translate('couldnTSync', { value1: connection.name }))
     } finally {

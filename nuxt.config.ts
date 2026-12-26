@@ -349,8 +349,9 @@ export default defineNuxtConfig({
         observability: { enabled: true, head_sampling_rate: 1, logs: { enabled: true, invocation_logs: false } },
         placement: { mode: "smart" },
         // The sync Queue (server/queues/sync.ts): ViteHub generates its producer and consumer as the package name plus
-        // queue--<hex of "sync">, binding QUEUE_73796E63. This only tunes the consumer: five syncs per batch.
-        ...(queue ? { queues: { consumers: [{ queue: "vitehub-finance-queue--73796e63", max_batch_size: 5, max_retries: 3 }] } } : {}),
+        // queue--<hex of "sync">, binding QUEUE_73796E63. This only tunes the consumer: up to five syncs per
+        // batch, and none waits for a batch to fill (Cloudflare holds one for 5 s by default).
+        ...(queue ? { queues: { consumers: [{ queue: "vitehub-finance-queue--73796e63", max_batch_size: 5, max_batch_timeout: 0, max_retries: 3 }] } } : {}),
         ...(target.domain ? { routes: [{ pattern: target.domain, custom_domain: true }], workers_dev: false } : {}),
       },
     },
