@@ -274,3 +274,58 @@ test("saved plans are read together, without those that name a hidden account or
   assert.deepEqual(plans.map((row) => row.id).sort(), Array.from({ length: 10 }, (_, i) => `shared-${i}`))
   assert.equal(d1Calls, 3)
 })
+
+test("repeat sync skips unchanged rows across chunks, scopes keys to the account and retries a dropped lookup", async () => {
+  addAccount("repeat")
+  const account = { id: "repeat", householdId: "hh" }
+  const bank = { date: "2026-02-01", amountMinor: -320, description: "Coffee", currency: "EUR" }
+  const rows = Array.from({ length: 2000 }, (_, i) => ({ ...bank, externalId: `bank-${i}` }))
+  rows.push(bank, bank)
+  assert.equal(await insertTransactions(account, rows, []), 2002)
+  resetCounts()
+  assert.equal(await insertTransactions(account, rows, []), 0)
+  assert.equal(d1Calls, 3)
+  assert.equal(d1Batches, 0)
+  assert.equal(await insertTransactions({ id: "acc-1", householdId: "hh" }, [rows[0]], []), 1)
+
+  const next = [{ ...bank, externalId: "new" }, ...rows]
+  resetCounts()
+  const prepare = d1Client.prepare
+  try {
+    d1Client.prepare = (query) => {
+      if (d1Calls === 1) throw new Error("disconnected")
+      return prepare(query)
+    }
+    await assert.rejects(insertTransactions(account, next, []), (error) => error.cause?.message === "disconnected")
+  } finally {
+    d1Client.prepare = prepare
+  }
+  assert.equal(d1Batches, 0)
+  assert.equal(await insertTransactions(account, next, [{ match: "coffee", categoryId: "cat-food" }]), 1)
+  assert.equal(sqlite.prepare(`SELECT category_id FROM "transaction" WHERE external_id = 'new'`).get().category_id, "cat-food")
+})
+
+test("Stripe refreshes only changed settlement data and preserves private edits", async () => {
+  addAccount("stripe")
+  const account = { id: "stripe", householdId: "hh" }
+  const row = {
+    externalId: "txn_123", dedupeKey: "stripe:txn_123", date: "2026-02-01", amountMinor: 970, description: "Stripe charge", currency: "EUR",
+    payment: { grossMinor: 1000, feeMinor: 30, netMinor: 970, status: "pending", availableOn: "2026-02-03T00:00:00.000Z", type: "charge", reportingCategory: "charge", sourceId: null },
+  }
+  assert.equal(await insertTransactions(account, [row], []), 1)
+  sqlite.exec(`UPDATE "transaction" SET hidden = 1, excluded = 1, note = 'mine', category_locked = 1, category_id = 'cat-work' WHERE account_id = 'stripe'`)
+  resetCounts()
+  assert.equal(await insertTransactions(account, [row], []), 0)
+  assert.equal(d1Batches, 0)
+  const settled = { ...row, payment: { ...row.payment, status: "available" } }
+  assert.equal(await insertTransactions(account, [row, settled], []), 0)
+  settled.payment.sourceId = "ch_123"
+  assert.equal(await insertTransactions(account, [settled], []), 0)
+  const stored = sqlite.prepare(`SELECT payment, status, hidden, excluded, note, category_locked, category_id FROM "transaction" WHERE account_id = 'stripe'`).get()
+  assert.deepEqual({ ...stored, payment: JSON.parse(stored.payment) }, {
+    payment: settled.payment, status: "booked", hidden: 1, excluded: 1, note: "mine", category_locked: 1, category_id: "cat-work",
+  })
+  resetCounts()
+  assert.equal(await insertTransactions(account, [settled], []), 0)
+  assert.equal(d1Batches, 0)
+})
