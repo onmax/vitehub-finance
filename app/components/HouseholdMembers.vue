@@ -27,7 +27,7 @@ async function remove(person: Person) {
   try {
     await $fetch(`/api/household/members/${person.userId}`, { method: "DELETE" })
     await refresh()
-    await refreshStems("accounts", "overview", "transactions", "connections")
+    await refreshStems("sync-status", "accounts", "overview", "transactions", "connections")
     notify.success(translate('removed', { value1: person.name }))
   } catch (error) {
     notify.error(error, translate('couldnTRemove', { value1: person.name }))
