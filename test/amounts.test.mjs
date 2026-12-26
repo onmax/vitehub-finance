@@ -5,6 +5,7 @@ import { formatMoney, parseAmount } from "../shared/money.ts"
 
 const aliases = registerHooks({
   resolve(specifier, context, next) {
+    if (specifier === "#shared/import") return next(new URL("../shared/import.ts", import.meta.url).href, context)
     if (specifier === "@vitehub-finance/banking") return next(new URL("../packages/banking/src/index.ts", import.meta.url).href, context)
     return next(specifier === "#shared/money" ? new URL("../shared/money.ts", import.meta.url).href : specifier, context)
   },

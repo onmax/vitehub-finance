@@ -1,5 +1,6 @@
 // Rows someone brings in by hand: a CSV the browser parsed, or a statement an agent read (the MCP add_transactions
 // tool). One path for both, so dedupe, rules, transfers, AI categories, and recurring detection behave the same.
+import { IMPORT_LIMIT } from "../../shared/import"
 import { eq } from "drizzle-orm"
 import type { RequestLogger } from "evlog"
 import * as v from "valibot"
@@ -19,10 +20,9 @@ const ImportRow = v.object({
   date: v.pipe(v.string(), v.trim(), v.check(isDate, "Dates must be YYYY-MM-DD.")),
   amount: v.pipe(v.number(), v.finite()),
   description: v.pipe(v.string(), v.trim(), v.minLength(1, "Every row needs a description."), v.maxLength(500)),
+  occurrence: v.optional(v.pipe(v.number(), v.integer(), v.minValue(0), v.maxValue(Number.MAX_SAFE_INTEGER - IMPORT_LIMIT))),
   counterparty: v.optional(v.nullable(v.pipe(v.string(), v.trim(), v.maxLength(200)))),
 })
-
-const IMPORT_LIMIT = 5000
 
 export const ImportRows = v.pipe(v.array(ImportRow), v.minLength(1, "No rows to import."), v.maxLength(IMPORT_LIMIT, "Import at most 5000 rows at once."))
 
@@ -36,7 +36,7 @@ export async function importRows(account: AccountRow, rows: Array<v.InferOutput<
   const mapped = rows.map((row) => {
     const amountMinor = decimalToMinor(row.amount, account.currency)
     if (amountMinor === null || !Number.isSafeInteger(amountMinor)) throw fail(400, "Couldn't read one of the amounts. Check the amount column and try again.")
-    return { date: row.date, amountMinor, currency: account.currency, description: row.description, counterparty: row.counterparty || null }
+    return { date: row.date, occurrence: row.occurrence, amountMinor, currency: account.currency, description: row.description, counterparty: row.counterparty || null }
   })
   const added = await insertTransactions(account, mapped, await householdRules(account.householdId), undefined, { who, agent })
   log.set({ import: { accountId: account.id, rows: rows.length, added } })
