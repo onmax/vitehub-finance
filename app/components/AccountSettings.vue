@@ -76,7 +76,6 @@ const parseQuantity = (input: string) => {
   const value = Number(input.trim().replace(/\s/g, "").replace(",", "."))
   return input.trim() && Number.isFinite(value) && value >= 0 ? value : null
 }
-const formatQuantity = (value: number) => new Intl.NumberFormat(currentFormatLocale(), { maximumSignificantDigits: 8 }).format(value)
 
 async function saveQuantity(symbol: string) {
   const quantity = parseQuantity(quantities[symbol] ?? "")

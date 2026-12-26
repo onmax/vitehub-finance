@@ -47,10 +47,9 @@ export function useConnectPage(page: ConnectPage) {
 export function useAccountAdders() {
   const notify = useNotify()
   const overlay = useOverlay()
-  const manualModal = overlay.create(AccountCreateModal, { destroyOnClose: true })
-  const importModal = overlay.create(CsvImportModal, { destroyOnClose: true })
 
   async function addManual() {
+    const manualModal = overlay.create(AccountCreateModal, { destroyOnClose: true })
     const account = await manualModal.open().result
     if (account) {
       notify.success(translate('added2', { value1: account.name }))
@@ -59,6 +58,7 @@ export function useAccountAdders() {
   }
 
   async function importCsv() {
+    const importModal = overlay.create(CsvImportModal, { destroyOnClose: true })
     const result = await importModal.open().result
     if (result) {
       notify.success(translate('transactionsImported', { value1: formatCount(result.added) }), result.skipped ? translate('wereAlreadyThere', { value1: formatCount(result.skipped) }) : undefined)

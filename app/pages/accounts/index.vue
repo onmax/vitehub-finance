@@ -11,10 +11,13 @@ const router = useRouter()
 const showArchived = ref(false)
 const { data: accounts, status, error, refresh } = useAccounts({ archived: showArchived })
 const overlay = useOverlay()
-const createModal = overlay.create(AccountCreateModal, { destroyOnClose: true })
-const importModal = overlay.create(CsvImportModal, { destroyOnClose: true })
+
+function importCsv() {
+  overlay.create(CsvImportModal, { destroyOnClose: true }).open()
+}
 
 async function addAccount() {
+  const createModal = overlay.create(AccountCreateModal, { destroyOnClose: true })
   const account = (await createModal.open().result) as AccountSummary | undefined
   if (account) await navigateTo(`/accounts/${account.id}`)
 }
@@ -49,7 +52,7 @@ const loading = computed(() => status.value === "pending" && accounts.value.leng
             icon="i-lucide-upload"
             :label="$t('importCsv')"
             class="hidden sm:inline-flex"
-            @click="importModal.open()"
+            @click="importCsv"
           />
           <UButton icon="i-lucide-plus" :label="$t('addAccount')" class="hidden sm:inline-flex" @click="addAccount" />
           <UTooltip :text="$t('addAccount')">

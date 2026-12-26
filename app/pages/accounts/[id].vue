@@ -68,8 +68,8 @@ const change = computed(() => {
 const formatAxis = (value: number) => format(Math.round(value), account.value?.currency, { compact: true })
 
 const overlay = useOverlay()
-const importModal = overlay.create(CsvImportModal, { destroyOnClose: true })
 async function importCsv() {
+  const importModal = overlay.create(CsvImportModal, { destroyOnClose: true })
   const result = await importModal.open({ accountId: id.value }).result
   if (result) await refresh()
 }
