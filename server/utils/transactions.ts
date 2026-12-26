@@ -675,7 +675,7 @@ export async function refundCandidates(who: Member, id: string) {
     lt(transaction.amountMinor, 0),
     lte(transaction.date, refund.row.date),
     eq(transaction.excluded, false),
-    inArray(transaction.categoryId, db.select({ id: category.id }).from(category).where(eq(category.kind, "expense"))),
+    inArray(transaction.categoryId, db.select({ id: category.id }).from(category).where(and(eq(category.householdId, who.householdId), eq(category.kind, "expense")))),
     isNull(transactionReview.splits),
   )).orderBy(desc(transaction.date)).limit(100)
   return rows.filter((row) => sameAudience(audienceOf(row), audienceOf(refund))).map((row) => toTransaction(row, who))

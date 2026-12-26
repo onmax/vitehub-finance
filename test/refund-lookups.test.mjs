@@ -82,7 +82,7 @@ const aliases = registerHooks({
   },
 })
 
-const { bulkUpdateTransactions, updateTransaction } = await import("../server/utils/transactions.ts")
+const { bulkUpdateTransactions, refundCandidates, updateTransaction } = await import("../server/utils/transactions.ts")
 aliases.deregister()
 
 const now = Date.now()
@@ -139,4 +139,17 @@ test("refund lookups read through the review index and the primary key, never th
   assert.deepEqual(scans(selects).map(({ sql }) => sql.slice(0, 60)), [])
   const plan = (sql) => sqlite.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...selects.find((entry) => entry.sql === sql).bound).map((row) => row.detail).join("\n")
   assert.match(plan(selects.find(({ sql }) => /from "transaction_review" where "transaction_review"."reimbursement_of"/.test(sql)).sql), /transaction_review_reimbursement_idx/)
+})
+
+test("refund candidates use only the household's expense categories and respect visibility", async () => {
+  account("partner", "hh", "u2", "household")
+  tx("partner-expense", "partner", "hh", -5000)
+  tx("partner-hidden", "partner", "hh", -5000, { hidden: 1 })
+  tx("wrong-category", "shared", "hh", -5000, { category: "cat-other" })
+  selects.length = 0
+  const candidates = await refundCandidates(u1, "flight-refund")
+  assert.deepEqual(candidates.map(row => row.id).sort(), ["flight", "hotel", "partner-expense", ...filler].sort())
+  const { sql, bound } = selects.at(-1)
+  const plan = sqlite.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...bound)
+  assert.ok(plan.some(row => row.detail.includes("category_household_idx")))
 })
