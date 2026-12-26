@@ -249,8 +249,9 @@ async function priceHistories(symbols: string[], currency: string) {
  */
 export async function valueCoinTransactions<T extends { symbol: string; quantity: number; date: string }>(rows: T[], currency: string) {
   const symbols = [...new Set(rows.map((row) => row.symbol.toUpperCase()))]
-  const today = await quotes(symbols, currency)
   const history = await priceHistories(symbols, currency)
+  const missing = symbols.filter((symbol) => !history.get(symbol))
+  const today = await quotes(missing, currency)
   const scale = 10 ** currencyDigits(currency)
   const valued: Array<Omit<T, "symbol" | "quantity"> & { amountMinor: number; currency: string }> = []
   for (const row of rows) {
@@ -282,6 +283,9 @@ export async function closingPrices(symbols: string[], currency: string) {
 /** The latest of the sorted days on or before `date`, or the first one when `date` is before them all. */
 function closest(days: string[], date: string) {
   let found = days[0]!
-  for (const day of days) if (day <= date) found = day
+  for (const day of days) {
+    if (day > date) break
+    found = day
+  }
   return found
 }
