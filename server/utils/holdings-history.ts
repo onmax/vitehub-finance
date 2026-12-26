@@ -26,8 +26,7 @@ export function quantityTimeline(holdings: Array<{ symbol: string; quantity: num
   const start = history.since ?? (earliest === null ? null : addDays(earliest, -1))
   if (start === null) return []
   const from = start > horizon ? start : horizon
-  const changed = new Map<string, CoinChange[]>()
-  for (const change of history.changes) changed.set(change.date, [...(changed.get(change.date) ?? []), change])
+  const changed = Map.groupBy(history.changes, (change) => change.date)
   const held = new Map<string, number>()
   for (const holding of holdings) held.set(holding.symbol.toUpperCase(), (held.get(holding.symbol.toUpperCase()) ?? 0) + holding.quantity)
   const days: Array<{ date: string; quantities: Record<string, number> }> = []
