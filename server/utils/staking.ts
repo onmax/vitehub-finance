@@ -1,19 +1,20 @@
 // A crypto account's staking: what the provider read (server/providers/crypto.ts), stored as it came, and the summary
 // the account page and agents read. Nothing here sets a balance: the holdings already count every staked coin, and
 // rewards sit inside them. Values in money are today's price for the coins, not what they were worth when they arrived.
-import { and, asc, eq, inArray, isNotNull } from "drizzle-orm"
+import { and, asc, eq, inArray, isNotNull, type SQL } from "drizzle-orm"
 import { db } from "vite-hub/database"
 import { formatUnits, summarizeStaking, type StakingEventKind, type StakingLedger } from "@vitehub-finance/crypto"
 import { currencyDigits, toMinor } from "#shared/money"
 import type { Overview, StakingView } from "#shared/api"
 import { stakingEvent, stakingPosition, transaction } from "../databases/default"
 import type { Converter } from "./accounts"
+import { guardedRows } from "./batch"
 import { chunks } from "./finance-lifecycle"
 import type { Member } from "./identity"
 import { quotes } from "./prices"
 
-// D1 binds at most 100 parameters per statement: an event binds 7.
-const EVENT_CHUNK = 14
+// D1 binds at most 100 parameters per statement: an event binds 7 and the delivery check binds 3.
+const EVENT_CHUNK = 13
 /** The newest events the account page lists; the totals count all of them. */
 const LISTED_EVENTS = 200
 
@@ -21,7 +22,7 @@ const LISTED_EVENTS = 200
  * Replaces an account's staking with a fresh, complete read. The ledger is summarized first, so two events with one id
  * (one source contradicting itself) fail before anything is written, and duplicates are written once.
  */
-export async function saveStaking(accountId: string, ledger: StakingLedger) {
+export async function saveStaking(accountId: string, ledger: StakingLedger, guard?: SQL) {
   const { events } = summarizeStaking(ledger)
   const { position } = ledger
   const row = {
@@ -40,12 +41,25 @@ export async function saveStaking(accountId: string, ledger: StakingLedger) {
     notes: JSON.stringify(ledger.notes),
   }
   const values = events.map((event) => ({ accountId, id: event.id, at: event.at, kind: event.kind, atoms: String(event.atoms), counterparty: event.counterparty, evidence: event.evidence }))
+  const positionKeys = [
+    "accountId", "chain", "symbol", "decimals", "validator", "validatorListed", "liquid", "active", "inactive",
+    "retired", "observedAt", "coverageFrom", "coverageTo", "notes",
+  ] as const
+  const insert = guard
+    ? db.insert(stakingPosition, ...positionKeys).select(guardedRows(stakingPosition, positionKeys, [{ accountId, ...row }], guard))
+    : db.insert(stakingPosition).values({ accountId, ...row })
+  const eventKeys = ["accountId", "id", "at", "kind", "atoms", "counterparty", "evidence"] as const
   const inserts = []
-  for (let index = 0; index < values.length; index += EVENT_CHUNK) inserts.push(db.insert(stakingEvent).values(values.slice(index, index + EVENT_CHUNK)))
+  for (let index = 0; index < values.length; index += EVENT_CHUNK) {
+    const chunk = values.slice(index, index + EVENT_CHUNK)
+    inserts.push(guard
+      ? db.insert(stakingEvent, ...eventKeys).select(guardedRows(stakingEvent, eventKeys, chunk, guard))
+      : db.insert(stakingEvent).values(chunk))
+  }
   // D1 runs a batch in one transaction, so a failed chunk rolls back the position update and event delete.
   await db.batch([
-    db.insert(stakingPosition).values({ accountId, ...row }).onConflictDoUpdate({ target: stakingPosition.accountId, set: row }),
-    db.delete(stakingEvent).where(eq(stakingEvent.accountId, accountId)),
+    insert.onConflictDoUpdate({ target: stakingPosition.accountId, set: row }),
+    db.delete(stakingEvent).where(and(eq(stakingEvent.accountId, accountId), guard)),
     ...inserts,
   ])
 }
