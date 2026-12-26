@@ -1,0 +1,1 @@
+CREATE INDEX `transaction_review_split_idx` ON `transaction_review` (`transaction_id`) WHERE "transaction_review"."splits" is not null;
