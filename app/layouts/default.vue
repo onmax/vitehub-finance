@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { NavigationMenuItem } from "@nuxt/ui"
-import type { AccountSummary } from "#shared/api"
+import type { AccountSummary, SyncStatus } from "#shared/api"
 
 // The signed-in shell: shadcn's sidebar (whose money it shows, main pages, what's syncing, Household and Settings, the
 // account menu) on Nuxt UI's dashboard, collapsible to icons and resizable on desktop, a drawer on phones. ⌘K opens AppSearch; `g` then
@@ -8,10 +8,9 @@ import type { AccountSummary } from "#shared/api"
 const route = useRoute()
 const open = ref(false)
 const isActive = (to: string) => (to === "/" ? route.path === "/" : route.path === to || route.path.startsWith(`${to}/`))
-// Connections that need someone (expired consent, failed sync) badge their connect page. The same request the overview
-// makes.
-const { data: overview } = useOverview()
-const attention = (to: string) => overview.value?.attention.filter((connection) => connectPageOf(connection.provider) === to).length ?? 0
+// SidebarSyncStatus already loads the same scoped warnings. Only the overview page needs the financial totals.
+const { data: syncStatus } = useNuxtData<SyncStatus | null>("sync-status")
+const attention = (to: string) => syncStatus.value?.attention.filter((connection) => connectPageOf(connection.provider) === to).length ?? 0
 // Open alerts badge their page, in the color of the most urgent one.
 const { data: alerts } = useAlerts()
 const ALERT_COLOR = { critical: "error", warning: "warning", info: "neutral" } as const
