@@ -5,9 +5,19 @@ export const CURRENCIES = ["EUR", "USD", "GBP", "CHF", "SEK", "NOK", "DKK", "PLN
 export type Currency = (typeof CURRENCIES)[number]
 export const isCurrency = (value: unknown): value is Currency => typeof value === "string" && (CURRENCIES as readonly string[]).includes(value)
 
+// Only cache Intl metadata. Providers can supply currencies beyond the household list.
+const CACHE_LIMIT = 64
+const digitsByCurrency = new Map<string, number>()
+const formatters = new Map<string, Intl.NumberFormat>()
+
 /** Digits after the decimal point for a currency: 0 for JPY, 2 for EUR. */
 export function currencyDigits(currency: string) {
-  return new Intl.NumberFormat("en", { style: "currency", currency }).resolvedOptions().maximumFractionDigits ?? 2
+  const cached = digitsByCurrency.get(currency)
+  if (cached !== undefined) return cached
+  const digits = new Intl.NumberFormat("en", { style: "currency", currency }).resolvedOptions().maximumFractionDigits ?? 2
+  if (digitsByCurrency.size >= CACHE_LIMIT) digitsByCurrency.clear()
+  digitsByCurrency.set(currency, digits)
+  return digits
 }
 
 export const toMinor = (amount: number, currency = "EUR") => Math.round(amount * 10 ** currencyDigits(currency))
@@ -58,14 +68,20 @@ export interface FormatMoneyOptions {
 
 export function formatMoney(minor: number, currency = "EUR", options: FormatMoneyOptions = {}) {
   const value = fromMinor(minor, currency)
-  const formatter = new Intl.NumberFormat(options.locale, {
-    style: "currency",
-    useGrouping: "always",
-    currency,
-    signDisplay: options.signed ? "exceptZero" : "auto",
-    maximumFractionDigits: options.compact ? 0 : undefined,
-    minimumFractionDigits: options.compact ? 0 : undefined,
-  })
+  const key = `${currency}:${!!options.signed}:${!!options.compact}:${JSON.stringify(options.locale)}`
+  let formatter = formatters.get(key)
+  if (!formatter) {
+    formatter = new Intl.NumberFormat(options.locale, {
+      style: "currency",
+      useGrouping: "always",
+      currency,
+      signDisplay: options.signed ? "exceptZero" : "auto",
+      maximumFractionDigits: options.compact ? 0 : undefined,
+      minimumFractionDigits: options.compact ? 0 : undefined,
+    })
+    if (formatters.size >= CACHE_LIMIT) formatters.clear()
+    formatters.set(key, formatter)
+  }
   // A true minus sign (U+2212) reads better next to figures than a hyphen.
   return formatter.format(value).replace("-", "−")
 }
