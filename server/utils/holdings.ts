@@ -26,7 +26,7 @@ export async function replaceHoldings(accountId: string, holdings: Array<Provide
   await db.batch([db.delete(holding).where(eq(holding.accountId, accountId)), ...inserts])
 }
 
-const priced = (holdings: Array<{ symbol: string; quantity: number }>, currency: string) =>
+const priced = <H extends { symbol: string; quantity: number }>(holdings: H[], currency: string) =>
   valueHoldings(
     holdings.filter((entry) => entry.quantity > 0).map((entry) => ({ ...entry, name: METALS[entry.symbol.toUpperCase()] ?? null })),
     currency,
@@ -58,23 +58,24 @@ export async function revalueManualHoldings() {
     .from(holding)
     .innerJoin(financialAccount, eq(financialAccount.id, holding.accountId))
     .where(isNull(financialAccount.connectionId))
-  const accounts = new Map<string, typeof rows>()
-  for (const row of rows) accounts.set(row.accountId, [...(accounts.get(row.accountId) ?? []), row])
-  // A provider outage leaves no quote in KV. Retry next run, once per currency and set of symbols.
-  // A failed multi-symbol request says nothing about which individual prices are unavailable.
-  const unpriced = new Set<string>()
+  const accounts = Map.groupBy(rows, (row) => row.accountId)
+  // Keep different symbol sets separate so one missing price only affects accounts that need it.
+  const groups = Map.groupBy(accounts.values(), (holdings) =>
+    JSON.stringify([holdings[0]!.currency, holdings.map((entry) => entry.symbol).sort()]),
+  )
   let revalued = 0
-  for (const [id, holdings] of accounts) {
+  for (const group of groups.values()) {
+    const holdings = group.flat()
     const currency = holdings[0]!.currency
-    const key = JSON.stringify([currency, holdings.map((entry) => entry.symbol).sort()])
-    if (unpriced.has(key)) continue
-    const today = await priced(holdings, currency)
-    if (today.some((entry) => entry.priceMinor === null)) {
-      unpriced.add(key)
-      continue
+    let today = await priced(holdings, currency)
+    // Give a dropped request one more chance only when another account would have asked again.
+    if (group.length > 1 && today.some((entry) => entry.priceMinor === null))
+      today = await priced(holdings, currency)
+    if (today.some((entry) => entry.priceMinor === null)) continue
+    for (const [id, entries] of Map.groupBy(today, (entry) => entry.accountId)) {
+      await saveManual(id, entries)
+      revalued++
     }
-    await saveManual(id, today)
-    revalued++
   }
   return revalued
 }
