@@ -35,12 +35,17 @@ export function visibleTransactions(who: Pick<Member, "userId" | "householdId">,
   return visibleIn(who, scope, eq(transaction.householdId, who.householdId))
 }
 
+/** Keep the household check but let SQLite seek by account instead of scanning the household without statistics. */
+export function visibleTransactionsByAccount(who: Pick<Member, "userId" | "householdId">, scope: Scope): SQL {
+  return visibleIn(who, scope, sql`+${transaction.householdId} = ${who.householdId}`)
+}
+
 /**
  * `visibleTransactions` for a lookup by id. The unary plus keeps SQLite on the primary key: without statistics it
  * prefers the household index and reads every row. Join accounts on `+transaction.accountId` for the same reason.
  */
 export function visibleTransactionsById(who: Pick<Member, "userId" | "householdId">, ids: string[] | SQLWrapper, scope: Scope = "household"): SQL {
-  return and(visibleIn(who, scope, sql`+${transaction.householdId} = ${who.householdId}`), inArray(transaction.id, ids))!
+  return and(visibleTransactionsByAccount(who, scope), inArray(transaction.id, ids))!
 }
 
 function visibleIn(who: Pick<Member, "userId" | "householdId">, scope: Scope, household: SQL): SQL {
