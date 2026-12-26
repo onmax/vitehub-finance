@@ -1,4 +1,4 @@
-import { inArray } from "drizzle-orm"
+import { inArray, sql } from "drizzle-orm"
 import { db } from "vite-hub/database"
 import {
   account as authAccount,
@@ -39,7 +39,14 @@ import { chunks, eraseAccounts, eraseBudgets, eraseTransactionReviews } from "./
 
 /** The households `userIds` belong to, split into theirs alone and the ones they share with someone else. */
 export async function householdsOf(userIds: string[]) {
-  const memberships = await db.select({ organizationId: member.organizationId, userId: member.userId }).from(member)
+  const households = db
+    .select({ id: member.organizationId })
+    .from(member)
+    .where(sql`${member.userId} in (select value from json_each(${JSON.stringify(userIds)}))`)
+  const memberships = await db
+    .select({ organizationId: member.organizationId, userId: member.userId })
+    .from(member)
+    .where(inArray(member.organizationId, households))
   return splitHouseholds(memberships, new Set(userIds))
 }
 

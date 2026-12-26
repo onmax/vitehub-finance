@@ -22,35 +22,7 @@ onMounted(async () => {
 
 const term = ref("")
 const query = computed(() => term.value.trim())
-const matches = ref<FundMatch[]>([])
-const searching = ref(false)
-const failed = ref(false)
-// Only the latest search answers: an older one arriving late would replace newer results.
-let latest = 0
-watchDebounced(
-  query,
-  async (q) => {
-    const search = ++latest
-    failed.value = false
-    if (q.length < 3) {
-      matches.value = []
-      return
-    }
-    searching.value = true
-    try {
-      const found = await $fetch<FundMatch[]>("/api/connect/funds", { query: { q } })
-      if (search === latest) matches.value = found
-    } catch {
-      if (search === latest) {
-        matches.value = []
-        failed.value = true
-      }
-    } finally {
-      if (search === latest) searching.value = false
-    }
-  },
-  { debounce: 350 },
-)
+const { matches, searching, failed } = useFundSearch(query)
 const symbolOf = (fund: FundMatch) => fund.isin ?? fund.id
 const items = computed(() =>
   (query.value.length < 3 ? [] : matches.value).map((fund) => ({

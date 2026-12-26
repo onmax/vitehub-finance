@@ -18,6 +18,7 @@ for (const entry of readdirSync(migrationsDir).sort()) {
   }
 }
 
+let lastRead
 let d1Calls = 0
 let d1Batches = 0
 const resetCounts = () => {
@@ -30,7 +31,14 @@ function statement(sqlStr, bound = []) {
     _sql: sqlStr,
     _bound: bound,
     bind: (...params) => statement(sqlStr, params),
-    raw: async () => { d1Calls++; const s = sqlite.prepare(sqlStr); s.setReturnArrays(true); return s.all(...bound) },
+    raw: async () => {
+      d1Calls++
+      const s = sqlite.prepare(sqlStr)
+      s.setReturnArrays(true)
+      const rows = s.all(...bound)
+      lastRead = { rows: rows.length, bindings: bound.length }
+      return rows
+    },
     all: async () => { d1Calls++; return { results: sqlite.prepare(sqlStr).all(...bound), success: true, meta: {} } },
     first: async () => { d1Calls++; return sqlite.prepare(sqlStr).get(...bound) ?? null },
     run: async () => { d1Calls++; sqlite.prepare(sqlStr).run(...bound); return { results: [], success: true, meta: {} } },
@@ -100,6 +108,7 @@ registerHooks({
 })
 
 const { createHousehold } = await import("../server/utils/household.ts")
+const { householdsOf } = await import("../server/utils/erase.ts")
 const { seedDemo } = await import("../server/demo/seed.ts")
 
 const count = (table) => sqlite.prepare(`SELECT count(*) AS n FROM "${table}"`).get().n
@@ -120,4 +129,35 @@ test("a second run replaces the demo household instead of adding to it", async (
   const before = Object.fromEntries(TABLES.map((table) => [table, count(table)]))
   await seedDemo()
   assert.deepEqual(Object.fromEntries(TABLES.map((table) => [table, count(table)])), before)
+})
+
+test("erasure reads all members of just the affected households and keeps shared households on reset", async () => {
+  await seedDemo()
+  const demo = sqlite.prepare("SELECT user_id FROM member").all().map(row => row.user_id)
+  const original = sqlite.prepare("SELECT id FROM organization").get().id
+  for (const id of ["partner", "unrelated"]) {
+    sqlite.prepare("INSERT INTO user (id, name, email, email_verified, created_at, updated_at) VALUES (?, ?, ?, 1, 0, 0)")
+      .run(id, id, `${id}@example.org`)
+    await createHousehold({ id, name: id })
+  }
+  const shared = sqlite.prepare("SELECT organization_id FROM member WHERE user_id = 'partner'").get().organization_id
+  sqlite.prepare("INSERT INTO member (id, organization_id, user_id, created_at) VALUES ('extra', ?, ?, 0)").run(shared, demo[0])
+
+  resetCounts()
+  assert.deepEqual(await householdsOf([]), { alone: [], shared: [] })
+  assert.equal(d1Calls, 1)
+  assert.equal(lastRead.rows, 0)
+
+  resetCounts()
+  const others = Array.from({ length: 101 }, (_, i) => `missing-${i}`)
+  assert.deepEqual(await householdsOf([demo[0], ...others, demo[1]]), { alone: [original], shared: [shared] })
+  assert.equal(d1Calls, 1)
+  assert.equal(lastRead.rows, 4)
+  assert.ok(lastRead.bindings <= 100)
+
+  await seedDemo()
+  assert.equal(sqlite.prepare("SELECT id FROM organization WHERE id = ?").get(original), undefined)
+  assert.equal(sqlite.prepare("SELECT id FROM organization WHERE id = ?").get(shared).id, shared)
+  assert.deepEqual(sqlite.prepare("SELECT user_id FROM member WHERE organization_id = ?").all(shared).map(row => row.user_id), ["partner"])
+  assert.equal(count("organization"), 3)
 })
