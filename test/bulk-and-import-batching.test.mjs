@@ -20,9 +20,11 @@ for (const entry of readdirSync(migrationsDir).sort()) {
 
 let d1Calls = 0
 let d1Batches = 0
+let batchedStatements = 0
 const resetCounts = () => {
   d1Calls = 0
   d1Batches = 0
+  batchedStatements = 0
 }
 
 function statement(sqlStr, bound = []) {
@@ -40,6 +42,7 @@ function statement(sqlStr, bound = []) {
 const d1Client = {
   prepare: (sqlStr) => statement(sqlStr),
   batch: async (stmts) => {
+    batchedStatements += stmts.length
     d1Batches++
     d1Calls++
     return stmts.map((st) => {
@@ -62,6 +65,7 @@ globalThis.__BULK_BATCH_MOCK__ = {
 }
 
 const mocks = {
+  "./ai-categorize": "export const categorizeWithAi = async () => null; export const SYNC_LIMIT = 400;",
   "vite-hub/database": "export const db = globalThis.__BULK_BATCH_MOCK__.db; export const defineDatabase = (x) => x; export const useLeases = () => ({ acquire: async () => ({ release: async () => {} }) });",
   "vite-hub/kv": "export const kv = globalThis.__BULK_BATCH_MOCK__.kv;",
   "vite-hub/cache": "export const defineCachedFunction = () => async (base) => ({ at: Date.now(), rates: { [base]: 1, EUR: 1 } });",
@@ -96,6 +100,9 @@ const { overview } = await import("../server/utils/overview.ts")
 const { stakingView, stakingOverview } = await import("../server/utils/staking.ts")
 const { remapReviewCategories } = await import("../server/utils/finance-lifecycle.ts")
 const { listForecastPlans } = await import("../server/utils/forecast-plans.ts")
+const { importRows, ImportRows } = await import("../server/utils/import.ts")
+const { csvBatches, mapCsvRows, suggestCsvMapping } = await import("../app/utils/csv.ts")
+const { parse } = await import("valibot")
 aliases.deregister()
 
 const now = Date.now()
@@ -164,8 +171,8 @@ test("insertTransactions batches inserts and processor settlement updates", asyn
   resetCounts()
   const added = await insertTransactions({ id: "acc-1", householdId: "hh" }, rows, [], undefined, { who })
   assert.equal(added, 120)
-  assert.equal(d1Batches, 2, "120 rows group into 2 D1 batches of 80+40 rows")
-  assert.equal(d1Calls, 2)
+  assert.equal(d1Batches, 1, "rows and their activity share a batch")
+  assert.equal(d1Calls, 1)
   const importedEvents = sqlite.prepare("SELECT count(*) AS n FROM transaction_activity WHERE json_extract(event, '$.action') = 'imported'").get().n
   assert.equal(importedEvents, 120)
 
@@ -173,8 +180,8 @@ test("insertTransactions batches inserts and processor settlement updates", asyn
   resetCounts()
   const addedAgain = await insertTransactions({ id: "acc-1", householdId: "hh" }, settled, [], undefined, { who })
   assert.equal(addedAgain, 0)
-  assert.equal(d1Batches, 4, "2 insert batches + 2 settlement update batches")
-  assert.equal(d1Calls, 4)
+  assert.equal(d1Batches, 2, "one insert and one settlement batch")
+  assert.equal(d1Calls, 2)
   const booked = sqlite.prepare("SELECT count(*) AS n FROM \"transaction\" WHERE dedupe_key LIKE 'imp-%' AND status = 'booked'").get().n
   assert.equal(booked, 120)
 })
@@ -404,4 +411,42 @@ test("overview batches staking and quotes while respecting each wallet's hidden 
   assert.equal(staking.length, 100)
   assert.ok(staking.every((row) => row.accountId !== "wallet-1" && row.stakedValueMinor === null))
   assert.equal(staking.find((row) => row.accountId === "wallet-0").rewards, first.rewards)
+})
+
+test("CSV retries keep every occurrence across requests and only one activity per transaction", async () => {
+  addAccount("csv")
+  const account = { id: "csv", householdId: "hh", currency: "EUR" }
+  const lines = Array.from({ length: 5001 }, (_, i) =>
+    `2026-03-01;-1.00;${i === 499 || i === 500 ? "Coffee" : i === 5000 ? "COFFEE" : `Shop ${i}`}`)
+  const { rows, mapping } = suggestCsvMapping(["Date;Amount;Description", ...lines].join("\n"))
+  const parsed = mapCsvRows(rows, mapping)
+  const batches = [...csvBatches(parsed)]
+  assert.deepEqual(batches.map((batch) => batch.length), [...Array(10).fill(500), 1])
+  assert.equal(parse(ImportRows, batches.slice(0, 10).flat()).length, 5000)
+  const send = (chunk) => importRows(account, parse(ImportRows, JSON.parse(JSON.stringify(chunk))), { set() {}, warn: assert.fail }, who)
+  const batch = d1Client.batch
+  resetCounts()
+  try {
+    d1Client.batch = async (statements) => {
+      const result = await batch(statements)
+      if (d1Batches === 1) throw new Error("response dropped after commit")
+      return result
+    }
+    await assert.rejects(send(batches[0]), /response dropped/)
+  } finally {
+    d1Client.batch = batch
+  }
+  sqlite.exec(`UPDATE "transaction" SET hidden = 1, note = 'private', excluded = 1, category_locked = 1, category_id = 'cat-work'
+    WHERE account_id = 'csv' AND description = 'Coffee'`)
+  assert.deepEqual(await send(batches[0]), { added: 0, skipped: 500 })
+  for (const chunk of batches.slice(1)) assert.deepEqual(await send(chunk), { added: chunk.length, skipped: 0 })
+  resetCounts()
+  for (const chunk of csvBatches(parsed)) assert.deepEqual(await send(chunk), { added: 0, skipped: chunk.length })
+  assert.equal(d1Batches, 11)
+  assert.equal(batchedStatements, 42)
+  const stats = sqlite.prepare(`SELECT count(*) n, count(distinct t.id) ids, sum(lower(description) = 'coffee') coffees,
+    sum(hidden AND excluded AND category_locked AND note = 'private' AND category_id = 'cat-work') edits
+    FROM "transaction" t JOIN transaction_activity a ON a.transaction_id = t.id
+    WHERE t.account_id = 'csv' AND a.user_id = 'u1' AND json_extract(a.event, '$.subject') = t.id AND json_extract(a.event, '$.action') = 'imported'`).get()
+  assert.deepEqual({ ...stats }, { n: 5001, ids: 5001, coffees: 3, edits: 1 })
 })
