@@ -1,6 +1,7 @@
 // Bank exports as CSV, parsed in the browser: quoted fields (with "" escapes and line breaks inside), `;`, `,`, or
 // tab delimiters, a byte-order mark, and a header row or none. Then dates and amounts in the formats banks use.
 import { currencyDigits, decimalToMinor } from "@vitehub-finance/banking"
+import { movementKey } from "#shared/import"
 import { parseAmount } from "#shared/money"
 
 export type CsvDelimiter = "," | ";" | "\t" | "|"
@@ -280,4 +281,20 @@ export function suggestCsvMapping(text: string) {
     invert: false,
   }
   return { delimiter, rows, mapping }
+}
+
+export const CSV_BATCH_SIZE = 500
+
+/** Carry the position among identical rows into the next request, even on a full-file retry. */
+export function* csvBatches(rows: Extract<ParsedRow, { ok: true }>[]) {
+  const seen = new Map<string, number>()
+  for (let start = 0; start < rows.length; start += CSV_BATCH_SIZE) {
+    yield rows.slice(start, start + CSV_BATCH_SIZE).map(({ row, amountMinor }) => {
+      if (rows.length <= CSV_BATCH_SIZE) return row
+      const key = movementKey(row.date, amountMinor, row.description)
+      const occurrence = seen.get(key) ?? 0
+      seen.set(key, occurrence + 1)
+      return occurrence ? { ...row, occurrence } : row
+    })
+  }
 }

@@ -13,7 +13,7 @@ const aliases = registerHooks({
     return next(specifier, context)
   },
 })
-const { formatCoins, formatCount, formatDate, formatDateTime, formatDay, formatMonth } = await import("../app/utils/format.ts")
+const { formatCoins, formatCount, formatDate, formatDateTime, formatDay, formatMonth, formatPercent, formatQuantity } = await import("../app/utils/format.ts")
 aliases.deregister()
 
 test("changing language updates grouping, exact coin fractions and month names", () => {
@@ -29,6 +29,30 @@ test("changing language updates grouping, exact coin fractions and month names",
       day: "numeric", month: language === "es" ? "long" : "short", year: "numeric",
     }).format(new Date(2024, 2, 19)))
   }
+})
+
+test("holding quantities and shares keep their precision, signs and locale across rows", t => {
+  const NumberFormat = Intl.NumberFormat
+  let created = 0
+  t.mock.method(Intl, "NumberFormat", function (...args) {
+    created++
+    return new NumberFormat(...args)
+  })
+  for (const language of [...Object.keys(FORMAT_LOCALES), "en"]) {
+    activeLocale.value = language
+    const locale = FORMAT_LOCALES[language]
+    const quantity = new NumberFormat(locale, { maximumSignificantDigits: 8 })
+    const start = created
+    for (const value of [0, -0.0000000123456789, 12345678.91, 0.12345]) {
+      assert.equal(formatQuantity(value), quantity.format(value))
+      for (const [signed, digits] of [[false, 1], [true, 1], [false, 0]]) {
+        const percent = new NumberFormat(locale, { style: "percent", maximumFractionDigits: digits, signDisplay: signed ? "exceptZero" : "auto" })
+        assert.equal(formatPercent(value, { signed, digits }), percent.format(value).replace("-", "−"))
+      }
+    }
+    assert.equal(created - start, 4)
+  }
+  for (const value of [null, Infinity, NaN]) assert.equal(formatPercent(value), null)
 })
 
 test("warm formatters follow the local zone across midnight and both DST transitions", t => {

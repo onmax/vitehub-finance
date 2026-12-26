@@ -8,7 +8,6 @@ const { categories, status, error, refresh } = useCategories()
 const confirm = useConfirm()
 const notify = useNotify()
 const overlay = useOverlay()
-const modal = overlay.create(CategoryModal, { destroyOnClose: true })
 
 const groups = computed(() =>
   (
@@ -24,6 +23,7 @@ const groups = computed(() =>
 )
 
 async function edit(category?: Category) {
+  const modal = overlay.create(CategoryModal, { destroyOnClose: true })
   const saved = (await modal.open({ category }).result) as Category | undefined
   if (saved) notify.success(category ? translate('categorySaved') : translate('categoryAdded'))
 }

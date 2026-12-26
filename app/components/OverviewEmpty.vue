@@ -6,7 +6,6 @@ import { AccountCreateModal } from "#components"
 // underneath. Where this server links no banks (the demo, or no Enable Banking keys), the call is crypto and
 // investments instead.
 const overlay = useOverlay()
-const addAccount = overlay.create(AccountCreateModal, { destroyOnClose: true })
 // A gentle made-up line, only to show where the chart will be.
 const sample = Array.from({ length: 60 }, (_, index) => ({
   date: addDays(today(), index - 59),
@@ -18,7 +17,7 @@ const options = computed(() => [
   banks.value
     ? { get label() { return translate('addACryptoWallet') }, get description() { return translate('bitcoinEthereumSolanaXrpOrNimiqByAddress') }, icon: "i-lucide-wallet", to: "/connect/crypto#wallet" }
     : { get label() { return translate('connectInteractiveBrokers') }, get description() { return translate('overviewIbkrOption') }, icon: "i-lucide-trending-up", to: "/connect/investments#ibkr" },
-  { get label() { return translate('addAManualAccount') }, get description() { return translate('cashAPensionALoan') }, icon: "i-lucide-plus", action: () => addAccount.open() },
+  { get label() { return translate('addAManualAccount') }, get description() { return translate('cashAPensionALoan') }, icon: "i-lucide-plus", action: () => overlay.create(AccountCreateModal, { destroyOnClose: true }).open() },
   { get label() { return translate('importACsv') }, get description() { return translate('anyBankSExport') }, icon: "i-lucide-file-up", to: "/connect/banks#import" },
 ])
 </script>
