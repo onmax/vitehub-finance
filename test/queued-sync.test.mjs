@@ -16,6 +16,7 @@ for (const entry of readdirSync(`${root}/server/databases/default/migrations`).s
   if (existsSync(path)) sqlite.exec(readFileSync(path, "utf8").replaceAll("--> statement-breakpoint", ""))
 }
 const statement = (sql, bound = []) => ({
+  sql,
   bind: (...params) => {
     assert.ok(params.length <= 100, `D1 cannot bind ${params.length} parameters`)
     return statement(sql, params)
@@ -39,7 +40,7 @@ const world = (globalThis.__QUEUED_SYNC__ = {
   db: drizzle({
     prepare: (sql) => statement(sql),
     async batch(statements) {
-      await world.beforeBatch?.()
+      await world.beforeBatch?.(statements[0].sql.trimStart())
       let results
       sqlite.exec("BEGIN")
       try {
@@ -334,6 +335,56 @@ for (const stage of ["account creation", "holdings replacement"]) {
     if (!creating) {
       assert.equal(sqlite.prepare("SELECT validator FROM staking_position").get().validator, "new")
       assert.equal(sqlite.prepare("SELECT count(*) AS n FROM staking_event WHERE counterparty = 'new'").get().n, 14)
+    }
+  })
+}
+
+for (const stage of ["insert", "update"]) {
+  test(`delayed transaction ${stage} cannot change the retry's settled payments`, async () => {
+    sqlite.exec("UPDATE connection SET provider = 'stripe'")
+    const account = { externalId: "eur", name: "Stripe", kind: "checking", currency: "EUR", balanceMinor: 970 }
+    const response = (sourceId) => async () => {
+      // Cross the 80-row batch boundary. Only the delayed insert has unrelated keys.
+      const transactions = Array.from({ length: 81 }, (_, i) => ({
+        externalId: `txn_${i}`, dedupeKey: `${stage === "insert" && sourceId === "old" ? "obsolete" : "stripe"}:${i}`,
+        date: "2026-02-01", amountMinor: 970, description: "Stripe charge", currency: "EUR",
+        payment: {
+          grossMinor: 1000, feeMinor: 30, netMinor: 970, status: sourceId === "new" ? "available" : "pending",
+          availableOn: "2026-02-03T00:00:00.000Z", type: "charge", reportingCategory: "charge", sourceId,
+        },
+      }))
+      return { accounts: [{ ...account, transactions }] }
+    }
+    if (stage === "update") {
+      world.bank = response(null)
+      await dispatchSync("c1", "manual")
+      await deliver()
+      sqlite.exec(`UPDATE "transaction" SET hidden = 1, excluded = 1, note = 'mine'
+        WHERE account_id IN (SELECT id FROM financial_account WHERE connection_id = 'c1')`)
+    }
+    world.bank = response("old")
+    await dispatchSync("c1", "manual")
+    const [message] = world.messages
+    let retry
+    world.beforeBatch = async (sql) => {
+      if (!sql.startsWith(stage === "insert" ? 'insert into "transaction"' : 'update "transaction"')) return
+      world.beforeBatch = undefined
+      sqlite.exec("DELETE FROM vitehub_leases")
+      world.bank = response("new")
+      retry = await deliveryAction(message, 2)
+    }
+    const late = await deliveryAction(message, 1)
+    assert.deepEqual(retry, ["ack"])
+    assert.deepEqual(late, [900])
+    const rows = sqlite.prepare(`
+      SELECT t.status, t.payment, t.hidden, t.excluded, t.note FROM "transaction" t
+      JOIN financial_account a ON a.id = t.account_id WHERE a.connection_id = 'c1'
+    `).all()
+    assert.equal(rows.length, 81)
+    for (const row of rows) {
+      assert.equal(row.status, "booked")
+      assert.equal(JSON.parse(row.payment).sourceId, "new")
+      if (stage === "update") assert.deepEqual([row.hidden, row.excluded, row.note], [1, 1, "mine"])
     }
   })
 }

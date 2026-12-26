@@ -80,6 +80,7 @@ export async function insertTransactions(
   rules: Rule[],
   transferCategoryId?: string,
   writer?: { who: Member; agent?: Agent },
+  currentDelivery?: SQL,
 ) {
   const valid = rows.filter((row) => isDate(row.date) && Number.isSafeInteger(row.amountMinor))
   const computed = await dedupeKeys(valid)
@@ -120,7 +121,7 @@ export async function insertTransactions(
         }
       })
       insertResultIndices.push(statements.length)
-      if (!writer) {
+      if (!writer && !currentDelivery) {
         statements.push(
           db.insert(transaction).values(values)
             .onConflictDoNothing({ target: [transaction.accountId, transaction.dedupeKey] })
@@ -135,9 +136,10 @@ export async function insertTransactions(
           value ->> 'date', value ->> 'amountMinor', value ->> 'payment', value ->> 'status', value ->> 'currency',
           value ->> 'description', value ->> 'counterparty', value ->> 'categoryId', value ->> 'categorySource',
           coalesce(value ->> 'excluded', 0), value ->> 'excludeSource'
-        from json_each(${JSON.stringify(values)}) where true
+        from json_each(${JSON.stringify(values)}) where ${currentDelivery ?? sql`true`}
         on conflict(account_id, dedupe_key) do nothing returning dedupe_key as dedupeKey
       `))
+      if (!writer) continue
       // Only the fresh ids that survived deduplication exist when the next statement in the batch runs.
       statements.push(
         db.insert(transactionActivity).select(sql`
@@ -167,7 +169,7 @@ export async function insertTransactions(
             payment: row.payment,
             status: settlementStatus(row.payment),
           })
-          .where(and(eq(transaction.accountId, account.id), eq(transaction.dedupeKey, row.dedupeKey))),
+          .where(and(eq(transaction.accountId, account.id), eq(transaction.dedupeKey, row.dedupeKey), currentDelivery)),
       )
     const [firstUpdate, ...restUpdates] = updates
     if (firstUpdate) await db.batch([firstUpdate, ...restUpdates])
@@ -272,7 +274,7 @@ async function applyAccount(context: Context, remote: ProviderAccount, checkLeas
     accountId: account.id,
     hasHoldings,
     history,
-    added: rows.length ? await insertTransactions(account, rows, context.rules, transfers) : 0,
+    added: rows.length ? await insertTransactions(account, rows, context.rules, transfers, undefined, currentDelivery) : 0,
   }
 }
 
@@ -483,11 +485,11 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
           : dayString(row.lastSyncedAt!.getTime() - 10 * DAY)
     const provider = providerFor(row.provider, { enableBanking: bankConfig() })
     const pendingPaymentIds = row.provider === "stripe"
-      ? (await db.select({ externalId: transaction.externalId })
+      ? (await db.select({ externalId: transaction.externalId, date: transaction.date })
           .from(transaction)
           .innerJoin(financialAccount, eq(financialAccount.id, transaction.accountId))
           .where(and(eq(financialAccount.connectionId, row.id), eq(transaction.status, "pending"))))
-          .flatMap((entry) => entry.externalId ? [entry.externalId] : [])
+          .flatMap((entry) => entry.externalId ? [{ id: entry.externalId, date: entry.date }] : [])
       : undefined
     const paymentCurrencies = row.provider === "stripe"
       ? (await db.select({ currency: financialAccount.currency }).from(financialAccount).where(eq(financialAccount.connectionId, row.id)))
