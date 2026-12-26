@@ -204,7 +204,7 @@ export const costUsd = (usage: Pick<Usage, "inputTokens">) => (usage.inputTokens
  * yields no decisions (its rows stay as they were, to try again later); when every batch fails, the last error is
  * thrown.
  */
-export async function classify(rows: AiRow[], categories: AiCategory[], options: { gateway: AiGateway<{ ask: true }>; names?: string[]; batchSize?: number }) {
+export async function classify(rows: AiRow[], categories: AiCategory[], options: { gateway: AiGateway<{ ask: true }>; beforeAsk?: () => Promise<void>; names?: string[]; batchSize?: number }) {
   const batches = buildBatches(rows, categories, options)
   const usage: Usage = { calls: 0, failedCalls: 0, inputTokens: 0, outputTokens: 0 }
   const decisions: Decision[] = []
@@ -213,6 +213,8 @@ export async function classify(rows: AiRow[], categories: AiCategory[], options:
   const worker = async () => {
     while (next < batches.length) {
       const batch = batches[next++]!
+      // Losing the sync lease stops the run, unlike a failed gateway request.
+      if (options.beforeAsk) await options.beforeAsk()
       try {
         // ViteHub retries 429s and 5xx itself, and reports each request's model and tokens.
         const [error, answers] = await options.gateway.ask(batch.state, batch.questions, { onUsage: (record) => count(usage, record) })
