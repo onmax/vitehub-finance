@@ -1,7 +1,7 @@
 import { and, asc, eq, inArray, lte, or } from "drizzle-orm"
 import { db } from "vite-hub/database"
 import type { ConnectionSummary, Overview } from "#shared/api"
-import { category, connection, financialAccount, stakingPosition, user as users } from "../databases/default"
+import { category, connection, financialAccount, user as users } from "../databases/default"
 import { visibleAccounts, type Scope } from "./access"
 import { balanceHistory, baseCurrency, selectAccounts, type Converter } from "./accounts"
 import { bankLogos } from "./bank-logos"
@@ -9,7 +9,7 @@ import { summaryColumns, toConnectionSummary } from "./connections"
 import { addDays, eachDay, monthEnd, monthLabel, monthOf, monthStart, shiftMonth, todayIso } from "./dates"
 import type { Member } from "./identity"
 import { listRecurringRows } from "./recurring"
-import { stakingView } from "./staking"
+import { stakingOverview } from "./staking"
 import { netWorthSeries } from "./series"
 import { cashFlow, cashFlowSeries, searchTransactions, spendingByCategory } from "./transactions"
 
@@ -29,36 +29,6 @@ export async function overview(who: Member, scope: Scope): Promise<Overview> {
     Promise.all([baseCurrency(who), selectAccounts(who, scope, eq(financialAccount.archived, false))]).then(async ([{ currency, convert }, accounts]) => {
       const counted = accounts.filter((row) => row.account.includeInNetWorth)
       const netWorthMinor = counted.reduce((sum, row) => sum + convert(row.account.balanceMinor, row.account.currency), 0)
-      const accountById = new Map(accounts.map((row) => [row.account.id, row.account]))
-
-      // Staking on the accounts in view: what's staked and the rewards identified (without another member's hidden ones), in
-      // the household's currency at today's price. Both are already inside net worth; this only says how much of it is staked.
-      const stakingPromise = accounts.length
-        ? db
-            .select({ accountId: stakingPosition.accountId })
-            .from(stakingPosition)
-            .where(inArray(stakingPosition.accountId, accounts.map((row) => row.account.id)))
-            .then((staked) =>
-              Promise.all(
-                staked.map(async ({ accountId }) => {
-                  const account = accountById.get(accountId)!
-                  const view = await stakingView(who, account, account.currency)
-                  if (!view) return null
-                  const inHousehold = (minor: number | null | undefined) => (minor === null || minor === undefined ? null : convert(minor, account.currency))
-                  return {
-                    accountId,
-                    accountName: account.name,
-                    symbol: view.symbol,
-                    staked: view.amounts.staked,
-                    stakedValueMinor: inHousehold(view.values?.staked),
-                    rewards: view.amounts.rewards,
-                    validatorListed: view.validatorListed,
-                  }
-                }),
-              ),
-            )
-            .then((items) => items.filter((item): item is NonNullable<typeof item> => item !== null))
-        : Promise.resolve<Overview["staking"]>([])
 
       const [netWorthSeries, monthSeries, lastMonth, spending, recurringRows, staking] = await Promise.all([
         netWorthHistory(
@@ -71,7 +41,7 @@ export async function overview(who: Member, scope: Scope): Promise<Overview> {
         cashFlow(who, { scope, from: monthStart(previous), to: previousThrough }, convert),
         categorySpending(who, scope, month, convert),
         listRecurringRows(who, scope, convert),
-        stakingPromise,
+        stakingOverview(who, accounts.map((row) => row.account), convert),
       ])
 
       return { currency, accounts, netWorthMinor, netWorthSeries, monthSeries, lastMonth, spending, recurringRows, staking }
