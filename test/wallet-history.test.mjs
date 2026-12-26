@@ -112,15 +112,15 @@ test("a dropped Kraken snapshot keeps stale prices and leaves the next sync free
   t.mock.method(globalThis, "fetch", async url => {
     if (url.includes("coingecko")) return Response.json({})
     calls++
-    if (calls === 1) throw new TypeError("connection dropped")
+    if (calls <= 2) throw new TypeError("connection dropped")
     return Response.json({ result: { TOKEN0EUR: { c: ["77"] } } })
   })
   const prices = await quotes(symbols, "EUR")
-  assert.equal(calls, 1)
+  assert.equal(calls, 2)
   assert.equal(write.mock.callCount(), 0)
   assert.deepEqual(Object.values(prices), symbols.map(() => 42))
   assert.equal((await quotes(symbols, "EUR")).TOKEN0, 77)
-  assert.equal(calls, 2)
+  assert.equal(calls, 3)
 })
 
 test("new Kraken markets can use plain keys for assets with legacy USD keys", async (t) => {
@@ -128,4 +128,47 @@ test("new Kraken markets can use plain keys for assets with legacy USD keys", as
   t.mock.method(globalThis, "fetch", async url => Response.json(url.includes("coingecko") ? {} : { result: market }))
   const prices = await quotes(["BTC", "ETH", "DOGE", "XBT", "XDG", "A", "B", "C", "D", "E"], "CHF")
   assert.deepEqual(prices, { BTC: 10, ETH: 2, DOGE: 0.1, XBT: 10, XDG: 0.1, A: null, B: null, C: null, D: null, E: null })
+})
+
+test("one dropped snapshot with a cold cache recovers under the original deadline", async (t) => {
+  const symbols = Array.from({ length: 150 }, (_, i) => "TOKEN" + i)
+  const ticker = Object.fromEntries(symbols.map(symbol => [symbol + "EUR", { c: ["5"] }]))
+  const signals = []
+  t.mock.method(globalThis, "fetch", async (url, { signal }) => {
+    if (url.includes("coingecko")) return Response.json({})
+    signals.push(signal)
+    if (signals.length === 1) throw new TypeError("connection dropped")
+    return Response.json({ result: ticker })
+  })
+  assert.deepEqual(Object.values(await quotes(symbols, "EUR")), symbols.map(() => 5))
+  assert.equal(signals.length, 2)
+  assert.ok(signals[0] instanceof AbortSignal)
+  assert.equal(signals[1], signals[0])
+})
+
+test("Kraken errors never trigger per-pair retries or interfere with metal cache writes", async (t) => {
+  const symbols = Array.from({ length: 10 }, (_, i) => "TOKEN" + i)
+  t.mock.method(walletCache, "get", async () => [null, { at: 0, price: 42 }])
+  const write = t.mock.method(walletCache, "set")
+  let response
+  let calls = 0
+  t.mock.method(globalThis, "fetch", async url => {
+    if (url.includes("coingecko")) return Response.json({})
+    if (url.includes("gold-api")) return Response.json({ price: null })
+    calls++
+    return response
+  })
+  for (response of [
+    new Response(null, { status: 429 }), new Response("{"), Response.json({ error: ["EAPI:Rate limit exceeded"], result: { TOKEN0USD: { c: ["1"] } } }),
+    Response.json({ result: { TOKEN0USD: { c: ["nan"] } } }),
+    Response.json(null), Response.json({}), Response.json({ result: {} }), Response.json({ result: [] }), Response.json({ result: { TOKEN0USD: { c: "123" } } }),
+  ]) {
+    calls = 0
+    write.mock.resetCalls()
+    const prices = await quotes([...symbols, "XAU"], "USD")
+    assert.equal(calls, 1)
+    assert.equal(prices.XAU, null)
+    for (const symbol of symbols) assert.equal(prices[symbol], 42)
+    assert.deepEqual(write.mock.calls.map(call => call.arguments[0]), ["price:USD:XAU"])
+  }
 })

@@ -73,19 +73,32 @@ interface Ticker {
   c?: [string, string]
 }
 
+function lastTrade(ticker?: Ticker) {
+  const value = Array.isArray(ticker?.c) ? ticker.c[0] : undefined
+  return typeof value === "string" && value.trim() ? Number(value) : NaN
+}
+
 async function krakenTicker(pair?: string) {
   const query = pair ? `?pair=${encodeURIComponent(pair)}` : ""
-  try {
-    const response = await fetch(`https://api.kraken.com/0/public/Ticker${query}`, {
-      headers: { accept: "application/json", "user-agent": USER_AGENT },
-      signal: AbortSignal.timeout(6000),
-    })
-    if (!response.ok) return null
-    const body = (await response.json()) as { result?: Record<string, Ticker> }
-    return body.result ?? null
-  } catch {
-    return null
+  // One dropped snapshot can leave an entire account unpriced. Share the deadline across both attempts.
+  const signal = AbortSignal.timeout(6000)
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const response = await fetch(`https://api.kraken.com/0/public/Ticker${query}`, {
+        headers: { accept: "application/json", "user-agent": USER_AGENT },
+        signal,
+      })
+      if (!response.ok) return null
+      const body = (await response.json()) as { result?: Record<string, Ticker>; error?: string[] } | null
+      if (!body || (body.error !== undefined && (!Array.isArray(body.error) || body.error.length))) return null
+      const { result } = body
+      if (!result || typeof result !== "object" || Array.isArray(result)) return null
+      return Object.values(result).some(ticker => Number.isFinite(lastTrade(ticker))) ? result : null
+    } catch (error) {
+      if (pair || signal.aborted || !(error instanceof TypeError)) return null
+    }
   }
+  return null
 }
 
 /** An unknown pair rejects a comma-separated request. For large lookups read the whole market once. */
@@ -103,7 +116,7 @@ async function kraken(symbols: string[], currency: string): Promise<Record<strin
     } else {
       ticker = Object.values((await krakenTicker(base + currency)) ?? {})[0]
     }
-    const price = Number(ticker?.c?.[0])
+    const price = lastTrade(ticker)
     result[symbol] = Number.isFinite(price) && price > 0 ? price : null
   }
   return result
@@ -165,9 +178,10 @@ export async function quotes(symbols: string[], currency: string): Promise<Recor
     const fallback = unanswered.length ? await kraken(unanswered, currency) : {}
     const writes: Promise<void>[] = []
     for (const symbol of missing) {
-      const answered = symbol in METALS ? metal : fresh
-      const price = answered?.[symbol] ?? fallback?.[symbol] ?? null
-      if (price !== null || (answered && fallback)) {
+      const isMetal = symbol in METALS
+      const price = (isMetal ? metal?.[symbol] : fresh?.[symbol] ?? fallback?.[symbol]) ?? null
+      const answered = isMetal ? metal : fresh && fallback
+      if (price !== null || answered) {
         out[symbol] = price
         writes.push(
           kv.set(`price:${currency}:${symbol}`, { at: Date.now(), price } satisfies Cached).then(([cacheError]) => {
