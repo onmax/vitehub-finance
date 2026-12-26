@@ -18,9 +18,11 @@ for (const entry of readdirSync(migrationsDir).sort()) {
   }
 }
 
+let rowsRead = 0
 let active = 0
 let maxParallel = 0
 const resetTracking = () => {
+  rowsRead = 0
   active = 0
   maxParallel = 0
 }
@@ -39,7 +41,13 @@ function statement(sqlStr, bound = []) {
   assert.ok(bound.length <= 100, "D1 limits a statement to 100 parameters")
   return {
     bind: (...params) => statement(sqlStr, params),
-    raw: () => track(() => { const s = sqlite.prepare(sqlStr); s.setReturnArrays(true); return s.all(...bound) }),
+    raw: () => track(() => {
+      const s = sqlite.prepare(sqlStr)
+      s.setReturnArrays(true)
+      const rows = s.all(...bound)
+      rowsRead += rows.length
+      return rows
+    }),
     all: () => track(() => ({ results: sqlite.prepare(sqlStr).all(...bound), success: true, meta: {} })),
     first: () => track(() => sqlite.prepare(sqlStr).get(...bound) ?? null),
     run: () => track(() => { sqlite.prepare(sqlStr).run(...bound); return { results: [], success: true, meta: {} } }),
@@ -94,6 +102,7 @@ const aliases = registerHooks({
 const { bankLogos } = await import("../server/utils/bank-logos.ts")
 const { detectTransfers } = await import("../server/utils/transfers.ts")
 const { accountDetail, accountSummary, balanceHistory, listAccounts } = await import("../server/utils/accounts.ts")
+const { listRules } = await import("../server/utils/rules.ts")
 const { listGoals } = await import("../server/utils/goals.ts")
 const { moneyFlow } = await import("../server/utils/flow.ts")
 const { listBudgets } = await import("../server/utils/budgets.ts")
@@ -197,6 +206,30 @@ test("listGoals, moneyFlow, and listBudgets fan out independent database reads i
   assert.ok(maxParallel >= 4)
   assert.equal(budgets.items.length, 1)
   assert.equal(budgets.items[0]?.spentMinor, 4500)
+})
+
+test("rule counts skip history without rules and match only visible word starts", async (t) => {
+  sqlite.exec("SAVEPOINT rules")
+  t.after(() => sqlite.exec("ROLLBACK TO rules; RELEASE rules"))
+  sqlite.exec(`UPDATE "transaction" SET description = 'Pago CAFÉ', counterparty = 'Café Madrid'`)
+  sqlite.exec("INSERT INTO organization (id, name, slug, created_at) VALUES ('other', 'Other', 'other', 0)")
+  sqlite.exec("INSERT INTO rule (id, household_id, match, exclude, created_at) VALUES ('other', 'other', 'Café', 1, 0)")
+  resetTracking()
+  assert.deepEqual(await listRules(who), [])
+  assert.equal(rowsRead, 0)
+
+  sqlite.prepare("INSERT INTO rule (id, household_id, match, category_id, created_at) VALUES ('coffee', 'hh', 'Café', 'cat-food', ?)").run(now)
+  const add = sqlite.prepare(`INSERT INTO "transaction" (id, household_id, account_id, dedupe_key, date, amount_minor, currency, description, counterparty, hidden, status, created_at) VALUES (?, 'hh', 'acc-1', ?, '2026-02-05', -100, 'EUR', ?, ?, ?, 'booked', ?)`)
+  add.run("inside", "inside", "Écafé", null, 0, now)
+  add.run("payee", "payee", "Payment", "A-Café", 0, now)
+  add.run("hidden", "hidden", "Café", null, 1, now)
+  const other = { ...who, userId: "u2" }
+  resetTracking()
+  assert.equal((await listRules(other))[0].matches, 2)
+  assert.equal(maxParallel, 2)
+  assert.equal((await listRules(who))[0].matches, 3)
+  sqlite.exec("UPDATE financial_account SET visibility = 'private'")
+  assert.equal((await listRules(other))[0].matches, 0)
 })
 
 test("budget suggestions use recent full months with activity, and any older transaction completes the first one", async () => {
