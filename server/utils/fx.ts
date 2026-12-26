@@ -8,6 +8,9 @@ interface Rates {
   rates: Record<string, number>
 }
 
+/** Seconds. */
+const RATES_MAX_AGE = 12 * 60 * 60
+
 /**
  * Exchange rates from the ECB through Frankfurter (frankfurter.dev, free, no key), cached for 12 hours. Totals in the
  * household's currency convert each account's balance with these. When Frankfurter fails, the stored rates stay in use
@@ -23,16 +26,28 @@ const fetchRates = defineCachedFunction(
     const body = (await response.json()) as { rates: Record<string, number> }
     return { at: Date.now(), rates: { ...body.rates, [base]: 1 } }
   },
-  { name: "fx-rates", getKey: (base: string) => base, maxAge: 12 * 60 * 60, staleIfError: 7 * 24 * 60 * 60 },
+  { name: "fx-rates", getKey: (base: string) => base, maxAge: RATES_MAX_AGE, staleIfError: 7 * 24 * 60 * 60 },
 )
+
+/**
+ * The rates this process already read, for as long as they're fresh. One alerts request asks for them seven times, and
+ * on a Node host each read of the KV store waits for the others' file lock.
+ */
+const known = new Map<string, Rates>()
 
 /** The rates into `base` (units of each currency per one `base`) and when they were fetched. */
 export async function ratesWithTime(base: string): Promise<Rates> {
-  return fetchRates(base).catch((error: unknown) => {
+  const held = known.get(base)
+  if (held && Date.now() - held.at < RATES_MAX_AGE * 1000) return held
+  try {
+    const fetched = await fetchRates(base)
+    known.set(base, fetched)
+    return fetched
+  } catch (error) {
     // With nothing cached, other currencies count at 1:1 until the API answers.
     log.warn({ action: "fx-rates", base, error: String(error) })
     return { at: 0, rates: { [base]: 1 } }
-  })
+  }
 }
 
 export async function rates(base: string): Promise<Record<string, number>> {
