@@ -17,7 +17,7 @@ const householdRules = (householdId: string) =>
     .where(eq(rule.householdId, householdId))
     .orderBy(asc(rule.match))
 
-/** The transactions the caller sees, with what rules and suggestions read. */
+/** The transactions the caller sees, with the fields suggestions read. */
 const visibleRows = (who: Who) =>
   db
     .select({
@@ -40,9 +40,23 @@ const visibleRows = (who: Who) =>
 
 /** The household's rules, each with how many of the caller's visible transactions it matches. */
 export async function listRules(who: Who): Promise<Rule[]> {
-  const [rules, rows] = await Promise.all([householdRules(who.householdId), visibleRows(who)])
+  // Keep the reads parallel. SQLite runs the left side of CROSS JOIN first, skipping history without rules.
+  const hasRules = db.select({ id: rule.id }).from(rule).where(eq(rule.householdId, who.householdId)).limit(1).as("has_rules")
+  const [rules, rows] = await Promise.all([
+    householdRules(who.householdId),
+    db.select({ description: transaction.description, counterparty: transaction.counterparty })
+      .from(hasRules)
+      .crossJoin(transaction)
+      .innerJoin(financialAccount, eq(financialAccount.id, transaction.accountId))
+      .where(visibleTransactions(who)),
+  ])
   const texts = rows.map((row) => `${row.description.toLowerCase()}\n${(row.counterparty ?? "").toLowerCase()}`)
-  return rules.map((entry) => ({ ...entry, matches: texts.filter((text) => startsWord(text, entry.match.toLowerCase())).length }))
+  return rules.map((entry) => {
+    const needle = entry.match.toLowerCase()
+    let matches = 0
+    for (const text of texts) if (startsWord(text, needle)) matches++
+    return { ...entry, matches }
+  })
 }
 
 /**
