@@ -357,7 +357,11 @@ export default defineNuxtConfig({
     },
   },
 
-  experimental: { typescriptPlugin: true },
+  experimental: {
+    typescriptPlugin: true,
+    // The dashboard shows links to nearly every page. Fetch a route when someone hovers or focuses its link.
+    defaults: { nuxtLink: { prefetchOn: { visibility: false, interaction: true } } },
+  },
 
   typescript: {
     strict: true,
@@ -371,6 +375,10 @@ export default defineNuxtConfig({
   },
 
   hooks: {
+    "build:manifest"(manifest) {
+      // The SPA shell otherwise hints every lazy page and language before we know which ones the visitor needs.
+      for (const chunk of Object.values(manifest)) chunk.prefetch = false
+    },
     "components:extend": function (components) {
       // Nuxt UI enables prose with its navigation. Comark UI owns the Markdown components.
       for (let index = components.length - 1; index >= 0; index--) {
