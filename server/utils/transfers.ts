@@ -68,7 +68,8 @@ export async function detectTransfers(householdId: string) {
   const candidates = rows
     .filter((row) => row.amountMinor !== 0)
     .map((row) => ({ ...row, private: row.visibility === "private" || row.hidden, transfer: row.categoryId === transfers }))
-  const toBase = await converterTo(await householdCurrency(householdId))
+  const mixed = candidates.some((row) => row.currency !== candidates[0]!.currency)
+  const toBase = mixed ? await converterTo(await householdCurrency(householdId)) : (minor: number) => minor
   const pairs = pairTransfers(candidates, toBase)
   const writes = pairs.map((pair) =>
     db
