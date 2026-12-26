@@ -45,7 +45,9 @@ const d1Client = {
 }
 
 const kvStore = new Map()
+const rateReads = []
 globalThis.__TX_PAGES_MOCK__ = {
+  rateReads,
   db: drizzle(d1Client),
   kv: {
     get: async (key) => [null, kvStore.get(key) ?? null],
@@ -57,7 +59,7 @@ globalThis.__TX_PAGES_MOCK__ = {
 const mocks = {
   "vite-hub/database": "export const db = globalThis.__TX_PAGES_MOCK__.db; export const defineDatabase = (x) => x; export const useLeases = () => ({ acquire: async () => ({ release: async () => {} }) });",
   "vite-hub/kv": "export const kv = globalThis.__TX_PAGES_MOCK__.kv;",
-  "vite-hub/cache": "export const defineCachedFunction = () => async (base) => ({ at: Date.now(), rates: { [base]: 1, EUR: 1 } });",
+  "vite-hub/cache": "export const defineCachedFunction = () => async (base) => { globalThis.__TX_PAGES_MOCK__.rateReads.push(base); return { at: Date.now(), rates: { EUR: 2, [base]: 1 } } };",
   "vite-hub/env": "export const useServerEnv = () => ({ enableBanking: {}, finance: {}, coingecko: {} });",
   "evlog": "export const log = { warn() {}, info() {}, error() {} }; export const createLogger = () => log;",
 }
@@ -228,5 +230,31 @@ test("transfer labels seek by transfer ID across batches and hide inaccessible p
     }
   } finally {
     sqlite.exec("ROLLBACK TO transfers; RELEASE transfers")
+  }
+})
+
+test("only visible matching amounts need rates, even beyond the first page", async () => {
+  sqlite.exec("SAVEPOINT fx")
+  try {
+    sqlite.exec("UPDATE household_settings SET currency = 'GBP'")
+    insTx.run("local", "shared", "local", "2026-04-04", 100, "Travel", 0, now)
+    insAccount.run("private-u1", "u1", "Private", "private", now)
+    insTx.run("private", "private-u1", "private", "2026-04-03", -800, "Travel", 0, now)
+    insTx.run("hidden", "shared", "hidden", "2026-04-02", -600, "Travel", 1, now)
+    insTx.run("foreign", "shared", "foreign", "2026-04-01", -400, "Travel", 0, now)
+    sqlite.exec(`UPDATE "transaction" SET currency = 'GBP' WHERE id = 'local';
+                 UPDATE "transaction" SET excluded = 1 WHERE id = 'foreign'`)
+    const filters = { q: "Travel", limit: 1 }
+    const local = await searchTransactions(u2, filters)
+    assert.deepEqual(local.totals, { count: 2, excluded: 0, inMinor: 100, outMinor: 0 })
+    assert.equal(rateReads.includes("GBP"), false)
+
+    sqlite.exec(`UPDATE "transaction" SET excluded = 0 WHERE id = 'foreign'`)
+    const mixed = await searchTransactions(u2, filters)
+    assert.equal(mixed.items[0].id, "local")
+    assert.deepEqual(mixed.totals, { count: 2, excluded: 0, inMinor: 100, outMinor: 200 })
+    assert.equal(rateReads.filter((base) => base === "GBP").length, 1)
+  } finally {
+    sqlite.exec("ROLLBACK TO fx; RELEASE fx")
   }
 })
