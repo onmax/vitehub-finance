@@ -1,17 +1,18 @@
 import { kv } from "vite-hub/kv"
 import type { Institution } from "@vitehub-finance/banking"
 
-const HOLD_MS = 10 * 60 * 1000
+const MINUTE = 60 * 1000
 /** The lists this process read lately: the sidebar and most pages look logos up, and a list holds a country's every bank. */
-const lists = new Map<string, { readAt: number; banks: Institution[] }>()
+const lists = new Map<string, { until: number; banks: Institution[] }>()
 
 async function cachedBanks(country: string) {
   const held = lists.get(country)
-  if (held && Date.now() - held.readAt < HOLD_MS) return held.banks
+  if (held && Date.now() < held.until) return held.banks
   const [, cached] = await kv.get<{ at: number; banks: Institution[] }>(`banks:${country}`)
-  // A country nobody opened yet isn't held, so its logos show as soon as `banksIn` caches it.
-  if (cached) lists.set(country, { readAt: Date.now(), banks: cached.banks })
-  return cached?.banks ?? []
+  const banks = cached?.banks ?? []
+  // A country nobody opened yet is held for a minute only, so its logos show soon after `banksIn` caches it.
+  lists.set(country, { until: Date.now() + (cached ? 10 : 1) * MINUTE, banks })
+  return banks
 }
 
 /**

@@ -52,9 +52,12 @@ test("a failed read isn't kept", async () => {
   assert.ok((await ratesWithTime("SEK")).at > 0)
 })
 
-test("a country's logos show as soon as its banks are cached, then stay in memory for ten minutes", async () => {
+test("a country's logos show within a minute of its banks being cached, then stay in memory for ten", async () => {
   const bank = { institution: "ING", country: "ES" }
   assert.equal((await bankLogos([bank]))(bank), null)
+  await bankLogos([bank])
+  assert.equal(calls.banks, 1)
+  mock.timers.tick(61 * 1000)
   banks = { at: 0, banks: [{ name: "ING", country: "ES", logo: "https://logos.example/ing.png" }] }
   assert.equal((await bankLogos([bank]))(bank), "https://logos.example/ing.png")
   const before = calls.banks
