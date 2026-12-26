@@ -1,5 +1,7 @@
 import { eq } from "drizzle-orm"
+import type { BatchItem } from "drizzle-orm/batch"
 import { isLocale, type Locale } from "../../shared/locale"
+import { writeBatches } from "./batch"
 import { translator } from "./translate"
 import { db } from "vite-hub/database"
 import { DEFAULT_CATEGORIES } from "#shared/categories"
@@ -14,26 +16,33 @@ export async function createHousehold(person: { id: string; name: string }) {
   const t = await translator(language)
   const householdId = id()
   const first = person.name.trim().split(/\s+/)[0] || t("householdNameFallback")
-  await db.insert(organization).values({
-    id: householdId,
-    name: t("householdName", { name: first }),
-    slug: `household-${householdId.slice(0, 8)}`,
-  })
-  await db.insert(member).values({ id: id(), organizationId: householdId, userId: person.id, role: "owner" })
-  await db.insert(householdSettings).values({ householdId })
-  await seedCategories(householdId, language)
+  await writeBatches([
+    db.insert(organization).values({
+      id: householdId,
+      name: t("householdName", { name: first }),
+      slug: `household-${householdId.slice(0, 8)}`,
+    }),
+    db.insert(member).values({ id: id(), organizationId: householdId, userId: person.id, role: "owner" }),
+    db.insert(householdSettings).values({ householdId }),
+    ...(await defaultCategories(householdId, language)),
+  ])
   return householdId
 }
 
-async function seedCategories(householdId: string, language: Locale = "en") {
+/** The inserts for the default categories and their rules. */
+async function defaultCategories(householdId: string, language: Locale) {
   const t = await translator(language)
   const rows = DEFAULT_CATEGORIES.map((entry) => ({ ...entry, name: t(`category${entry.name.replace(/[^a-zA-Z]/g, "")}`), id: id(), householdId }))
   // D1 caps bound parameters per statement, so insert in small batches.
+  const writes: Array<BatchItem<"sqlite">> = []
   for (let index = 0; index < rows.length; index += 10) {
-    await db.insert(category).values(
-      rows.slice(index, index + 10).map(({ id, householdId, name, kind, icon, color }) => ({ id, householdId, name, kind, icon, color })),
+    writes.push(
+      db.insert(category).values(
+        rows.slice(index, index + 10).map(({ id, householdId, name, kind, icon, color }) => ({ id, householdId, name, kind, icon, color })),
+      ),
     )
   }
   const rules = rows.flatMap((row) => (row.match ?? []).map((match) => ({ id: id(), householdId, match, categoryId: row.id })))
-  for (let index = 0; index < rules.length; index += 20) await db.insert(rule).values(rules.slice(index, index + 20))
+  for (let index = 0; index < rules.length; index += 20) writes.push(db.insert(rule).values(rules.slice(index, index + 20)))
+  return writes
 }
