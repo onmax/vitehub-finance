@@ -9,8 +9,8 @@ import { rates } from "./fx"
 import { closingPrices } from "./prices"
 
 /** Today's balance for an account; a later write the same day replaces it. Feeds the net worth chart. */
-export async function recordSnapshot(accountId: string, balanceMinor: number, date = todayIso()) {
-  await db
+export function recordSnapshot(accountId: string, balanceMinor: number, date = todayIso()) {
+  return db
     .insert(balanceSnapshot)
     .values({ accountId, date, balanceMinor })
     .onConflictDoUpdate({
