@@ -35,7 +35,9 @@ const track = async (fn) => {
   }
 }
 
+const reads = []
 function statement(sqlStr, bound = []) {
+  if (!bound.length) reads.push(sqlStr)
   assert.ok(bound.length <= 100, "D1 limits a statement to 100 parameters")
   return {
     bind: (...params) => statement(sqlStr, params),
@@ -52,10 +54,12 @@ const kvStore = new Map([
   ["banks:FR", { at: Date.now(), banks: [{ name: "BNP", country: "FR", logo: "https://cdn.example/bnp.png", maxConsentDays: 90 }] }],
 ])
 
+let offline = false
 const fxReads = []
 globalThis.__READ_CONCURRENCY_MOCK__ = {
   rates: async (base) => {
     fxReads.push(base)
+    if (offline) throw new Error("offline")
     return { at: Date.now(), rates: { EUR: 1, USD: 2, [base]: 1 } }
   },
   db: drizzle({ prepare: statement, batch: (writes) => Promise.all(writes.map(write => write.run())) }),
@@ -67,6 +71,7 @@ globalThis.__READ_CONCURRENCY_MOCK__ = {
 }
 
 const mocks = {
+  "./connections": "export const summaryColumns = {}, toConnectionSummary = () => {};",
   "vite-hub/database": "export const db = globalThis.__READ_CONCURRENCY_MOCK__.db; export const defineDatabase = (x) => x;",
   "vite-hub/kv": "export const kv = globalThis.__READ_CONCURRENCY_MOCK__.kv;",
   "vite-hub/cache": "export const defineCachedFunction = () => globalThis.__READ_CONCURRENCY_MOCK__.rates;",
@@ -97,6 +102,8 @@ const { accountDetail, accountSummary, balanceHistory, listAccounts } = await im
 const { listGoals } = await import("../server/utils/goals.ts")
 const { moneyFlow } = await import("../server/utils/flow.ts")
 const { listBudgets } = await import("../server/utils/budgets.ts")
+const { listAlerts } = await import("../server/utils/alerts.ts")
+const { forecast } = await import("../server/utils/forecast.ts")
 aliases.deregister()
 
 const now = Date.now()
@@ -116,6 +123,58 @@ sqlite.prepare("INSERT INTO goal (id, household_id, owner_id, name, icon, target
   .run("g-1", "hh", "Reserve", "i-lucide-target", 100000, 50000, "acc-1", now)
 
 const who = { userId: "u1", householdId: "hh", role: "owner", via: "browser" }
+
+test("startup reads recurring payments once and matches the full forecast and carried budget without FX", async (t) => {
+  sqlite.exec("SAVEPOINT alerts")
+  t.after(() => sqlite.exec("ROLLBACK TO alerts; RELEASE alerts"))
+  sqlite.exec(`
+    UPDATE household_settings SET currency = 'CHF';
+    UPDATE financial_account SET currency = 'CHF', balance_minor = 100;
+    UPDATE budget_version SET effective_month = strftime('%Y-%m','now','start of month','-1 month'), carry_enabled = 1;
+    UPDATE "transaction" SET date = date('now'), currency = 'CHF', amount_minor = -58000;
+    INSERT INTO recurring (id, household_id, account_id, key, name, amount_minor, previous_amount_minor, currency, cadence, last_date, next_date, occurrences)
+      VALUES ('bill', 'hh', 'acc-1', 'out:bill', 'Bill', -5000, -4000, 'CHF', 'monthly', date('now','-30 days'), date('now','+1 day'), 4);
+  `)
+  reads.length = 0
+  const result = await listAlerts(who)
+  assert.equal(reads.filter(sql => sql.includes('from "recurring"')).length, 1)
+  assert.ok(!reads.some(sql => /from "(balance_snapshot|goal)"/.test(sql)))
+  assert.ok(!fxReads.includes("CHF"))
+  assert.equal(result.open, 4)
+  const alert = kind => result.alerts.find(row => row.kind === kind)
+  assert.equal(alert("price_increase").percent, 25)
+  assert.equal(alert("large_transaction").amountMinor, -58000)
+  assert.equal(alert("budget").amountMinor, 60000)
+  assert.equal(alert("budget").amountMinor, (await listBudgets(who, "household")).items[0].availableMinor)
+  const ahead = await forecast(who, "household", 2)
+  assert.equal(alert("low_balance").balanceMinor, ahead.days.find(day => day.date > ahead.today && day.balanceMinor < 0).balanceMinor)
+})
+
+test("foreign payments hidden from a member do not trigger FX, and visible ones retry after an outage", async (t) => {
+  sqlite.exec("SAVEPOINT payments")
+  t.after(() => {
+    offline = false
+    sqlite.exec("ROLLBACK TO payments; RELEASE payments")
+  })
+  sqlite.exec(`
+    UPDATE household_settings SET currency = 'AUD';
+    UPDATE financial_account SET currency = 'AUD';
+    UPDATE budget_version SET effective_month = strftime('%Y-%m','now');
+    UPDATE "transaction" SET date = date('now'), currency = 'USD', amount_minor = -80000, hidden = 1;
+  `)
+  offline = true
+  assert.equal((await listAlerts({ ...who, userId: "u2" })).open, 0)
+  assert.ok(!fxReads.includes("AUD"))
+  const failed = await listAlerts(who)
+  assert.equal(failed.alerts.find(row => row.kind === "budget").spentMinor, 80000)
+  assert.equal(fxReads.filter(base => base === "AUD").length, 1)
+  offline = false
+  const recovered = await listAlerts(who)
+  assert.equal(recovered.alerts.find(row => row.kind === "budget").spentMinor, 40000)
+  assert.ok(!recovered.alerts.some(row => row.kind === "large_transaction"))
+  assert.deepEqual(await listAlerts(who), recovered)
+  assert.equal(fxReads.filter(base => base === "AUD").length, 2)
+})
 
 test("only visible foreign balances need rates, and the same rates serve list, summary and detail", async (t) => {
   sqlite.exec("SAVEPOINT balances")

@@ -3,12 +3,12 @@ import { db } from "vite-hub/database"
 import type { PlanningForecast } from "#shared/planning"
 import { category, connection, financialAccount, transaction } from "../databases/default"
 import { visibleTransactions, type Scope } from "./access"
-import { balanceHistory, baseCurrency, selectAccounts } from "./accounts"
+import { balanceHistory, baseCurrency, selectAccounts, type Converter } from "./accounts"
 import { addDays, todayIso } from "./dates"
 import { buildForecast, combineHistory, averagingPeriod, type CoreAccount } from "./forecast-core"
 import type { Member } from "./identity"
 import { seriesKey, WINDOW_DAYS } from "./recurring-core"
-import { listRecurringRows } from "./recurring"
+import { listRecurringRows, type ListedRecurring } from "./recurring"
 import { flowRows } from "./transactions"
 import { listGoals } from "./goals"
 import { listBudgets } from "./budgets"
@@ -28,26 +28,8 @@ const liquid = and(
  * with a likely range around it (server/utils/forecast-core.ts). Everything reads through `visibleAccounts` and
  * `visibleTransactions`: another member's private accounts and hidden transactions never shape it.
  */
-export async function forecast(who: Member, scope: Scope, months: number, budgetsPromise = listBudgets(who, scope)): Promise<PlanningForecast> {
-  const today = todayIso()
-  // The actual balance for about half as long as the forecast looks ahead, at least 45 days and at most 180.
-  const historyDays = Math.min(180, Math.max(45, Math.round((months * 30.4) / 2)))
-  const basePromise = baseCurrency(who)
-  const rowsPromise = selectAccounts(who, scope, liquid).then((all) => all.filter((row) => row.provider !== "stripe"))
-  const [
-    { currency, convert },
-    rows,
-    categoryRows,
-    [oldest],
-    connections,
-    goals,
-    budgets,
-    recurringRows,
-    fx,
-    transactions,
-    balances,
-  ] = await Promise.all([
-    basePromise,
+export async function readProjection(who: Member, scope: Scope, today: string, rowsPromise = liquidAccounts(who, scope)) {
+  const [rows, categoryRows, [oldest], transactions] = await Promise.all([
     rowsPromise,
     db.select({ id: category.id, kind: category.kind }).from(category).where(eq(category.householdId, who.householdId)),
     db
@@ -55,23 +37,19 @@ export async function forecast(who: Member, scope: Scope, months: number, budget
       .from(transaction)
       .innerJoin(financialAccount, eq(financialAccount.id, transaction.accountId))
       .where(and(visibleTransactions(who, scope), liquid)),
-    db.select({ id: connection.id, lastSyncedAt: connection.lastSyncedAt }).from(connection).where(eq(connection.householdId, who.householdId)),
-    listGoals(who),
-    budgetsPromise,
-    basePromise.then(({ convert }) => listRecurringRows(who, scope, convert)),
-    basePromise.then(({ currency }) => ratesWithTime(currency)),
     rowsPromise.then((filtered) =>
       filtered.length ? flowRows(who, { scope, from: addDays(today, -WINDOW_DAYS), to: today, accounts: liquid, includeTransfers: true }) : [],
     ),
-    rowsPromise.then((filtered) =>
-      balanceHistory(
-        filtered.map((row) => row.account.id),
-        addDays(today, -historyDays),
-        addDays(today, -1),
-      ),
-    ),
   ])
+  return { today, rows, categoryRows, oldest, transactions }
+}
 
+function liquidAccounts(who: Member, scope: Scope) {
+  return selectAccounts(who, scope, liquid).then((all) => all.filter((row) => row.provider !== "stripe"))
+}
+
+export function projectionInputs(data: Awaited<ReturnType<typeof readProjection>>, recurringRows: ListedRecurring[], convert: Converter) {
+  const { today, rows, categoryRows, oldest, transactions } = data
   const accounts: CoreAccount[] = rows.map((row) => ({
     id: row.account.id,
     name: row.account.name,
@@ -99,6 +77,50 @@ export async function forecast(who: Member, scope: Scope, months: number, budget
       status: row.status as "detected" | "confirmed",
     }))
 
+  return {
+    today,
+    accounts,
+    series,
+    rows: transactions.map((row) => ({
+      transactionId: row.transactionId,
+      accountId: row.accountId,
+      date: row.date,
+      amountMinor: convert(row.amountMinor, row.currency),
+      transfer: row.categoryKind === "transfer",
+      refund: row.amountMinor > 0 && row.categoryKind === "expense",
+      key: row.date <= today ? seriesKey(row) : null,
+    })),
+    since: oldest?.date ?? null,
+  }
+}
+
+export async function forecast(who: Member, scope: Scope, months: number): Promise<PlanningForecast> {
+  const today = todayIso()
+  // The actual balance for about half as long as the forecast looks ahead, at least 45 days and at most 180.
+  const historyDays = Math.min(180, Math.max(45, Math.round((months * 30.4) / 2)))
+  const basePromise = baseCurrency(who)
+  const rowsPromise = liquidAccounts(who, scope)
+  const [{ currency, convert }, data, connections, goals, budgets, recurringRows, fx, balances] = await Promise.all([
+    basePromise,
+    readProjection(who, scope, today, rowsPromise),
+    db.select({ id: connection.id, lastSyncedAt: connection.lastSyncedAt }).from(connection).where(eq(connection.householdId, who.householdId)),
+    listGoals(who),
+    listBudgets(who, scope),
+    basePromise.then(({ convert }) => listRecurringRows(who, scope, convert)),
+    basePromise.then(({ currency }) => ratesWithTime(currency)),
+    rowsPromise.then((filtered) =>
+      balanceHistory(
+        filtered.map((row) => row.account.id),
+        addDays(today, -historyDays),
+        addDays(today, -1),
+      ),
+    ),
+  ])
+
+  const { rows, oldest, transactions } = data
+  const inputs = projectionInputs(data, recurringRows, convert)
+  const { series } = inputs
+  const accountIds = new Set(rows.map(({ account }) => account.id))
   const history = combineHistory(
     rows.map((row) => ({
       currentMinor: convert(row.account.balanceMinor, row.account.currency),
@@ -132,22 +154,6 @@ export async function forecast(who: Member, scope: Scope, months: number, budget
       protectedGoals: goals.flatMap(goal => !goal.completedAt && !goal.fundingUnavailable && !goal.allocationNeedsReview && goal.accountId && accountIds.has(goal.accountId) ? [{ id: goal.id, name: goal.name, accountId: goal.accountId, allocatedMinor: goal.progressMinor, monthlyNeededMinor: goal.monthlyNeededMinor ?? 0 }] : []),
       budgetMonthlyMinor: budgets.items.length ? Math.max(0, Math.round(budgetTotal - recurringBudgeted + unbudgetedMinor)) : null,
     },
-    ...buildForecast({
-      today,
-      months,
-      accounts,
-      series,
-      rows: transactions.map((row) => ({
-        transactionId: row.transactionId,
-        accountId: row.accountId,
-        date: row.date,
-        amountMinor: convert(row.amountMinor, row.currency),
-        transfer: row.categoryKind === "transfer",
-        refund: row.amountMinor > 0 && row.categoryKind === "expense",
-        key: row.date <= today ? seriesKey(row) : null,
-      })),
-      since: oldest?.date ?? null,
-      history,
-    }),
+    ...buildForecast({ ...inputs, months, history }),
   }
 }

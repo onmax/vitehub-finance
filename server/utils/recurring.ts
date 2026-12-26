@@ -101,7 +101,7 @@ async function detectAccount(householdId: string, account: { id: string; currenc
   await writeBatches(writes)
 }
 
-interface ListedRecurring extends RecurringItem {
+export interface ListedRecurring extends RecurringItem {
   item: Recurring
   accountId: string
   accountArchived: boolean
@@ -110,7 +110,11 @@ interface ListedRecurring extends RecurringItem {
 
 /** Recurring rows on the caller's visible accounts, non-dismissed first, the most expensive first. */
 export async function listRecurringRows(who: Member, scope: Scope, convert: Converter, id?: string): Promise<ListedRecurring[]> {
-  const rows = await db
+  return recurringItems(await readRecurring(who, scope, id), convert)
+}
+
+export async function readRecurring(who: Member, scope: Scope, id?: string) {
+  return db
     .select({
       row: recurring,
       accountName: financialAccount.name,
@@ -123,6 +127,9 @@ export async function listRecurringRows(who: Member, scope: Scope, convert: Conv
     .innerJoin(users, eq(users.id, financialAccount.ownerId))
     .where(and(visibleAccounts(who, scope), eq(recurring.householdId, who.householdId), id ? eq(recurring.id, id) : undefined))
     .orderBy(desc(recurring.lastDate))
+}
+
+export function recurringItems(rows: Awaited<ReturnType<typeof readRecurring>>, convert: Converter): ListedRecurring[] {
   const listed = rows.map(({ row, accountName, accountArchived, ownerId, ownerName }) => {
     const item: Recurring = {
       id: row.id,
@@ -169,15 +176,19 @@ export async function recurringOverview(who: Member, scope: Scope): Promise<Recu
       totals.yearlyOutMinor += convert(-row.amountMinor * PER_YEAR[row.cadence], row.currency)
     } else totals.monthlyInMinor += row.monthlyMinor
   }
-  const insights = findInsights(rows, {
+  const insights = recurringInsights(rows, currency, convert, subscriptions?.id ?? null)
+  return { currency, items: rows.map((row) => row.item), totals, insights }
+}
+
+export function recurringInsights(rows: ListedRecurring[], currency: string, convert: Converter, subscriptionsCategoryId: string | null) {
+  return findInsights(rows, {
     currency,
     convert,
     // English like the rest of the UI copy, whatever locale the server process has.
     format: (minor, code) => formatMoney(minor, code, { locale: "en" }),
-    subscriptionsCategoryId: subscriptions?.id ?? null,
+    subscriptionsCategoryId,
     largeMonthlyMinor: convert(3000, "EUR"),
   })
-  return { currency, items: rows.map((row) => row.item), totals, insights }
 }
 
 /** Confirm or dismiss a series on an account the caller may edit. */
