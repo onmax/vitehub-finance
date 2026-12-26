@@ -105,7 +105,8 @@ export function ruleActionsFromHaystack(rules: CompiledRule[], haystack: string)
 /**
  * What the rules do to a row. A rule matches when its `match` (case-insensitive) starts a word in the description or
  * counterparty, and each rule does its own part: the longest matching rule with a category gives the category, and any
- * matching rule that excludes excludes it. server/utils/categorize.ts `ruleMatches` is the same test in SQL.
+ * matching rule that excludes excludes it. server/utils/categorize.ts `ruleMatches` does the bulk update in SQL and takes
+ * fewer characters before a match (see there).
  */
 export function ruleActions(rules: Rule[], row: { description: string; counterparty?: string | null }) {
   const haystack = `${row.description.toLowerCase()}\n${(row.counterparty ?? "").toLowerCase()}`
