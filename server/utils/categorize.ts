@@ -6,7 +6,7 @@ import { ruleActions, sqliteLowerForms } from "../providers/dedupe"
 import { chunks } from "./finance-lifecycle"
 
 /** The accounts someone may categorize: shared/access.ts `canEdit`, as SQL. */
-function editableAccounts(who: Pick<Member, "userId" | "householdId">): SQL {
+export function editableAccounts(who: Pick<Member, "userId" | "householdId">): SQL {
   return and(
     eq(financialAccount.householdId, who.householdId),
     or(
