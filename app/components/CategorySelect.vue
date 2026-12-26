@@ -20,11 +20,13 @@ const props = withDefaults(
 )
 const model = defineModel<string | null | undefined>()
 const { items: all, find } = useCategories()
-const items = computed(() =>
-  all.value
-    .filter((item) => (item.id === null ? props.allowNone : !props.kinds || props.kinds.includes(item.kind)))
-    .map((item) => (item.id === null && props.noneLabel ? { ...item, name: props.noneLabel } : item)),
-)
+const items = computed(() => {
+  const { allowNone, kinds, noneLabel } = props
+  if (allowNone && !kinds && !noneLabel) return all.value
+  return all.value
+    .filter((item) => (item.id === null ? allowNone : !kinds || kinds.includes(item.kind)))
+    .map((item) => (item.id === null && noneLabel ? { ...item, name: noneLabel } : item))
+})
 const selected = computed(() => find(model.value))
 const ghost = computed(() => props.variant === "ghost")
 // The tile sits 6px in and the row pulls back by as much, so the tile starts where the column does; the text starts
