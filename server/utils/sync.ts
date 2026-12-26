@@ -1,4 +1,4 @@
-import { and, eq, exists, inArray, min, sql } from "drizzle-orm"
+import { and, eq, exists, inArray, min, sql, type SQL } from "drizzle-orm"
 import { createLogger, type RequestLogger } from "evlog"
 import { db, useLeases } from "vite-hub/database"
 import { balanceSnapshot, connection, financialAccount, householdSettings, rule, syncRun, transaction, transactionActivity } from "../databases/default"
@@ -182,6 +182,7 @@ interface HoldingsHistory {
 }
 
 interface Context {
+  currentDelivery?: SQL
   row: typeof connection.$inferSelect
   household: { currency: string; shareNewAccounts: boolean }
   rules: Rule[]
@@ -192,7 +193,7 @@ interface Context {
 
 /** One provider account into the database: the account row, its holdings, balance, snapshot, and new transactions. */
 async function applyAccount(context: Context, remote: ProviderAccount, checkLease: () => Promise<void>) {
-  const { row, household } = context
+  const { row, household, currentDelivery } = context
   const hasHoldings = remote.holdings !== undefined
   const holdings = hasHoldings ? await valueHoldings(remote.holdings!, household.currency) : []
   // A crypto account is worth its holdings in the household's currency.
@@ -237,10 +238,13 @@ async function applyAccount(context: Context, remote: ProviderAccount, checkLeas
         ...(balance === undefined ? {} : { balanceMinor: balance, balanceUpdatedAt: now }),
         ...(remote.paymentBalance === undefined ? {} : { paymentBalance: remote.paymentBalance }),
       })
-      .where(eq(financialAccount.id, account.id))
+      .where(and(eq(financialAccount.id, account.id), currentDelivery))
+      .returning({ id: financialAccount.id })
     // D1 commits the balance and today's snapshot together in one request.
-    if (hasHoldings) await update
-    else await db.batch([update, recordSnapshot(account.id, balance ?? account.balanceMinor)])
+    const updated = hasHoldings
+      ? await update
+      : (await db.batch([update, recordSnapshot(account.id, balance ?? account.balanceMinor, undefined, currentDelivery)]))[0]
+    if (currentDelivery && !updated.length) throw new SyncLeaseBusy()
   }
   if (hasHoldings) {
     await checkLease()
@@ -249,7 +253,7 @@ async function applyAccount(context: Context, remote: ProviderAccount, checkLeas
   }
   if (!existing || hasHoldings) {
     await checkLease()
-    await recordSnapshot(account.id, balance ?? account.balanceMinor)
+    await recordSnapshot(account.id, balance ?? account.balanceMinor, undefined, currentDelivery)
   }
   // A broker's own daily values fill the chart's past; only days without a snapshot, so it runs every time.
   if (hasHoldings && remote.dailyValues?.length) await backfillDailyValues(account.id, currency, remote.dailyValues)
@@ -438,10 +442,11 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
   // The lease lookup can race a redelivery. Commit both updates together only while this
   // delivery still owns the running row. A lost commit response must never undo success.
   const running = and(eq(syncRun.id, runId), eq(syncRun.status, "running"), leaseId ? eq(syncRun.startedAt, startedAt) : undefined)
+  // Check again inside the write in case a retry took over while the request was in flight.
+  const current = exists(db.select({ id: syncRun.id }).from(syncRun).where(running))
   async function finish(connectionChanges: Partial<typeof connection.$inferInsert>, outcome: Partial<typeof syncRun.$inferInsert>) {
-    const current = db.select({ id: syncRun.id }).from(syncRun).where(running)
     await db.batch([
-      db.update(connection).set(connectionChanges).where(and(eq(connection.id, connectionId), exists(current))),
+      db.update(connection).set(connectionChanges).where(and(eq(connection.id, connectionId), current)),
       db.update(syncRun).set({ ...outcome, finishedAt: new Date() }).where(running),
     ])
   }
@@ -489,6 +494,7 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
     const [settings] = await db.select().from(householdSettings).where(eq(householdSettings.householdId, row.householdId)).limit(1)
     const existingRows = await db.select().from(financialAccount).where(eq(financialAccount.connectionId, row.id))
     const context: Context = {
+      currentDelivery: leaseId ? current : undefined,
       row,
       household: { currency: settings?.currency ?? "EUR", shareNewAccounts: settings?.shareNewAccounts ?? true },
       rules: await householdRules(row.householdId),

@@ -35,6 +35,7 @@ const world = (globalThis.__QUEUED_SYNC__ = {
   db: drizzle({
     prepare: (sql) => statement(sql),
     async batch(statements) {
+      await world.beforeBatch?.()
       let results
       sqlite.exec("BEGIN")
       try {
@@ -246,8 +247,8 @@ for (const outcome of ["success", "failure"]) {
   })
 }
 
-for (const table of ["financial_account", "balance_snapshot"]) {
-  test(`lease loss after updating ${table} preserves both accounts and their latest snapshots`, async () => {
+for (const table of [null, "financial_account", "balance_snapshot"]) {
+  test(`lease loss ${table ? `after updating ${table}` : "before the batch reaches D1"} preserves both accounts and their latest snapshots`, async () => {
     const accounts = (amount) => ["a", "b"].map((externalId, index) => ({
       externalId, name: externalId, kind: "checking", currency: "EUR", balanceMinor: amount + index,
     }))
@@ -258,11 +259,13 @@ for (const table of ["financial_account", "balance_snapshot"]) {
     await dispatchSync("c1", "manual")
     const [message] = world.messages
     let retry
-    // Lose the lease after either statement. A retry can only start once the batch commits.
-    sqlite.exec(`CREATE TEMP TRIGGER lose_lease AFTER UPDATE ON ${table} BEGIN DELETE FROM vitehub_leases; END`)
-    world.afterBatch = async () => {
-      world.afterBatch = undefined
-      sqlite.exec("DROP TRIGGER lose_lease")
+    // A retry can take over in transit or just after D1 commits the two statements.
+    if (table) sqlite.exec(`CREATE TEMP TRIGGER lose_lease AFTER UPDATE ON ${table} BEGIN DELETE FROM vitehub_leases; END`)
+    const hook = table ? "afterBatch" : "beforeBatch"
+    world[hook] = async () => {
+      world[hook] = undefined
+      if (table) sqlite.exec("DROP TRIGGER lose_lease")
+      else sqlite.exec("DELETE FROM vitehub_leases")
       assert.equal(sqlite.prepare("SELECT count(*) AS n FROM vitehub_leases").get().n, 0)
       world.bank = async () => ({ accounts: accounts(200) })
       retry = await deliveryAction(message, 2)
