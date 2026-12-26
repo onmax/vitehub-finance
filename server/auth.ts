@@ -17,6 +17,7 @@ import { DISABLED_AUTH_PATHS } from "./utils/disabled-auth-paths"
 import { pendingInvitation, signUpRefusal } from "./utils/sign-up"
 import { erasePeople, householdsOf } from "./utils/erase"
 import { emailLanguage, requestLanguage } from "./utils/language"
+import { reuseOptions } from "./utils/reuse-options"
 import { translator } from "./utils/translate"
 import { isLocale } from "../shared/locale"
 import { CURRENCIES } from "../shared/money"
@@ -45,7 +46,7 @@ import { createHousehold } from "./utils/household"
  * MCP clients connect through OAuth 2.1 (ViteHub's `mcpOAuth`: tokens signed by `jwt`, scoped to `<origin>/mcp`). Scripts
  * that can't do OAuth use a personal API key (`apiKey`) as a bearer token instead.
  */
-export default defineAuth(({ env, requestOrigin }) => ({
+const auth = defineAuth(({ env, requestOrigin }) => ({
   appName: "ViteHub Finance",
   baseURL: requestOrigin,
   secret: env.auth.secret.unseal(),
@@ -187,5 +188,8 @@ export default defineAuth(({ env, requestOrigin }) => ({
     }),
   ],
 }))
+auth.options = reuseOptions(auth.options, ({ env, requestOrigin }) => [requestOrigin, env.auth.secret.unseal(), env.finance.allowedEmails?.unseal()])
+
+export default auth
 
 const demoLocked = () => new APIError("FORBIDDEN", { message: DEMO_LOCKED, code: "DEMO_LOCKED" })
