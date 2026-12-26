@@ -64,23 +64,60 @@ async function coingecko(symbols: string[], currency: string): Promise<Record<st
 // Kraken names Bitcoin XBT; other common coins keep their tickers.
 const KRAKEN_NAMES: Record<string, string> = { BTC: "XBT" }
 
-/** Last trade prices from Kraken's public ticker, one pair per call (an unknown pair fails the whole request). */
-async function kraken(symbols: string[], currency: string): Promise<Record<string, number | null>> {
-  const result: Record<string, number | null> = {}
-  for (const symbol of symbols) {
-    const pair = `${KRAKEN_NAMES[symbol] ?? symbol}${currency}`
+// Kraken's full ticker uses internal pair keys. New markets (e.g. ETHCHF) use the plain pair.
+const LEGACY_BASE: Record<string, string> = {
+  XBT: "XXBT", ETH: "XETH", ETC: "XETC", LTC: "XLTC", MLN: "XMLN", XLM: "XXLM", XMR: "XXMR", XRP: "XXRP", ZEC: "XZEC", USDT: "USDT",
+}
+
+interface Ticker {
+  c?: [string, string]
+}
+
+function lastTrade(ticker?: Ticker) {
+  const value = Array.isArray(ticker?.c) ? ticker.c[0] : undefined
+  return typeof value === "string" && value.trim() ? Number(value) : NaN
+}
+
+async function krakenTicker(pair?: string) {
+  const query = pair ? `?pair=${encodeURIComponent(pair)}` : ""
+  // One dropped snapshot can leave an entire account unpriced. Share the deadline across both attempts.
+  const signal = AbortSignal.timeout(6000)
+  for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const response = await fetch(`https://api.kraken.com/0/public/Ticker?pair=${encodeURIComponent(pair)}`, {
+      const response = await fetch(`https://api.kraken.com/0/public/Ticker${query}`, {
         headers: { accept: "application/json", "user-agent": USER_AGENT },
-        signal: AbortSignal.timeout(6000),
+        signal,
       })
-      const body = (await response.json()) as { error?: string[]; result?: Record<string, { c?: [string, string] }> }
-      const ticker = body.result ? Object.values(body.result)[0] : undefined
-      const price = ticker?.c ? Number(ticker.c[0]) : NaN
-      result[symbol] = Number.isFinite(price) && price > 0 ? price : null
-    } catch {
-      result[symbol] = null
+      if (!response.ok) return null
+      const body = (await response.json()) as { result?: Record<string, Ticker>; error?: string[] } | null
+      if (!body || (body.error !== undefined && (!Array.isArray(body.error) || body.error.length))) return null
+      const { result } = body
+      if (!result || typeof result !== "object" || Array.isArray(result)) return null
+      return Object.values(result).some(ticker => Number.isFinite(lastTrade(ticker))) ? result : null
+    } catch (error) {
+      if (pair || signal.aborted || !(error instanceof TypeError)) return null
     }
+  }
+  return null
+}
+
+/** An unknown pair rejects a comma-separated request. For large lookups read the whole market once. */
+async function kraken(symbols: string[], currency: string): Promise<Record<string, number | null> | null> {
+  const result: Record<string, number | null> = {}
+  const bulk = symbols.length >= 10
+  const market = bulk ? await krakenTicker() : null
+  if (bulk && !market) return null
+  for (const symbol of symbols) {
+    const base = KRAKEN_NAMES[symbol] ?? symbol
+    let ticker: Ticker | undefined
+    if (market) {
+      ticker = market[(base === "DOGE" ? "XDG" : base) + currency]
+      if (!ticker && LEGACY_BASE[base]) ticker = market[LEGACY_BASE[base] + "Z" + currency]
+    } else {
+      ticker = Object.values((await krakenTicker(base + currency)) ?? {})[0]
+    }
+    const price = lastTrade(ticker)
+    result[symbol] = Number.isFinite(price) && price > 0 ? price : null
   }
   return result
 }
@@ -141,8 +178,9 @@ export async function quotes(symbols: string[], currency: string): Promise<Recor
     const fallback = unanswered.length ? await kraken(unanswered, currency) : {}
     const writes: Promise<void>[] = []
     for (const symbol of missing) {
-      const answered = symbol in METALS ? metal : fresh
-      const price = answered?.[symbol] ?? fallback[symbol] ?? null
+      const isMetal = symbol in METALS
+      const price = (isMetal ? metal?.[symbol] : fresh?.[symbol] ?? fallback?.[symbol]) ?? null
+      const answered = isMetal ? metal : fresh && fallback
       if (price !== null || answered) {
         out[symbol] = price
         writes.push(

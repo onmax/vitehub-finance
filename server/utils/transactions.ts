@@ -13,7 +13,8 @@ import type { Transaction, TransactionPage } from "#shared/api"
 import { canEdit, canHide, canSeeTransaction } from "#shared/access"
 import { category, financialAccount, member, transaction, user as users } from "../databases/default"
 import { requireAccount, visibleTransactions, visibleTransactionsByAccount, visibleTransactionsById, type Scope } from "./access"
-import { baseCurrency, type Converter } from "./accounts"
+import { householdCurrency, type Converter } from "./accounts"
+import { converterTo } from "./fx"
 import { applyRule, ensureRule, textMatches } from "./categorize"
 import { similarMatch } from "./rule-suggestions-core"
 import { decodeCursor, encodeCursor } from "./cursor"
@@ -194,7 +195,9 @@ export async function searchTransactions(
   const totalsSource = assigned ? source : { account: source.account, visible: visibleTransactionsByAccount(who, scope) }
   const totalsPromise =
     options.totals !== false
-      ? Promise.all([baseCurrency(who), sumMatchRows(totalsSource, and(...conditions))]).then(([{ convert }, matchRows]) => {
+      ? Promise.all([householdCurrency(who.householdId), sumMatchRows(totalsSource, and(...conditions))]).then(async ([currency, matchRows]) => {
+          const needsRates = matchRows.some((row) => row.currency !== currency && (row.inMinor > 0 || row.outMinor > 0))
+          const convert: Converter = needsRates ? await converterTo(currency) : (minor) => minor
           const sums = sumMatchesFromRows(matchRows, convert)
           return filters.hideExcluded ? { ...sums, count: sums.count - sums.excluded } : { ...sums, excluded: 0 }
         })
