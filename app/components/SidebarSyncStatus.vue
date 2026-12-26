@@ -13,10 +13,12 @@ const { data: status, refresh } = useFetch<SyncStatus | null>("/api/sync/status"
 const syncing = computed(() => status.value?.syncing ?? [])
 const attention = computed(() => status.value?.attention ?? [])
 
+const sidebar = getCurrentScope()
 const { start } = useTimeoutFn(
   async () => {
     if (document.visibilityState === "visible") await refresh().catch(() => {})
-    start()
+    // Leaving during a refresh cancels the request, but its promise still settles.
+    if (sidebar?.active) start()
   },
   () => (syncing.value.length ? 3000 : 60_000),
 )
