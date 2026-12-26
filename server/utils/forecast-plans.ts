@@ -6,22 +6,25 @@ import type { SavedForecastPlan } from '#shared/planning'
 import { recurring } from '../databases/default/index'
 import { forecastPlan } from '../databases/default/planning'
 import { requireAccount, visibleAccountIds } from './access'
+import { chunks } from './finance-lifecycle'
 import { HTTPError } from './http-error'
 import type { Member } from './identity'
 
 export { PlanBody } from '#shared/planning-validation'
 import { PlanBody } from '#shared/planning-validation'
 
-async function referencedAccounts(who: Member, scenario: ForecastScenario) {
-  const ids = new Set([scenario.accountId, scenario.oneOff?.accountId, ...(scenario.events ?? []).map(event => event.accountId)].filter((id): id is string => !!id))
-  const skipped = [...new Set(scenario.skip)]
-  for (let index = 0; index < skipped.length; index += 80) {
-    const batch = skipped.slice(index, index + 80)
-    const series = await db.select({ id: recurring.id, accountId: recurring.accountId }).from(recurring).where(and(eq(recurring.householdId, who.householdId), inArray(recurring.id, batch)))
-    if (series.length !== batch.length) throw new HTTPError({ status: 404, statusText: 'No such recurring payment.' })
-    for (const item of series) ids.add(item.accountId)
-  }
-  return [...ids]
+/** The account of each recurring payment these scenarios skip, by its id. One that's gone, or another household's, has none. */
+async function skippedAccounts(who: Member, scenarios: ForecastScenario[]) {
+  const skipped = [...new Set(scenarios.flatMap(scenario => scenario.skip))]
+  const series = await Promise.all(chunks(skipped).map(ids => db.select({ id: recurring.id, accountId: recurring.accountId }).from(recurring).where(and(eq(recurring.householdId, who.householdId), inArray(recurring.id, ids)))))
+  return new Map(series.flat().map(row => [row.id, row.accountId]))
+}
+
+/** Every account a scenario names, or null when it skips a recurring payment that's gone. */
+function referencedAccounts(scenario: ForecastScenario, accountOf: Map<string, string>) {
+  const skipped = scenario.skip.map(id => accountOf.get(id))
+  if (skipped.includes(undefined)) return null
+  return [...new Set([scenario.accountId, scenario.oneOff?.accountId, ...(scenario.events ?? []).map(event => event.accountId), ...skipped].filter((id): id is string => !!id))]
 }
 
 const present = (row: typeof forecastPlan.$inferSelect): SavedForecastPlan => ({ id: row.id, name: row.name, ownerId: row.ownerId, visibility: row.visibility, scenario: row.scenario, updatedAt: row.updatedAt.toISOString() })
@@ -29,21 +32,14 @@ const present = (row: typeof forecastPlan.$inferSelect): SavedForecastPlan => ({
 export async function listForecastPlans(who: Member) {
   const rows = await db.select().from(forecastPlan).where(and(eq(forecastPlan.householdId, who.householdId), or(eq(forecastPlan.ownerId, who.userId), eq(forecastPlan.visibility, 'household'))))
   const visible = new Set(await visibleAccountIds(who))
-  const result: SavedForecastPlan[] = []
-  for (const row of rows) {
-    // Recheck every read: an account can become private after the plan was shared.
-    try {
-      const ids = await referencedAccounts(who, row.scenario)
-      if (ids.every(id => visible.has(id))) result.push(present(row))
-    } catch (error) {
-      if (!(error instanceof HTTPError) || error.status !== 404) throw error
-    }
-  }
-  return result
+  const accountOf = await skippedAccounts(who, rows.map(row => row.scenario))
+  // Recheck every read: an account can become private after the plan was shared.
+  return rows.filter(row => referencedAccounts(row.scenario, accountOf)?.every(id => visible.has(id))).map(present)
 }
 
 export async function saveForecastPlan(who: Member, input: v.InferOutput<typeof PlanBody>, id?: string) {
-  const ids = await referencedAccounts(who, input.scenario)
+  const ids = referencedAccounts(input.scenario, await skippedAccounts(who, [input.scenario]))
+  if (!ids) throw new HTTPError({ status: 404, statusText: 'No such recurring payment.' })
   for (const accountId of ids) {
     const account = await requireAccount(who, accountId)
     if (input.visibility === 'household' && account.visibility !== 'household') throw new HTTPError({ status: 400, statusText: 'Shared plans require shared accounts.' })

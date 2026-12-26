@@ -92,6 +92,8 @@ const { bulkUpdateTransactions, undoTransactionBulk } = await import("../server/
 const { insertTransactions } = await import("../server/utils/sync.ts")
 const { detectTransfers } = await import("../server/utils/transfers.ts")
 const { detectRecurring } = await import("../server/utils/recurring.ts")
+const { remapReviewCategories } = await import("../server/utils/finance-lifecycle.ts")
+const { listForecastPlans } = await import("../server/utils/forecast-plans.ts")
 aliases.deregister()
 
 const now = Date.now()
@@ -235,4 +237,40 @@ test("detectRecurring updates, inserts and removes series in one batch per accou
   assert.equal(rows["out:streamco alpha"].status, "confirmed")
   assert.equal(rows["out:streamco alpha"].m, 1, "a confirmed series keeps its values")
   assert.ok(rows["out:streamco alpha"].n > "2020-01-01", "but its next date moves past today")
+})
+
+test("a deleted category leaves every split transaction in one batch", async () => {
+  const insReview = sqlite.prepare("INSERT INTO transaction_review (transaction_id, splits, revision) VALUES (?, ?, 'before')")
+  for (let i = 0; i < 40; i++) {
+    insTx.run(`split-${i}`, `dk-split-${i}`, -1000, `Split ${i}`, now)
+    insReview.run(`split-${i}`, JSON.stringify([{ categoryId: "cat-food", amountMinor: -600 }, { categoryId: i % 2 ? "cat-gone" : "cat-work", amountMinor: -400 }]))
+  }
+  resetCounts()
+  await remapReviewCategories("hh", new Map([["cat-gone", null]]))
+  assert.equal(d1Calls, 2)
+  const rows = sqlite.prepare("SELECT r.splits, r.revision, t.category_locked AS locked FROM transaction_review r JOIN \"transaction\" t ON t.id = r.transaction_id WHERE t.id LIKE 'split-%' ORDER BY t.rowid").all()
+  rows.forEach((row, i) => {
+    assert.deepEqual(JSON.parse(row.splits).map((part) => part.categoryId), ["cat-food", i % 2 ? null : "cat-work"])
+    assert.equal(row.revision !== "before", i % 2 === 1)
+    assert.equal(row.locked, 1)
+  })
+})
+
+test("saved plans are read together, without those that name a hidden account or a payment that's gone", async () => {
+  sqlite.prepare("INSERT INTO user (id, name, email, email_verified, created_at, updated_at) VALUES ('u2', 'Bo', 'bo@example.com', 1, ?, ?)").run(now, now)
+  sqlite.prepare("INSERT INTO financial_account (id, household_id, owner_id, name, institution, kind, currency, balance_minor, visibility, household_permission, include_in_net_worth, archived, created_at) VALUES ('acc-private', 'hh', 'u2', 'Private', 'ING', 'checking', 'EUR', 0, 'private', 'view', 1, 0, ?)").run(now)
+  const insSeries = sqlite.prepare("INSERT INTO recurring (id, household_id, account_id, key, name, amount_minor, currency, cadence, next_date, last_date, occurrences) VALUES (?, 'hh', ?, ?, ?, -100, 'EUR', 'monthly', '2027-01-01', '2026-12-01', 3)")
+  insSeries.run("series-shared", "acc-1", "ks", "Shared")
+  insSeries.run("series-private", "acc-private", "kp", "Private")
+  const insPlan = sqlite.prepare("INSERT INTO forecast_plan (id, household_id, owner_id, name, visibility, scenario, updated_at) VALUES (?, 'hh', 'u2', ?, 'household', ?, ?)")
+  const plan = (id, scenario) => insPlan.run(id, id, JSON.stringify({ skip: [], ...scenario }), now)
+  for (let i = 0; i < 10; i++) plan(`shared-${i}`, { accountId: "acc-1", skip: ["series-shared"] })
+  plan("private-account", { accountId: "acc-private" })
+  plan("private-payment", { skip: ["series-private"] })
+  plan("gone-payment", { skip: ["series-shared", "series-gone"] })
+
+  resetCounts()
+  const plans = await listForecastPlans(who)
+  assert.deepEqual(plans.map((row) => row.id).sort(), Array.from({ length: 10 }, (_, i) => `shared-${i}`))
+  assert.equal(d1Calls, 3)
 })

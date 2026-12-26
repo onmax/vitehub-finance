@@ -1,7 +1,9 @@
 import { and, eq, inArray, ne, sql, type SQL } from "drizzle-orm"
 import { db } from "vite-hub/database"
+import type { BatchItem } from "drizzle-orm/batch"
 import type { ForecastScenario } from "#shared/forecast"
 import { balanceSnapshot, budget, budgetVersion, financeSetup, financialAccount, forecastPlan, goal, holding, recurring, transaction, transactionActivity, transactionReview } from "../databases/default"
+import { writeBatches } from "./batch"
 
 export const chunks = <T>(items: T[], size = 80) => Array.from({ length: Math.ceil(items.length / size) }, (_, index) => items.slice(index * size, (index + 1) * size))
 const planAccounts = (scenario: ForecastScenario) => [scenario.accountId, scenario.oneOff?.accountId, ...(scenario.events ?? []).map(event => event.accountId)].filter((id): id is string => Boolean(id))
@@ -48,13 +50,15 @@ export async function eraseAccounts(accountIds: string[]) {
 export async function remapReviewCategories(householdId: string, mapping: Map<string, string | null>) {
   const rows = await db.select({ review: transactionReview }).from(transactionReview)
     .innerJoin(transaction, eq(transaction.id, transactionReview.transactionId)).where(eq(transaction.householdId, householdId))
+  const writes: Array<BatchItem<"sqlite">> = []
   for (const { review } of rows) {
     if (!review.splits?.length) continue
     const splits = review.splits.map(part => ({ ...part, categoryId: part.categoryId && mapping.has(part.categoryId) ? mapping.get(part.categoryId) ?? null : part.categoryId }))
     if (JSON.stringify(splits) !== JSON.stringify(review.splits))
-      await db.update(transactionReview).set({ splits, revision: crypto.randomUUID() }).where(eq(transactionReview.transactionId, review.transactionId))
-    await db.update(transaction).set({ categoryLocked: true, categorySource: "manual", aiGuessId: null }).where(eq(transaction.id, review.transactionId))
+      writes.push(db.update(transactionReview).set({ splits, revision: crypto.randomUUID() }).where(eq(transactionReview.transactionId, review.transactionId)))
+    writes.push(db.update(transaction).set({ categoryLocked: true, categorySource: "manual", aiGuessId: null }).where(eq(transaction.id, review.transactionId)))
   }
+  await writeBatches(writes)
 }
 
 /** Money moves with its owner; household-specific assignments, links, and setup state do not cross the boundary. */
