@@ -35,7 +35,10 @@ const world = (globalThis.__QUEUED_SYNC__ = {
   defineQueue,
   leases: createSqlLeaseStore({
     dialect: "sqlite",
-    query: async (sql, params) => sqlite.prepare(sql).all(...params),
+    query: async (sql, params) => {
+      if (world.offline) throw new Error("Lease database unavailable")
+      return sqlite.prepare(sql).all(...params)
+    },
   }),
 })
 
@@ -144,35 +147,101 @@ test("a duplicate leaves the active manual run visible while another click is di
   const active = runs()
   bank.resolve({ accounts: [] })
   await first
-  assert.deepEqual(duplicate, [600])
+  assert.deepEqual(duplicate, [900])
   assert.deepEqual({ active, finished: runs() }, {
     active: [{ id: message.runId, status: "running" }],
     finished: [{ id: message.runId, status: "succeeded" }],
   })
 })
 
+// Move SQL lease deadlines back without waiting on the wall clock or changing the app's dates.
+function advanceLeaseClock(seconds) {
+  sqlite.prepare("UPDATE vitehub_leases SET expires_at = expires_at - ?").run(seconds * 1000)
+}
+
+test("a slow Queue consumer still owns its sync just before the 15 minute limit", async () => {
+  const started = Promise.withResolvers()
+  const bank = Promise.withResolvers()
+  let calls = 0
+  world.bank = async () => {
+    if (++calls > 1) return { accounts: [] }
+    started.resolve()
+    return bank.promise
+  }
+  await dispatchSync("c1", "manual")
+  const [message] = world.messages
+  const first = deliver()
+  await started.promise
+  advanceLeaseClock(899)
+  const duplicate = await deliveryAction(message, 2)
+  await dispatchSync("c1", "manual")
+  await deliver()
+  const active = runs()
+  bank.resolve({ accounts: [] })
+  await first
+  assert.deepEqual({ calls, active, duplicate }, { calls: 1, active: [{ id: message.runId, status: "running" }], duplicate: [900] })
+  assert.deepEqual(runs(), [{ id: message.runId, status: "succeeded" }])
+})
+
+test("a lost lease table cannot let the old provider failure overwrite the new delivery", async () => {
+  const started = Promise.withResolvers()
+  const bank = Promise.withResolvers()
+  world.bank = () => {
+    started.resolve()
+    return bank.promise
+  }
+  await dispatchSync("c1", "manual")
+  const [message] = world.messages
+  const first = deliveryAction(message, 1)
+  await started.promise
+  sqlite.exec("DROP TABLE vitehub_leases")
+  world.bank = async () => ({ accounts: [] })
+  assert.deepEqual(await deliveryAction(message, 2), ["ack"])
+  bank.reject(new Error("Late failure"))
+  const late = await first
+  const status = sqlite.prepare("SELECT status FROM connection").get().status
+  assert.deepEqual({ status, runs: runs(), late }, { status: "active", runs: [{ id: message.runId, status: "succeeded" }], late: [900] })
+})
+
+test("a lease database outage during the bank call leaves the run available for retry", async () => {
+  await dispatchSync("c1", "manual")
+  const [message] = world.messages
+  world.bank = async () => {
+    world.offline = true
+    return { accounts: [] }
+  }
+  const action = await deliveryAction(message, 1)
+  world.offline = false
+  const pending = runs()
+  advanceLeaseClock(901)
+  world.bank = async () => ({ accounts: [] })
+  assert.deepEqual(await deliveryAction(message, 2), ["ack"])
+  assert.deepEqual({ action, pending }, { action: [900], pending: [{ id: message.runId, status: "running" }] })
+  assert.deepEqual(runs(), [{ id: message.runId, status: "succeeded" }])
+})
+
 test("a crashed worker's delivery retries while its lease lives and resumes after expiry", async () => {
   await dispatchSync("c1", "manual")
   const [message] = world.messages
-  const [error] = await world.leases.acquire("sync:c1", { owner: message.runId, ttl: 600 })
+  const [error] = await world.leases.acquire("sync:c1", { owner: message.runId, ttl: 900 })
   assert.ifError(error)
   const early = await deliveryAction(message, 2)
-  sqlite.exec("UPDATE vitehub_leases SET expires_at = 0")
+  advanceLeaseClock(901)
   assert.deepEqual(await deliveryAction(message, 3), ["ack"])
   assert.deepEqual(runs(), [{ id: message.runId, status: "succeeded" }])
-  assert.deepEqual(early, [600])
+  assert.deepEqual(early, [900])
 })
 
 test("the holder can release between a refused acquisition and the owner lookup", async (t) => {
   await dispatchSync("c1", "manual")
   const [message] = world.messages
-  const [, lease] = await world.leases.acquire("sync:c1", { owner: message.runId, ttl: 600 })
+  const [, lease] = await world.leases.acquire("sync:c1", { owner: message.runId, ttl: 900 })
   const get = world.leases.get.bind(world.leases)
   t.mock.method(world.leases, "get", async (key) => {
     await lease.release()
     return get(key)
   })
-  assert.deepEqual(await deliveryAction(message, 2), [600])
+  assert.deepEqual(await deliveryAction(message, 2), [900])
   assert.deepEqual(await deliveryAction(message, 3), ["ack"])
   assert.deepEqual(runs(), [{ id: message.runId, status: "succeeded" }])
 })
@@ -197,7 +266,7 @@ test("a stalled retry resumes its own row after two failures and never repeats s
 test("a click discarded during another sync stays discarded on redelivery", async () => {
   await dispatchSync("c1", "manual")
   const [message] = world.messages
-  const [, lease] = await world.leases.acquire("sync:c1", { owner: "other", ttl: 600 })
+  const [, lease] = await world.leases.acquire("sync:c1", { owner: "other", ttl: 900 })
   await deliver()
   await lease.release()
   await deliver(message)
@@ -233,7 +302,7 @@ test("a message the Queue refuses leaves nothing syncing", async () => {
 
 test("a queued sync with nothing to do leaves nothing syncing", async () => {
   await dispatchSync("c1", "manual")
-  const [, lease] = await world.leases.acquire("sync:c1", { owner: "another-click", ttl: 600 })
+  const [, lease] = await world.leases.acquire("sync:c1", { owner: "another-click", ttl: 900 })
   await deliver()
   assert.deepEqual(runs(), [])
 
