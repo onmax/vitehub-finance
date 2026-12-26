@@ -202,7 +202,8 @@ async function applyAccount(context: Context, remote: ProviderAccount, checkLeas
 
   // A retry can take over while pricing holdings or writing the previous account.
   await checkLease()
-  let account = context.existing.get(remote.externalId)
+  const existing = context.existing.get(remote.externalId)
+  let account = existing
   if (!account) {
     const [created] = await db
       .insert(financialAccount)
@@ -227,7 +228,7 @@ async function applyAccount(context: Context, remote: ProviderAccount, checkLeas
     context.existing.set(remote.externalId, account)
   } else {
     // Names and kinds may have been edited by hand; the provider only owns the numbers.
-    await db
+    const update = db
       .update(financialAccount)
       .set({
         currency,
@@ -237,14 +238,19 @@ async function applyAccount(context: Context, remote: ProviderAccount, checkLeas
         ...(remote.paymentBalance === undefined ? {} : { paymentBalance: remote.paymentBalance }),
       })
       .where(eq(financialAccount.id, account.id))
+    // D1 commits the balance and today's snapshot together in one request.
+    if (hasHoldings) await update
+    else await db.batch([update, recordSnapshot(account.id, balance ?? account.balanceMinor)])
   }
-  await checkLease()
   if (hasHoldings) {
+    await checkLease()
     await replaceHoldings(account.id, holdings)
     if (remote.staking) await saveStaking(account.id, remote.staking)
-    await checkLease()
   }
-  await recordSnapshot(account.id, balance ?? account.balanceMinor)
+  if (!existing || hasHoldings) {
+    await checkLease()
+    await recordSnapshot(account.id, balance ?? account.balanceMinor)
+  }
   // A broker's own daily values fill the chart's past; only days without a snapshot, so it runs every time.
   if (hasHoldings && remote.dailyValues?.length) await backfillDailyValues(account.id, currency, remote.dailyValues)
   // A wallet's history, to walk back from what it holds now into a balance chart once its rows are in.
