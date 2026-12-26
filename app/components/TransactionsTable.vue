@@ -1,11 +1,16 @@
 <script setup lang="ts">
 import type { TableColumn } from "@nuxt/ui"
-import { useVirtualizer } from "@tanstack/vue-virtual"
+import { defaultRangeExtractor, useVirtualizer } from "@tanstack/vue-virtual"
+import type { Range } from "@tanstack/vue-virtual"
 import type { Transaction } from "#shared/api"
 
 // Mercury's transactions table: date, who and what (with a monogram), category (changeable in place), account and
-// owner, and the amount on the right. On phones it becomes a list grouped by day. A row opens its details. Only the
-// rows on screen (and a few around them) are in the page: the list scrolls inside the dashboard panel's body.
+// owner, and the amount on the right. On phones it becomes a list grouped by day. A row opens its details. A list of
+// up to WINDOW_FROM rows is drawn whole, so find-in-page and the keyboard reach every row. A longer one scrolls inside
+// the dashboard panel's body and only draws the rows on screen (and a few around them), plus the focused row, if it is
+// not far, so scrolling does not drop the focus.
+const WINDOW_FROM = 100
+const FOCUS_SPAN = 100
 const props = defineProps<{ rows: Transaction[]; loading?: boolean; shared?: boolean }>()
 const selected = defineModel<string[]>("selected", { default: () => [] })
 const emit = defineEmits<{ open: [transaction: Transaction]; category: [transaction: Transaction, categoryId: string | null] }>()
@@ -37,11 +42,34 @@ const columns = computed<TableColumn<Transaction>[]>(() => [
 
 // The phone list is flat: a day's heading (its date), then that day's rows.
 const items = computed(() => props.rows.flatMap((row, index) => (row.date === props.rows[index - 1]?.date ? [row] : [row.date, row])))
+// The row that has keyboard focus, found again by its id when rows load or change.
+const focused = ref<string>()
+function trackFocus({ target }: FocusEvent) {
+  const index = Number((target as HTMLElement).closest<HTMLElement>("[data-index]")?.dataset.index)
+  const item = (desktop.value ? props.rows : items.value)[index]
+  focused.value = typeof item === "object" ? item.id : undefined
+}
+// The indexes to draw. A table's rows must stay next to each other, so on desktop the rows between the window and the
+// focused one are drawn too. Phone rows are placed one by one, so the focused one is just added.
+function rangeExtractor(range: Range) {
+  if (props.rows.length <= WINDOW_FROM) return Array.from({ length: range.count }, (_, index) => index)
+  const indexes = defaultRangeExtractor(range)
+  const list = desktop.value ? props.rows : items.value
+  const at = focused.value ? list.findIndex((item) => typeof item === "object" && item.id === focused.value) : -1
+  if (at < 0 || indexes.includes(at)) return indexes
+  if (!desktop.value) return [...indexes, at].sort((a, b) => a - b)
+  const [first, last] = [indexes[0]!, indexes.at(-1)!]
+  if (at < first && first - at <= FOCUS_SPAN) return [...Array.from({ length: first - at }, (_, i) => at + i), ...indexes]
+  if (at > last && at - last <= FOCUS_SPAN) return [...indexes, ...Array.from({ length: at - last }, (_, i) => last + 1 + i)]
+  return indexes
+}
+
 const virtualizer = useVirtualizer(computed(() => ({
   count: desktop.value ? 0 : items.value.length,
   getScrollElement: () => (desktop.value ? null : scroller()),
   estimateSize: (index: number) => (typeof items.value[index] === "string" ? 29 : 57),
   getItemKey: (index: number) => { const item = items.value[index]!; return typeof item === "string" ? `day:${(items.value[index + 1] as Transaction).id}` : item.id },
+  rangeExtractor,
   overscan: 12,
 })))
 const visible = computed(() => virtualizer.value.getVirtualItems().map(({ key, index, start }) => ({ key: String(key), index, start, item: items.value[index]! })))
@@ -57,7 +85,7 @@ function onKeydown(event: KeyboardEvent) {
 </script>
 
 <template>
-  <div ref="root">
+  <div ref="root" @focusin="trackFocus" @focusout="focused = undefined">
     <template v-if="loading && rows.length === 0">
       <div class="divide-y divide-default" aria-busy="true" :aria-label="$t('loadingTransactions')">
         <div v-for="index in 8" :key="index" class="flex h-[53px] items-center gap-3 px-4">
@@ -79,7 +107,7 @@ function onKeydown(event: KeyboardEvent) {
       :columns="columns"
       :get-row-id="(row: Transaction) => row.id"
       sticky
-      :virtualize="{ estimateSize: 53, getScrollElement: scroller }"
+      :virtualize="{ estimateSize: 53, getScrollElement: scroller, rangeExtractor }"
       :on-select="(_event: Event, row: { original: Transaction }) => emit('open', row.original)"
       :ui="{
         base: 'table-fixed',
