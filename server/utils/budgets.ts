@@ -1,4 +1,4 @@
-import { and, eq, isNull, lte, or, sql } from "drizzle-orm"
+import { and, eq, gte, isNull, lt, or, sql } from "drizzle-orm"
 import { db } from "vite-hub/database"
 import type { Budget, BudgetSuggestion, BudgetsResponse } from "#shared/api"
 import { budget, category, financialAccount, transaction } from "../databases/default"
@@ -30,14 +30,24 @@ function versionsFor(row: BudgetRow, versions: (typeof budgetVersion.$inferSelec
   return own.length ? own : [{ effectiveMonth: monthOf(row.createdAt.toISOString()), amountMinor: row.amountMinor, carryEnabled: false }]
 }
 
-async function history(who: Member, scope: Scope, today: string) {
+/** Activity in the three months before `beforeMonth`. Any older transaction means the first of them was a full month. */
+async function history(who: Member, scope: Scope, beforeMonth: string) {
   const month = sql<string>`substr(${transaction.date}, 1, 7)`
-  const rows = await db.select({ month, firstDate: sql<string>`min(${transaction.date})` })
-    .from(transaction)
-    .innerJoin(financialAccount, eq(financialAccount.id, transaction.accountId))
-    .where(and(visibleTransactions(who, scope), eq(transaction.excluded, false), lte(transaction.date, today)))
-    .groupBy(month).orderBy(month)
-  return { firstDate: rows[0]?.firstDate ?? null, activity: new Set(rows.map((row) => row.month)) }
+  const from = monthStart(shiftMonth(beforeMonth, -3))
+  const counted = and(visibleTransactions(who, scope), eq(transaction.excluded, false))
+  const [rows, [older]] = await Promise.all([
+    db.select({ month, firstDate: sql<string>`min(${transaction.date})` })
+      .from(transaction)
+      .innerJoin(financialAccount, eq(financialAccount.id, transaction.accountId))
+      .where(and(counted, gte(transaction.date, from), lt(transaction.date, monthStart(beforeMonth))))
+      .groupBy(month).orderBy(month),
+    db.select({ date: transaction.date })
+      .from(transaction)
+      .innerJoin(financialAccount, eq(financialAccount.id, transaction.accountId))
+      .where(and(counted, lt(transaction.date, from)))
+      .limit(1),
+  ])
+  return { firstDate: older?.date ?? rows[0]?.firstDate ?? null, activity: new Set(rows.map((row) => row.month)) }
 }
 
 async function spendingFor(who: Member, scope: Scope, from: string, to: string, convert: Converter) {
@@ -76,8 +86,8 @@ export async function listBudgets(who: Member, scope: Scope, month = monthOf(tod
     db.select().from(budget).where(mine(who)),
     db.select({ budgetId: budgetVersion.budgetId, effectiveMonth: budgetVersion.effectiveMonth, amountMinor: budgetVersion.amountMinor, carryEnabled: budgetVersion.carryEnabled })
       .from(budgetVersion).innerJoin(budget, eq(budget.id, budgetVersion.budgetId)).where(mine(who)).orderBy(budgetVersion.effectiveMonth),
-    history(who, scope, today),
-    scope === "me" ? Promise.resolve(null) : history(who, "me", today),
+    history(who, scope, beforeMonth),
+    scope === "me" ? Promise.resolve(null) : history(who, "me", beforeMonth),
     db.select({ id: category.id }).from(category).where(and(eq(category.householdId, who.householdId), eq(category.kind, "expense"))),
   ])
   const personalHistory = maybePersonalHistory ?? sharedHistory

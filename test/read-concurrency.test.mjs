@@ -152,3 +152,23 @@ test("listGoals, moneyFlow, and listBudgets fan out independent database reads i
   assert.equal(budgets.items.length, 1)
   assert.equal(budgets.items[0]?.spentMinor, 4500)
 })
+
+test("budget suggestions use recent full months with activity, and any older transaction completes the first one", async () => {
+  sqlite.exec(`DELETE FROM "transaction"`)
+  const add = (id, date, options = {}) => sqlite.prepare(`INSERT INTO "transaction" (id, household_id, account_id, dedupe_key, date, amount_minor, currency, description, category_id, status, excluded, hidden, created_at) VALUES (?, 'hh', 'acc-1', ?, ?, -900, 'EUR', 'Groceries', 'cat-food', 'booked', ?, 0, ?)`).run(id, id, date, options.excluded ? 1 : 0, now)
+  const months = async () => (await listBudgets(who, "household", "2026-05")).suggestions.household[0]?.sampleMonths ?? []
+
+  assert.deepEqual(await months(), [])
+  add("may", "2026-05-03")
+  assert.deepEqual(await months(), [])
+  add("feb", "2026-02-10")
+  add("apr", "2026-04-10")
+  assert.deepEqual(await months(), ["2026-04"], "February started halfway and March has no activity")
+  add("excluded", "2025-01-10", { excluded: true })
+  assert.deepEqual(await months(), ["2026-04"])
+  add("first", "2026-02-01")
+  assert.deepEqual(await months(), ["2026-02", "2026-04"], "the first day makes February a full month")
+  sqlite.exec(`DELETE FROM "transaction" WHERE id = 'first'`)
+  add("older", "2024-07-10")
+  assert.deepEqual(await months(), ["2026-02", "2026-04"])
+})
