@@ -1,5 +1,5 @@
 import { HTTPError } from "./http-error"
-import { and, desc, eq, gte, inArray, sql } from "drizzle-orm"
+import { and, desc, eq, exists, gte, inArray, or, sql } from "drizzle-orm"
 import type { BatchItem } from "drizzle-orm/batch"
 
 import { db } from "vite-hub/database"
@@ -24,11 +24,28 @@ import { detectSeries, findInsights, monthlyAmount, nextDueDate, PER_YEAR, serie
  */
 export async function detectRecurring(householdId: string, accountIds: string[]): Promise<void> {
   const today = todayIso()
+  // Even yearly series need two charges. Existing series always need a fresh check for hidden or removed charges.
+  const existing = db.select({ id: recurring.id }).from(recurring).where(eq(recurring.accountId, financialAccount.id))
+  const secondCharge = db
+    .select({ id: transaction.id })
+    .from(transaction)
+    .where(and(
+      eq(transaction.accountId, financialAccount.id),
+      gte(transaction.date, addDays(today, -WINDOW_DAYS)),
+      eq(transaction.excluded, false),
+      eq(transaction.hidden, false),
+    ))
+    .limit(1)
+    .offset(1)
   for (let index = 0; index < accountIds.length; index += 80) {
     const accounts = await db
       .select({ id: financialAccount.id, currency: financialAccount.currency })
       .from(financialAccount)
-      .where(and(eq(financialAccount.householdId, householdId), inArray(financialAccount.id, accountIds.slice(index, index + 80))))
+      .where(and(
+        eq(financialAccount.householdId, householdId),
+        inArray(financialAccount.id, accountIds.slice(index, index + 80)),
+        or(exists(existing), exists(secondCharge)),
+      ))
     for (const account of accounts) await detectAccount(householdId, account, today)
   }
 }
