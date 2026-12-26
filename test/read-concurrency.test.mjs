@@ -325,6 +325,33 @@ test("rule suggestions read only non-hidden shared history the caller can edit",
   assert.equal((await listRuleSuggestions(partner))[0].example, "First payment")
 })
 
+test("budget histories keep personal carry, scheduled changes and unversioned limits separate", async (t) => {
+  sqlite.exec("SAVEPOINT plans")
+  t.after(() => sqlite.exec("ROLLBACK TO plans; RELEASE plans"))
+  sqlite.exec(`
+    INSERT INTO category (id, household_id, name, kind, icon, color) VALUES ('rent', 'hh', 'Rent', 'expense', 'home', 'primary');
+    INSERT INTO budget (id, household_id, owner_id, category_id, amount_minor, created_at) VALUES
+      ('mine', 'hh', 'u1', 'cat-food', 9000, 0),
+      ('legacy', 'hh', NULL, 'rent', 60000, 0);
+    INSERT INTO budget_version (budget_id, effective_month, amount_minor, carry_enabled) VALUES
+      ('mine', '2026-03', 9000, 1),
+      ('b-1', '2026-04', 35000, 0),
+      ('mine', '2026-01', 8000, 1);
+  `)
+  const january = await listBudgets(who, "household", "2026-01")
+  assert.deepEqual(january.scheduled.map(b => [b.id, b.effectiveMonth, b.nextChangeMonth]), [["b-1", "2026-02", "2026-04"]])
+  const legacy = january.items.find(b => b.id === "legacy")
+  assert.equal(legacy.effectiveMonth, "1970-01")
+  assert.equal(legacy.availableMinor, 60000)
+  const february = await listBudgets(who, "me", "2026-02")
+  const personal = february.items.find(b => b.id === "mine")
+  assert.equal(personal.carriedMinor, 8000)
+  assert.equal(personal.spentMinor, 4500)
+  assert.equal(personal.nextChangeMonth, "2026-03")
+  assert.equal(february.items.find(b => b.id === "b-1").availableMinor, 30000)
+  assert.deepEqual(february.scheduled, [])
+})
+
 test("budget suggestions use recent full months with activity, and any older transaction completes the first one", async () => {
   sqlite.exec(`DELETE FROM "transaction"`)
   const add = (id, date, options = {}) => sqlite.prepare(`INSERT INTO "transaction" (id, household_id, account_id, dedupe_key, date, amount_minor, currency, description, category_id, status, excluded, hidden, created_at) VALUES (?, 'hh', 'acc-1', ?, ?, -900, 'EUR', 'Groceries', 'cat-food', 'booked', ?, 0, ?)`).run(id, id, date, options.excluded ? 1 : 0, now)
