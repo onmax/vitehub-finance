@@ -56,6 +56,8 @@ interface Node {
 const NS = "http://www.w3.org/2000/svg"
 const ANGLES = 64
 const SMOOTH = 3
+const WARMUP_STEPS = 600
+const CALM_STEPS = 31
 
 export function createCellChart(svg: SVGSVGElement, options: CellChartOptions) {
   const o = { gap: 4, pad: 10, rimW: 2, minR: 15, density: 0.74, gravity: 0.016, exp: 0.42, squish: 0.1, goo: 9, fontMax: 14, maxScale: 1, ...options }
@@ -176,10 +178,18 @@ export function createCellChart(svg: SVGSVGElement, options: CellChartOptions) {
       cellsG.appendChild(n.g) // DOM order follows item order, so Tab follows the list
     })
     if (first || reduce) {
-      for (const n of [...nodes.values()]) { n.r = n.tr; n.fill = n.tf; if (n.dying) drop(n) }
-      for (let i = 0; i < 600; i++) step()
+      for (const n of nodes.values()) { n.r = n.tr; n.fill = n.tf; if (n.dying) drop(n) }
+      // Count the last warm-up steps too. The camera snaps, so only the cells can still be moving.
+      let settled = true
+      for (let i = 0; i < WARMUP_STEPS; i++) {
+        const energy = step()
+        if (i < WARMUP_STEPS - CALM_STEPS) continue
+        if (!isCalm(energy)) settled = false
+        // A large cluster can mask one moving cell in the total energy.
+        for (const n of nodes.values()) if (n.vx || n.vy) settled = false
+      }
       render(true)
-      if (reduce) return
+      if (reduce || settled) return
     }
     wake()
   }
@@ -213,7 +223,7 @@ export function createCellChart(svg: SVGSVGElement, options: CellChartOptions) {
       if (Math.hypot(n.vx, n.vy) < 0.04) { n.vx = 0; n.vy = 0 }
       energy += Math.abs(n.x - n.px) + Math.abs(n.y - n.py)
     }
-    for (const n of [...nodes.values()]) if (n.dying && n.r < 0.4) drop(n)
+    for (const n of nodes.values()) if (n.dying && n.r < 0.4) drop(n)
     return energy
   }
 
@@ -310,11 +320,12 @@ export function createCellChart(svg: SVGSVGElement, options: CellChartOptions) {
     return moved
   }
 
+  function isCalm(energy: number) { return energy < 0.03 * nodes.size + 0.05 }
   function wake() { calm = 0; if (!raf) raf = requestAnimationFrame(loop) }
   function loop() {
     const energy = step() + render()
-    calm = energy < 0.03 * nodes.size + 0.05 ? calm + 1 : 0
-    raf = calm > 30 ? 0 : requestAnimationFrame(loop)
+    calm = isCalm(energy) ? calm + 1 : 0
+    raf = calm >= CALM_STEPS ? 0 : requestAnimationFrame(loop)
   }
 
   return {
