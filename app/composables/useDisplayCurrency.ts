@@ -1,5 +1,6 @@
+import type { ComputedRef } from "vue"
 import type { FxRates } from "#shared/api"
-import { type Currency, convertWithRates, isCurrency } from "#shared/money"
+import { type Currency, isCurrency } from "#shared/money"
 
 const storageKey = "finance.currency"
 const stored = () => {
@@ -19,7 +20,7 @@ export function useDisplayCurrency() {
   const session = useAuthSession()
   const demo = useDemoPerson()
   const notify = useNotify()
-  const { data: me } = useMe()
+  const { data: me, error: profileError } = useMe()
   const local = useState<Currency | null>("display-currency", stored)
   const pending = useState("display-currency-pending", () => false)
   const household = computed(() => me.value?.household.currency ?? "EUR")
@@ -47,12 +48,11 @@ export function useDisplayCurrency() {
     finally { pending.value = false }
   }
 
-  return { currency, chosen, household, select, pending }
+  return { currency, chosen, household, select, pending, profileError }
 }
 
 /** Today's rates into the display currency, fetched once per currency and shared. */
-export function useFxRates() {
-  const { currency } = useDisplayCurrency()
+export function useFxRates(currency: ComputedRef<string>) {
   return useFetch<FxRates | null>("/api/fx", {
     key: computed(() => `fx:${currency.value}`),
     query: computed(() => ({ to: currency.value })),
@@ -60,17 +60,4 @@ export function useFxRates() {
     getCachedData: cachedUnlessRefreshed,
     dedupe: "defer",
   })
-}
-
-/**
- * Converts minor units into the display currency, or null while its rates load or when the ECB has no rate for `from`:
- * the caller then shows the amount in its own currency rather than a wrong number.
- */
-export function useConvert() {
-  const { currency } = useDisplayCurrency()
-  const { data: fx } = useFxRates()
-  return (minor: number, from: string): number | null => {
-    if (from === currency.value) return minor
-    return fx.value?.currency === currency.value ? convertWithRates(fx.value.rates, minor, from, currency.value) : null
-  }
 }
