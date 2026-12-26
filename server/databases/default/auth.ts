@@ -139,6 +139,7 @@ export const invitation = sqliteTable(
   (table) => [
     index("invitation_organization_idx").on(table.organizationId),
     index("invitation_email_idx").on(table.email),
+    index("invitation_inviter_idx").on(table.inviterId),
   ],
 )
 

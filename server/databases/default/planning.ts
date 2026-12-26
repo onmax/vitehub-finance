@@ -11,4 +11,4 @@ export const forecastPlan = sqliteTable('forecast_plan', {
   visibility: text('visibility', { enum: ['private', 'household'] }).notNull().default('private'),
   scenario: text('scenario', { mode: 'json' }).$type<ForecastScenario>().notNull(),
   updatedAt: integer('updated_at', { mode: 'timestamp_ms' }).notNull().default(sql`(cast(unixepoch('subsecond') * 1000 as integer))`),
-}, table => [index('forecast_plan_household').on(table.householdId)])
+}, table => [index('forecast_plan_household').on(table.householdId), index('forecast_plan_owner_idx').on(table.ownerId)])

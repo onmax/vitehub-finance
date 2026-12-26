@@ -1,4 +1,4 @@
-import { integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core"
+import { index, integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core"
 import { organization, user } from "./auth"
 
 export const financeSetup = sqliteTable("finance_setup", {
@@ -9,4 +9,4 @@ export const financeSetup = sqliteTable("finance_setup", {
   recurringReviewed: integer("recurring_reviewed", { mode: "boolean" }).notNull().default(false),
   forecastReviewed: integer("forecast_reviewed", { mode: "boolean" }).notNull().default(false),
   checkinMonth: text("checkin_month"),
-}, table => [primaryKey({ columns: [table.householdId, table.userId] })])
+}, table => [primaryKey({ columns: [table.householdId, table.userId] }), index("finance_setup_user_idx").on(table.userId)])
