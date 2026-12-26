@@ -1,5 +1,6 @@
 import { HTTPError } from "./http-error"
 import { and, eq, inArray, isNull, sql } from "drizzle-orm"
+import type { BatchItem } from "drizzle-orm/batch"
 import { db } from "vite-hub/database"
 import {
   budget,
@@ -13,6 +14,7 @@ import {
   transaction,
   user as users,
 } from "../databases/default"
+import { writeBatches } from "./batch"
 import { applyRulesTo } from "./categorize"
 import { createHousehold } from "./household"
 import { chunks, eraseBudgets, movePlanningData } from "./finance-lifecycle"
@@ -57,17 +59,20 @@ export async function moveOut(householdId: string, userId: string) {
       .set({ accountId: null, savedMinor: sql`case when ${goal.completedAt} is null then 0 else ${goal.savedMinor} end`, allocationReviewed: false })
       .where(and(eq(goal.householdId, householdId), isNull(goal.ownerId), inArray(goal.accountId, ids)))
   }
+  const recategorize: Array<BatchItem<"sqlite">> = []
   for (const [from, to] of mapping)
-    for (const ids of chunks(accountIds, 60)) {
-      await db
-        .update(transaction)
-        .set(to ? { categoryId: to } : { categoryId: null, categoryLocked: false })
-        .where(and(inArray(transaction.accountId, ids), eq(transaction.categoryId, from)))
-      await db
-        .update(recurring)
-        .set({ categoryId: to })
-        .where(and(inArray(recurring.accountId, ids), eq(recurring.categoryId, from)))
-    }
+    for (const ids of chunks(accountIds, 60))
+      recategorize.push(
+        db
+          .update(transaction)
+          .set(to ? { categoryId: to } : { categoryId: null, categoryLocked: false })
+          .where(and(inArray(transaction.accountId, ids), eq(transaction.categoryId, from))),
+        db
+          .update(recurring)
+          .set({ categoryId: to })
+          .where(and(inArray(recurring.accountId, ids), eq(recurring.categoryId, from))),
+      )
+  await writeBatches(recategorize)
   await movePlanningData(householdId, fresh, userId, accountIds, mapping)
   // They own every moved account, so the rules reach all of it.
   await applyRulesTo({ userId, householdId: fresh }, accountIds)
