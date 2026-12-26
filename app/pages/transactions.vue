@@ -68,7 +68,7 @@ const { data: page, status, error, refresh } = useScopedFetch<TransactionPage>("
 })
 
 // Later pages, appended below the first. A new first page (other filters, a refresh) starts over.
-const more = ref<Transaction[]>([])
+const more = shallowRef<Transaction[]>([])
 const cursor = ref<string | null>(null)
 const loadingMore = ref(false)
 const moreError = ref("")
@@ -90,7 +90,7 @@ async function loadMore() {
       Object.entries({ ...filters.value, scope: filters.value.scope ?? scope.value, cursor: cursor.value, totals: 0 }).filter(([, value]) => value !== undefined && value !== ""),
     )
     const next = await $fetch<TransactionPage>("/api/transactions", { query })
-    more.value.push(...next.items)
+    more.value = more.value.concat(next.items)
     cursor.value = next.nextCursor
   } catch (cause) {
     moreError.value = errorText(cause, translate('couldnTLoadMoreTransactions'))
@@ -102,12 +102,26 @@ async function loadMore() {
 // Edits made here, shown before the server answers and kept until the list reloads.
 const edits = ref(new Map<string, Transaction>())
 watch(page, () => (edits.value = new Map()))
-const rows = computed(() => [...(page.value?.items ?? []), ...more.value].map((row) => edits.value.get(row.id) ?? row))
+const rows = computed(() => {
+  const loaded = (page.value?.items ?? []).concat(more.value)
+  if (!edits.value.size) return loaded
+  // Track the edits together so Vue does not subscribe to a Map key for every loaded row.
+  const changes = new Map(edits.value)
+  return loaded.map((row) => changes.get(row.id) ?? row)
+})
 const checked = ref<string[]>([])
-const checkedRows = computed(() => rows.value.filter((row) => row.canEdit && checked.value.includes(row.id)))
+const checkedRows = computed(() => {
+  if (!checked.value.length) return []
+  const ids = new Set(checked.value)
+  return rows.value.filter((row) => row.canEdit && ids.has(row.id))
+})
 watch(filters, () => { checked.value = [] })
 const { data: me } = useMe()
-const queueRows = computed(() => rows.value.filter((row) => view.value === "needs-review" ? !row.review?.reviewedAt : view.value === "assigned-to-me" ? !row.review?.reviewedAt && row.review?.assignedTo === me.value?.user.id : true))
+const queueRows = computed(() => {
+  if (view.value === "needs-review") return rows.value.filter((row) => !row.review?.reviewedAt)
+  if (view.value === "assigned-to-me") return rows.value.filter((row) => !row.review?.reviewedAt && row.review?.assignedTo === me.value?.user.id)
+  return rows.value
+})
 function bulkSaved(items: Transaction[]) {
   for (const row of items) edits.value.set(row.id, row)
   void refresh()

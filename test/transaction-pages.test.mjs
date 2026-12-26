@@ -150,3 +150,28 @@ test("a cursor page lets the database seek to the cursor's date", async () => {
   const plan = sqlite.prepare(`EXPLAIN QUERY PLAN ${rows.sql}`).all(...rows.bound).map((row) => row.detail).join("\n")
   assert.match(plan, /SEARCH transaction USING INDEX [^\n]*date<\?/)
 })
+
+test("assigned pages and totals look up open assignments by id and respect visibility", async () => {
+  const assign = sqlite.prepare("INSERT INTO transaction_review (transaction_id, assigned_to, reviewed_at, revision) VALUES (?, ?, ?, 'rev')")
+  assign.run("t000", "u2", null) // hidden by u1
+  assign.run("t007", "u2", null)
+  assign.run("t014", "u2", now)
+  assign.run("t021", "u2", null) // private to u2
+  assign.run("t028", "u1", null)
+  assign.run("t035", "u2", null)
+  const filters = { review: "assigned-to-me", limit: 1 }
+  queries.length = 0
+  const page = await searchTransactions(u2, filters)
+  assert.deepEqual(page.totals, { count: 3, excluded: 0, inMinor: 5000, outMinor: 2004 })
+  const reads = queries.filter(({ sql }) => sql.includes("assigned_to"))
+  assert.equal(reads.length, 2)
+  for (const { sql, bound } of reads) {
+    const plan = sqlite.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...bound).map((row) => row.detail).join("\n")
+    assert.match(plan, /transaction_review_assigned_idx/)
+    assert.match(plan, /SEARCH transaction USING INDEX .*\(id=\?\)/)
+  }
+  assert.deepEqual((await walk(u2, filters, { totals: false })).ids, ["t035", "t021", "t007"])
+  assert.deepEqual((await walk(u2, { ...filters, scope: "me" })).ids, ["t021"])
+  assert.deepEqual((await walk(u2, { ...filters, account: "shared" })).ids, ["t035", "t007"])
+  assert.deepEqual((await walk(u1, filters)).ids, ["t028"])
+})
