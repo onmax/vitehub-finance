@@ -4,6 +4,19 @@
 
 import { activeLocale, currentFormatLocale as locale } from "../lib/i18n"
 
+// Read the reactive locale on every call, even when reusing the formatter.
+function localized<T>(create: (language: string) => T) {
+  let cached: { language: string, value: T } | undefined
+  return () => {
+    const language = locale()
+    if (cached?.language !== language) cached = { language, value: create(language) }
+    return cached.value
+  }
+}
+
+const numbers = localized(language => new Intl.NumberFormat(language))
+const decimalMark = localized(() => numbers().formatToParts(1.5).find(part => part.type === "decimal")?.value ?? ".")
+
 /** An asset's name for people: a metal's in the active language (XAG is "Plata" in Spanish), otherwise the provider's. */
 export function assetName(symbol: string, name: string | null) {
   const metal = /^X(AU|AG|PT|PD)$/.test(symbol) ? new Intl.DisplayNames([locale()], { type: "currency", fallback: "none" }).of(symbol) : undefined
@@ -19,11 +32,9 @@ export const isFundCode = (symbol: string) => /^[A-Z]{2}[A-Z0-9]{9}\d$/.test(sym
  */
 export function formatCoins(amount: string, maxDecimals = 8) {
   const [whole = "0", fraction = ""] = amount.replace(/^-/, "").split(".")
-  const parts = new Intl.NumberFormat(locale(), { minimumFractionDigits: 1 }).formatToParts(1.5)
-  const mark = parts.find((part) => part.type === "decimal")?.value ?? "."
-  const grouped = new Intl.NumberFormat(locale()).format(BigInt(whole))
+  const grouped = numbers().format(BigInt(whole))
   const kept = fraction.slice(0, maxDecimals).replace(/0+$/, "")
-  return `${amount.startsWith("-") ? "−" : ""}${grouped}${kept ? `${mark}${kept}` : ""}`
+  return `${amount.startsWith("-") ? "−" : ""}${grouped}${kept ? `${decimalMark()}${kept}` : ""}`
 }
 
 /** A `YYYY-MM-DD` day as a local date, without the UTC shift `new Date("2026-10-12")` would apply. */
@@ -47,32 +58,57 @@ export function addDays(day: string, days: number) {
 
 /** Whole days from today to `day`: 0 today, 1 tomorrow, −1 yesterday. */
 export function daysFromToday(day: string) {
-  const start = parseDay(today()).getTime()
-  return Math.round((parseDay(day).getTime() - start) / 86_400_000)
+  return dayOffset(parseDay(day), new Date())
 }
+
+function dayOffset(date: Date, now: Date) {
+  return Math.round((date.getTime() - now.setHours(0, 0, 0, 0)) / 86_400_000)
+}
+
+function localDateFormat(options: () => Intl.DateTimeFormatOptions) {
+  const formatter = localized(language => new Intl.DateTimeFormat(language, { ...options(), timeZone: "UTC" }))
+  return (date: Date) => {
+    // Intl captures the device zone at construction. Copy local fields on each call so travel and DST still work.
+    const local = new Date(0)
+    local.setUTCFullYear(date.getFullYear(), date.getMonth(), date.getDate())
+    local.setUTCHours(date.getHours(), date.getMinutes())
+    return formatter().format(local)
+  }
+}
+
+const dayOptions = (): Intl.DateTimeFormatOptions => ({ day: "numeric", month: activeLocale.value === "es" ? "long" : "short" })
+const dayOnly = localDateFormat(dayOptions)
+const dayWithYear = localDateFormat(() => ({ ...dayOptions(), year: "numeric" }))
+const dayWithTime = localDateFormat(() => ({ ...dayOptions(), hour: "2-digit", minute: "2-digit" }))
+const shortMonth = localDateFormat(() => ({ month: "short" }))
+const shortMonthWithYear = localDateFormat(() => ({ month: "short", year: "numeric" }))
+const longMonthWithYear = localDateFormat(() => ({ month: "long", year: "numeric" }))
 
 /** "Today", "Yesterday", "Tomorrow", "12 Oct", or "12 Oct 2025" outside this year. */
 export function formatDay(day: string, { relative = true }: { relative?: boolean } = {}) {
-  const offset = daysFromToday(day)
-  if (relative && offset === 0) return translate('today')
-  if (relative && offset === -1) return translate('yesterday')
-  if (relative && offset === 1) return translate('tomorrow')
   const date = parseDay(day)
-  const sameYear = date.getFullYear() === new Date().getFullYear()
-  return new Intl.DateTimeFormat(locale(), { day: "numeric", month: activeLocale.value === "es" ? "long" : "short", year: sameYear ? undefined : "numeric" }).format(date)
+  const now = new Date()
+  if (relative) {
+    const offset = dayOffset(date, now)
+    if (offset === 0) return translate('today')
+    if (offset === -1) return translate('yesterday')
+    if (offset === 1) return translate('tomorrow')
+  }
+  return date.getFullYear() === now.getFullYear() ? dayOnly(date) : dayWithYear(date)
 }
 
 /** "12 Oct 2026". */
 export function formatDate(value: string | Date) {
   const date = typeof value === "string" ? (/^\d{4}-\d{2}-\d{2}$/.test(value) ? parseDay(value) : new Date(value)) : value
-  return new Intl.DateTimeFormat(locale(), { day: "numeric", month: activeLocale.value === "es" ? "long" : "short", year: "numeric" }).format(date)
+  return dayWithYear(date)
 }
 
 /** "October 2026" for `2026-10`. */
 export function formatMonth(month: string, style: "long" | "short" = "long") {
   const date = parseDay(`${month}-01`)
+  if (style === "long") return longMonthWithYear(date)
   const sameYear = date.getFullYear() === new Date().getFullYear()
-  return new Intl.DateTimeFormat(locale(), { month: style, year: style === "short" && sameYear ? undefined : "numeric" }).format(date)
+  return sameYear ? shortMonth(date) : shortMonthWithYear(date)
 }
 
 export const currentMonth = () => today().slice(0, 7)
@@ -100,7 +136,7 @@ export function timeAgo(value: string | Date | null | undefined) {
 /** "12 Oct, 14:05" for a timestamp. */
 export function formatDateTime(value: string | Date) {
   const date = typeof value === "string" ? new Date(value) : value
-  return new Intl.DateTimeFormat(locale(), { day: "numeric", month: activeLocale.value === "es" ? "long" : "short", hour: "2-digit", minute: "2-digit" }).format(date)
+  return dayWithTime(date)
 }
 
 /** Two letters for a monogram: "Mercadona" → "ME", "Lucía Martín" → "LM". */
@@ -126,7 +162,7 @@ export function formatPercent(value: number | null, { signed = false, digits = 0
     .replace("-", "−")
 }
 
-export const formatCount = (value: number) => new Intl.NumberFormat(locale()).format(value)
+export const formatCount = (value: number) => numbers().format(value)
 
 export const formatList = (items: string[]) => new Intl.ListFormat(locale(), { type: "conjunction" }).format(items)
 
