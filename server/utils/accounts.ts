@@ -51,6 +51,10 @@ export function selectAccounts(who: Pick<Member, "userId" | "householdId">, scop
 
 type Joined = Awaited<ReturnType<typeof selectAccounts>>[number]
 
+async function accountConverter(rows: Joined[], currency: string): Promise<Converter> {
+  return rows.some(({ account }) => account.currency !== currency) ? converterTo(currency) : (minor) => minor
+}
+
 /** The bank logo lookup `toSummary` takes, for the accounts in `rows`. */
 const accountLogos = (rows: Joined[]) =>
   bankLogos(rows.filter((row) => row.provider === "enable_banking").map((row) => ({ institution: row.connectionInstitution, country: row.country })))
@@ -97,21 +101,23 @@ export async function listAccounts(
   who: Pick<Member, "userId" | "householdId">,
   options: { scope?: Scope; archived?: boolean } = {},
 ): Promise<AccountSummary[]> {
-  const [{ convert }, rows] = await Promise.all([
-    baseCurrency(who),
+  const [currency, rows] = await Promise.all([
+    householdCurrency(who.householdId),
     selectAccounts(who, options.scope ?? "household", options.archived ? undefined : eq(financialAccount.archived, false)),
   ])
-  const logoOf = await accountLogos(rows)
+  const [convert, logoOf] = await Promise.all([accountConverter(rows, currency), accountLogos(rows)])
   return rows.map((row) => toSummary(row, who, convert, logoOf)).sort(sortAccounts)
 }
 
 /** One visible account as a summary, or null (callers answer 404). */
 export async function accountSummary(who: Pick<Member, "userId" | "householdId">, accountId: string) {
-  const [{ convert }, [row]] = await Promise.all([
-    baseCurrency(who),
+  const [currency, [row]] = await Promise.all([
+    householdCurrency(who.householdId),
     selectAccounts(who, "household", eq(financialAccount.id, accountId)).limit(1),
   ])
-  return row ? toSummary(row, who, convert, await accountLogos([row])) : null
+  if (!row) return null
+  const [convert, logoOf] = await Promise.all([accountConverter([row], currency), accountLogos([row])])
+  return toSummary(row, who, convert, logoOf)
 }
 
 /** Daily balances per account from `from` to `to`, carrying the last value over days without a snapshot. */
@@ -156,13 +162,14 @@ export async function balanceHistory(accountIds: string[], from: string, to = to
 }
 
 export async function accountDetail(who: Pick<Member, "userId" | "householdId">, accountId: string): Promise<AccountDetail | null> {
-  const [{ convert }, [row]] = await Promise.all([
-    baseCurrency(who),
+  const [currency, [row]] = await Promise.all([
+    householdCurrency(who.householdId),
     selectAccounts(who, "household", eq(financialAccount.id, accountId)).limit(1),
   ])
   if (!row) return null
   const today = todayIso()
-  const [logoOf, holdings, historyMap, staking] = await Promise.all([
+  const [convert, logoOf, holdings, historyMap, staking] = await Promise.all([
+    accountConverter([row], currency),
     accountLogos([row]),
     db
       .select({ symbol: holding.symbol, name: holding.name, quantity: holding.quantity, priceMinor: holding.priceMinor, valueMinor: holding.valueMinor })

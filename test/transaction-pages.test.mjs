@@ -175,3 +175,28 @@ test("assigned pages and totals look up open assignments by id and respect visib
   assert.deepEqual((await walk(u2, { ...filters, account: "shared" })).ids, ["t035", "t007"])
   assert.deepEqual((await walk(u1, filters)).ids, ["t028"])
 })
+
+test("totals seek by visible account without binding each account or counting private and hidden rows", async () => {
+  sqlite.exec("SAVEPOINT totals")
+  try {
+    for (let i = 0; i < 110; i++) insAccount.run(`extra-${i}`, "u2", "Extra", "private", now)
+    insTx.run("last", "extra-109", "last", "2026-03-04", 123, "Needle", 0, now)
+    insTx.run("hidden", "shared", "hidden", "2026-03-04", 456, "Needle", 1, now)
+    insTx.run("public", "shared", "public", "2026-03-04", -789, "Needle", 0, now)
+    for (const [who, scope, count, inMinor, outMinor] of [
+      [u2, "me", 1, 123, 0],
+      [u2, "household", 2, 123, 789],
+      [u1, "household", 2, 456, 789],
+    ]) {
+      queries.length = 0
+      const page = await searchTransactions(who, { scope, q: "needle", limit: 1 })
+      assert.deepEqual(page.totals, { count, inMinor, outMinor, excluded: 0 })
+      const { sql, bound } = queries.find(({ sql }) => sql.includes('group by "transaction"."currency"'))
+      assert.ok(bound.length <= 100)
+      const plan = sqlite.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...bound).map((row) => row.detail).join("\n")
+      assert.match(plan, /SEARCH transaction USING INDEX .*\(account_id=\?\)/)
+    }
+  } finally {
+    sqlite.exec("ROLLBACK TO totals; RELEASE totals")
+  }
+})

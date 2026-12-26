@@ -12,7 +12,7 @@ import { Minor } from "./input"
 import type { Transaction, TransactionPage } from "#shared/api"
 import { canEdit, canHide, canSeeTransaction } from "#shared/access"
 import { category, financialAccount, member, transaction, user as users } from "../databases/default"
-import { requireAccount, visibleTransactions, visibleTransactionsById, type Scope } from "./access"
+import { requireAccount, visibleTransactions, visibleTransactionsByAccount, visibleTransactionsById, type Scope } from "./access"
 import { baseCurrency, type Converter } from "./accounts"
 import { applyRule, ensureRule, textMatches } from "./categorize"
 import { similarMatch } from "./rule-suggestions-core"
@@ -191,9 +191,11 @@ export async function searchTransactions(
   const rowsPromise = selectVisible(source, and(...conditions, shown, after))
     .orderBy(desc(transaction.date), desc(transaction.id))
     .limit(limit + 1)
+  // Totals need every match, so start with visible accounts. Pages still need the household date order.
+  const totalsSource = assigned ? source : { account: source.account, visible: visibleTransactionsByAccount(who, scope) }
   const totalsPromise =
     options.totals !== false
-      ? Promise.all([baseCurrency(who), sumMatchRows(source, and(...conditions))]).then(([{ convert }, matchRows]) => {
+      ? Promise.all([baseCurrency(who), sumMatchRows(totalsSource, and(...conditions))]).then(([{ convert }, matchRows]) => {
           const sums = sumMatchesFromRows(matchRows, convert)
           return filters.hideExcluded ? { ...sums, count: sums.count - sums.excluded } : { ...sums, excluded: 0 }
         })
