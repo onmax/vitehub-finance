@@ -2,6 +2,7 @@ import { and, desc, eq, gte, sql } from "drizzle-orm"
 import { db } from "vite-hub/database"
 import { balanceSnapshot, financialAccount, transaction } from "../databases/default"
 import { currencyDigits } from "#shared/money"
+import { writeBatches } from "./batch"
 import { addDays, todayIso } from "./dates"
 import { quantityTimeline, valueTimeline, type CoinHistory } from "./holdings-history"
 import { rates } from "./fx"
@@ -81,8 +82,10 @@ export async function backfillDailyValues(accountId: string, currency: string, v
 
 // Three parameters a row: 30 rows stay under D1's 100.
 async function insertMissing(rows: Array<{ accountId: string; date: string; balanceMinor: number }>) {
-  for (let index = 0; index < rows.length; index += 30)
-    await db.insert(balanceSnapshot).values(rows.slice(index, index + 30)).onConflictDoNothing()
+  const writes = Array.from({ length: Math.ceil(rows.length / 30) }, (_, index) =>
+    db.insert(balanceSnapshot).values(rows.slice(index * 30, (index + 1) * 30)).onConflictDoNothing(),
+  )
+  await writeBatches(writes)
 }
 
 /**
