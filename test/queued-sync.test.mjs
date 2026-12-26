@@ -23,7 +23,11 @@ const statement = (sql, bound = []) => ({
     return prepared.all(...bound)
   },
   all: async () => ({ results: sqlite.prepare(sql).all(...bound), success: true, meta: {} }),
-  run: async () => (sqlite.prepare(sql).run(...bound), { results: [], success: true, meta: {} }),
+  run: async () => {
+    sqlite.prepare(sql).run(...bound)
+    if (sql.startsWith('insert into "balance_snapshot"')) await world.afterSnapshot?.()
+    return { results: [], success: true, meta: {} }
+  },
 })
 
 /** What the Queue holds, and how the bank and the lease answer. */
@@ -202,6 +206,28 @@ test("a lost lease table cannot let the old provider failure overwrite the new d
   const status = sqlite.prepare("SELECT status FROM connection").get().status
   assert.deepEqual({ status, runs: runs(), late }, { status: "active", runs: [{ id: message.runId, status: "succeeded" }], late: [900] })
 })
+
+for (const outcome of ["success", "failure"]) {
+  test(`a late snapshot ${outcome} after lease loss leaves the newer delivery intact`, async () => {
+    const account = { externalId: "a", name: "Cash", kind: "checking", currency: "EUR", balanceMinor: 100 }
+    world.bank = async () => ({ accounts: [account] })
+    await dispatchSync("c1", "manual")
+    const [message] = world.messages
+    let retry
+    world.afterSnapshot = async () => {
+      world.afterSnapshot = undefined
+      sqlite.exec("DROP TABLE vitehub_leases")
+      world.bank = async () => ({ accounts: [{ ...account, balanceMinor: 200 }] })
+      retry = await deliveryAction(message, 2)
+      if (outcome === "failure") throw new Error("Lost snapshot write response")
+    }
+    const late = await deliveryAction(message, 1)
+    const status = sqlite.prepare("SELECT status FROM connection").get().status
+    assert.deepEqual(retry, ["ack"])
+    assert.equal(sqlite.prepare("SELECT balance_minor FROM financial_account WHERE connection_id = 'c1'").get().balance_minor, 200)
+    assert.deepEqual({ status, runs: runs(), late }, { status: "active", runs: [{ id: message.runId, status: "succeeded" }], late: [900] })
+  })
+}
 
 test("a lease database outage during the bank call leaves the run available for retry", async () => {
   await dispatchSync("c1", "manual")
