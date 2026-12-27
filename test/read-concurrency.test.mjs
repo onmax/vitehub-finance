@@ -73,7 +73,7 @@ globalThis.__READ_CONCURRENCY_MOCK__ = {
   rates: async (base) => {
     fxReads.push(base)
     if (offline) throw new Error("offline")
-    return { at: Date.now(), rates: { EUR: 1, USD: 2, [base]: 1 } }
+    return { at: Date.now(), rates: { EUR: base === "SEK" ? 0.1 : 1, USD: 2, [base]: 1 } }
   },
   db: drizzle({ prepare: statement, batch: (writes) => Promise.all(writes.map(write => write.run())) }),
   kv: {
@@ -117,6 +117,7 @@ const { createGoal, listGoals, updateGoal } = await import("../server/utils/goal
 const { moneyFlow } = await import("../server/utils/flow.ts")
 const { listBudgets } = await import("../server/utils/budgets.ts")
 const { listAlerts } = await import("../server/utils/alerts.ts")
+const { recurringOverview } = await import("../server/utils/recurring.ts")
 const { forecast } = await import("../server/utils/forecast.ts")
 const { setupStatus } = await import("../server/utils/setup.ts")
 const { spendingView } = await import("../server/mcp/views.ts")
@@ -171,6 +172,49 @@ test("setup counts reviews in one pass over visible accounts", async (t) => {
   dropReviewRead = true
   await assert.rejects(setupStatus(who, "me"), error => error.cause?.message === "disconnected")
   assert.deepEqual(await counts("me"), [4, 2, 1])
+})
+
+test("recurring and forecast only need rates for visible conversions, including the EUR subscription threshold", async (t) => {
+  sqlite.exec("SAVEPOINT fx")
+  t.after(() => sqlite.exec("ROLLBACK TO fx; RELEASE fx"))
+  sqlite.exec(`
+    UPDATE household_settings SET currency = 'SEK';
+    UPDATE financial_account SET currency = 'SEK';
+    UPDATE "transaction" SET currency = 'USD', hidden = 1, date = date('now');
+    UPDATE category SET name = 'Subscriptions';
+    UPDATE budget_version SET effective_month = strftime('%Y-%m','now');
+    INSERT INTO recurring (id, household_id, account_id, key, name, amount_minor, currency, cadence, last_date, next_date, occurrences)
+      VALUES ('bill', 'hh', 'acc-1', 'out:bill', 'Bill', -5000, 'SEK', 'monthly', date('now','-30 days'), date('now','+1 day'), 4);
+  `)
+  const other = { ...who, userId: "u2" }
+  assert.deepEqual((await recurringOverview(other, "me")).items, [])
+  assert.equal((await recurringOverview(other, "household")).totals.monthlyOutMinor, 5000)
+  const ahead = await forecast(other, "household", 2)
+  assert.equal(ahead.planning.fxAt, null)
+  assert.equal(ahead.planning.budgetMonthlyMinor, 30000)
+  assert.ok(!fxReads.includes("SEK"))
+
+  sqlite.exec("UPDATE recurring SET category_id = 'cat-food'")
+  assert.deepEqual((await recurringOverview(other, "household")).insights, [])
+  assert.ok(fxReads.includes("SEK"))
+  sqlite.exec("UPDATE recurring SET amount_minor = -30000")
+  assert.equal((await recurringOverview(other, "household")).insights[0].kind, "large_subscription")
+})
+
+test("foreign series on a domestic account convert in forecasts and recurring totals", async (t) => {
+  sqlite.exec("SAVEPOINT series")
+  t.after(() => sqlite.exec("ROLLBACK TO series; RELEASE series"))
+  sqlite.exec(`
+    UPDATE household_settings SET currency = 'DKK';
+    UPDATE financial_account SET currency = 'DKK';
+    UPDATE "transaction" SET currency = 'DKK';
+    INSERT INTO recurring (id, household_id, account_id, key, name, amount_minor, currency, cadence, last_date, next_date, occurrences)
+      VALUES ('bill', 'hh', 'acc-1', 'out:bill', 'Bill', -5000, 'USD', 'monthly', date('now','-30 days'), date('now','+1 day'), 4);
+  `)
+  const ahead = await forecast(who, "household", 2)
+  assert.ok(ahead.planning.fxAt)
+  assert.equal(ahead.series[0].amountMinor, -2500)
+  assert.equal((await recurringOverview(who, "household")).totals.yearlyOutMinor, 30000)
 })
 
 test("startup reads recurring payments once and matches the full forecast and carried budget without FX", async (t) => {
