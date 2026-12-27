@@ -25,5 +25,6 @@ export async function setMyInvestorUnits(who: Member, connectionId: string, hold
     .filter((fund) => fund.units > 0)
   if (!funds.length) throw fail(400, "Add at least one fund.")
   await db.update(connection).set({ credentials: await seal({ funds } satisfies MyInvestorCredentials) }).where(eq(connection.id, row.id))
-  await syncConnection(row.id, "manual")
+  // Like reconnecting a broker, these new credentials need their own fetch even during a scheduled sync.
+  await syncConnection(row.id, "link")
 }

@@ -185,7 +185,7 @@ interface HoldingsHistory {
 }
 
 interface Context {
-  currentDelivery?: SQL
+  currentDelivery: SQL
   row: typeof connection.$inferSelect
   household: { currency: string; shareNewAccounts: boolean }
   rules: Rule[]
@@ -227,9 +227,7 @@ async function applyAccount(context: Context, remote: ProviderAccount, checkLeas
     }
     const keys = ["id", "householdId", "ownerId", "connectionId", "externalId", "name", "institution", "kind", "currency",
       "balanceMinor", "paymentBalance", "iban", "visibility", "balanceUpdatedAt"] as const
-    const insert = currentDelivery
-      ? db.insert(financialAccount, ...keys).select(guardedRows(financialAccount, keys, [values], currentDelivery))
-      : db.insert(financialAccount).values(values)
+    const insert = db.insert(financialAccount, ...keys).select(guardedRows(financialAccount, keys, [values], currentDelivery))
     const [created] = await insert.returning()
     if (!created) throw new SyncLeaseBusy()
     account = created
@@ -251,7 +249,7 @@ async function applyAccount(context: Context, remote: ProviderAccount, checkLeas
     const updated = hasHoldings
       ? await update
       : (await db.batch([update, recordSnapshot(account.id, balance ?? account.balanceMinor, undefined, currentDelivery)]))[0]
-    if (currentDelivery && !updated.length) throw new SyncLeaseBusy()
+    if (!updated.length) throw new SyncLeaseBusy()
   }
   if (hasHoldings) {
     await checkLease()
@@ -341,8 +339,8 @@ const loggable = (failures: AccountFailure[]) => failures.map(({ accountId, code
  */
 export async function syncConnection(connectionId: string, trigger: SyncTrigger, queuedRunId?: string) {
   const log = createLogger({ action: "sync", sync: { connectionId, trigger } })
-  // A manual sync holds the connection's lease while it runs, so of two at once only one runs.
-  const [leaseError, lease] = trigger === "manual"
+  // Scheduled and manual syncs share one fetch. Linking needs to fetch the new credentials.
+  const [leaseError, lease] = trigger !== "link"
     ? await useLeases().acquire(syncLeaseKey(connectionId), { ttl: queuedRunId ? QUEUE_LEASE_TTL : 10 * 60, owner: queuedRunId })
     : []
   try {
@@ -350,7 +348,7 @@ export async function syncConnection(connectionId: string, trigger: SyncTrigger,
     if (lease === null) {
       log.set({ sync: { skipped: "syncing" } })
       if (queuedRunId) {
-        // Only a different click has a waiting row to discard. The holder is still writing its own.
+        // Only a different request has a waiting row to discard. The holder is still writing its own.
         const [error, holder] = await useLeases().get(syncLeaseKey(connectionId))
         if (error) throw error
         // A crashed Worker leaves its lease behind. Acknowledging here would lose its only retry.
@@ -381,7 +379,7 @@ export class SyncLeaseBusy extends Error {
   }
 }
 
-/** The lease a manual sync of the connection holds. `useLeases().get()` on it tells whether one runs now. */
+/** The lease a scheduled or manual sync holds. `useLeases().get()` on it tells whether one runs now. */
 export const syncLeaseKey = (connectionId: string) => `sync:${connectionId}`
 
 /** The Queue keeps the original id across retries. A failed attempt stays in history. */
@@ -416,9 +414,9 @@ async function startRun(connectionId: string, trigger: SyncTrigger, queuedId: st
   if (queuedId) {
     const resumed = await resumeRun(queuedId)
     if (resumed) return resumed
-    if (trigger === "manual") {
+    if (trigger !== "link") {
       const attempt = await currentAttempt(queuedId)
-      // Dispatch always persists the first attempt. Its absence means another delivery discarded this click.
+      // Dispatch always persists the first attempt. Its absence means another delivery discarded this request.
       if (attempt.id === queuedId || attempt.status === "succeeded") return null
       if (attempt.status === "running") return resumeRun(attempt.id)
       retryId = attempt.id
@@ -448,20 +446,19 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
   const { id: runId, startedAt } = run
   // The lease lookup can race a redelivery. Commit both updates together only while this
   // delivery still owns the running row. A lost commit response must never undo success.
-  const running = and(eq(syncRun.id, runId), eq(syncRun.status, "running"), leaseId ? eq(syncRun.startedAt, startedAt) : undefined)
+  const running = and(eq(syncRun.id, runId), eq(syncRun.status, "running"), eq(syncRun.startedAt, startedAt))
   const ownsRun = exists(db.select({ id: syncRun.id }).from(syncRun).where(running))
   // A reconnect replaces the sealed credentials on the same connection id. The lease alone
   // cannot tell whether the provider answered for the link the person still has.
-  const sameLink = leaseId ? and(
+  const sameLink = and(
     eq(connection.householdId, row.householdId),
     sql`${connection.credentials} is ${row.credentials}`,
     // Keep the entire guard to six binds so a 90-row category update fits D1's limit.
     sql`${connection.status} in ('active', 'error', 'expired')`,
-  ) : undefined
+  )
   const link = db.select({ id: connection.id }).from(connection).where(and(eq(connection.id, connectionId), sameLink))
   const current = and(ownsRun, exists(link))!
   async function discardObsoleteDelivery() {
-    if (!sameLink) return false
     const [linked] = await link
     if (linked) return false
     // A redelivery may already be using the replacement credentials and the same run id.
@@ -473,8 +470,7 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
     const update = db.update(connection).set(connectionChanges).where(and(eq(connection.id, connectionId), ownsRun))
     const complete = db.update(syncRun).set({ ...outcome, finishedAt: new Date() }).where(running)
     // Drop an obsolete attempt before a successful sync can rotate its own credentials.
-    if (sameLink) await db.batch([db.delete(syncRun).where(and(running, notExists(link))), update, complete])
-    else await db.batch([update, complete])
+    await db.batch([db.delete(syncRun).where(and(running, notExists(link))), update, complete])
   }
 
   // A redelivery of this same run gets a different lease. Check before applying the response
@@ -526,7 +522,7 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
     const existingRows = await db.select().from(financialAccount).where(eq(financialAccount.connectionId, row.id))
     const previousIds = new Set(before.map(account => account.externalId))
     const context: Context = {
-      currentDelivery: leaseId ? current : undefined,
+      currentDelivery: current,
       row,
       household: { currency: settings?.currency ?? "EUR", shareNewAccounts: settings?.shareNewAccounts ?? true },
       rules: await householdRules(row.householdId),
@@ -576,7 +572,7 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
       await step("AI categories", () => categorizeWithAi(row.householdId, { accounts: inArray(financialAccount.id, touched) }, {
         limit: SYNC_LIMIT,
         log,
-        delivery: leaseId ? { current, checkLease } : undefined,
+        delivery: { current, checkLease },
       }))
     if (touched.length) await step("Recurring detection", () => detectRecurring(row.householdId, touched, context.currentDelivery))
     // The first sync brings a year of history: give its accounts a balance chart from it.
