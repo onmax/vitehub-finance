@@ -89,7 +89,7 @@ const mocks = {
   // Node can't strip these files' parameter properties.
   "../providers/types": "export class ProviderError extends Error { constructor(code, message) { super(message); this.code = code } } export const providerMessageCode = () => 'providerUnavailable'; export const USER_AGENT = 'test'",
   "../providers/enable-banking": "export const sessionDigest = async () => 'sha256:digest'; export const listBanks = async () => []; export const startAuth = async () => ({}); export const bankApplication = async () => ({}); export const createSession = async () => ({}); export const deleteSession = async () => {}",
-  "./crypto": "export const unseal = async () => ({ sessionId: 'legacy' }); export const seal = async () => 'sealed'",
+  "./crypto": "export const unseal = async () => ({ sessionId: 'legacy', funds: [{ id: 'F', units: 1 }] }); export const seal = async () => 'sealed'",
 }
 const hooks = registerHooks({
   resolve(specifier, context, next) {
@@ -103,6 +103,8 @@ const hooks = registerHooks({
     return next(specifier, context)
   },
 })
+const { dispatchSync: inlineSync } = await import("../server/dispatch/inline.ts")
+const { setMyInvestorUnits } = await import("../server/utils/myinvestor.ts")
 const { dispatchSync } = await import("../server/dispatch/queue.ts")
 const { default: queue } = await import("../server/queues/sync.ts")
 const { default: status } = await import("../server/api/sync/status.get.ts")
@@ -157,6 +159,100 @@ test("a sync shows as running while it waits in the Queue, and finishes that sam
   assert.deepEqual(runs(), [{ id: queued.id, status: "succeeded" }])
   assert.ok(sqlite.prepare("SELECT created_at FROM sync_run").get().created_at > 0, "the run starts when the sync does")
 })
+
+for (const first of ["manual", "schedule"]) {
+  test(`a ${first} sync and an overlapping ${first === "manual" ? "schedule" : "manual"} sync share one fetch`, async () => {
+    const started = Promise.withResolvers()
+    const release = Promise.withResolvers()
+    let calls = 0
+    world.bank = async () => {
+      if (++calls === 1) {
+        started.resolve()
+        await release.promise
+      }
+      return { accounts: [] }
+    }
+    await dispatchSync("c1", first)
+    await dispatchSync("c1", first === "manual" ? "schedule" : "manual")
+    const [active, waiting] = world.messages
+    const pending = deliveryAction(active, 1)
+    await started.promise
+    const overlap = await deliveryAction(waiting, 1)
+    const during = runs()
+    release.resolve()
+    assert.deepEqual(await pending, ["ack"])
+    assert.deepEqual(overlap, ["ack"])
+    assert.deepEqual({ calls, during }, { calls: 1, during: [{ id: active.runId, status: "running" }] })
+    assert.deepEqual(runs(), [{ id: active.runId, status: "succeeded" }])
+  })
+}
+
+for (const mode of ["queued", "inline"]) {
+  test(`editing fund units refreshes the new holdings while a scheduled sync runs ${mode}`, async () => {
+    sqlite.exec("UPDATE connection SET provider = 'myinvestor', credentials = 'original'")
+    const account = { externalId: "funds", name: "Funds", kind: "investment", currency: "EUR" }
+    let calls = 0
+    world.bank = async () => {
+      const balanceMinor = ++calls * 100
+      if (calls === 1) await setMyInvestorUnits({ userId: "u1" }, "c1", [{ symbol: "F", quantity: 2 }])
+      return { accounts: [{ ...account, balanceMinor }] }
+    }
+    if (mode === "queued") {
+      await dispatchSync("c1", "schedule")
+      assert.deepEqual(await deliveryAction(world.messages[0], 1), ["ack"])
+    } else await inlineSync("c1", "schedule")
+    const balance = sqlite.prepare("SELECT balance_minor FROM financial_account WHERE connection_id = 'c1'").get()?.balance_minor
+    assert.deepEqual({ calls, balance }, { calls: 2, balance: 200 })
+  })
+}
+
+test("a scheduled delivery retries an outage once and ignores redelivery after success", async () => {
+  let calls = 0
+  world.bank = async () => {
+    if (++calls === 1) throw new Error("Temporary outage")
+    return { accounts: [] }
+  }
+  await dispatchSync("c1", "schedule")
+  const [message] = world.messages
+  assert.deepEqual(await deliveryAction(message, 1), [300])
+  assert.deepEqual(await deliveryAction(message, 2), ["ack"])
+  assert.deepEqual(await deliveryAction(message, 3), ["ack"])
+  assert.deepEqual({ calls, history: runs().map(run => run.status) }, { calls: 2, history: ["failed", "succeeded"] })
+})
+
+for (const trigger of ["schedule", "link"]) {
+  for (const failure of [false, true]) {
+    test(`a ${trigger} ${failure ? "failure" : "success"} after disconnect needs no retry`, async () => {
+      world.bank = async () => {
+        sqlite.exec("DELETE FROM connection WHERE id = 'c1'")
+        if (failure) throw new Error("Temporary outage")
+        return { accounts: [{ externalId: "old", name: "Old", kind: "checking", currency: "EUR", balanceMinor: 900 }] }
+      }
+      await dispatchSync("c1", trigger)
+      const action = await deliveryAction(world.messages[0], 1)
+      const accounts = sqlite.prepare("SELECT count(*) n FROM financial_account WHERE connection_id = 'c1'").get().n
+      assert.deepEqual({ action, accounts, history: runs() }, { action: ["ack"], accounts: 0, history: [] })
+    })
+  }
+
+  test(`a delayed ${trigger} balance cannot change an account kept after disconnect`, async () => {
+    const account = { externalId: "old", name: "Old", kind: "checking", currency: "EUR", balanceMinor: 100 }
+    world.bank = async () => ({ accounts: [account] })
+    await dispatchSync("c1", "manual")
+    await deliver()
+    const { id } = sqlite.prepare("SELECT id FROM financial_account WHERE connection_id = 'c1'").get()
+    world.bank = async () => ({ accounts: [{ ...account, balanceMinor: 900 }] })
+    world.beforeBatch = () => {
+      world.beforeBatch = undefined
+      sqlite.exec("UPDATE financial_account SET connection_id = NULL, external_id = NULL WHERE connection_id = 'c1'; DELETE FROM connection WHERE id = 'c1'")
+    }
+    await dispatchSync("c1", trigger)
+    const action = await deliveryAction(world.messages[0], 1)
+    const balance = sqlite.prepare("SELECT balance_minor FROM financial_account WHERE id = ?").get(id).balance_minor
+    const snapshot = sqlite.prepare("SELECT balance_minor FROM balance_snapshot WHERE account_id = ?").get(id).balance_minor
+    assert.deepEqual({ action, balance, snapshot }, { action: ["ack"], balance: 100, snapshot: 100 })
+  })
+}
 
 test("ten deliveries of one manual sync call the bank once, and another click syncs again", async () => {
   let calls = 0
