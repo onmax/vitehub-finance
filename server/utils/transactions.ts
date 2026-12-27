@@ -209,8 +209,10 @@ export async function searchTransactions(
     // scanning a partner's private history. Bound the number of pages to merge.
     const many = db.select({ id: financialAccount.id }).from(financialAccount)
       .where(visibleAccounts(who, scope)).limit(1).offset(8)
+    // Check accounts first so SQLite can skip the size probe, which may walk
+    // many hidden rows before finding enough visible transactions.
     const useHousehold = needsReview
-      ? and(exists(large), or(notExists(outsideScope), exists(many)))
+      ? and(or(notExists(outsideScope), exists(many)), exists(large))
       : !cursor?.manyMatches ? or(notExists(outsideScope), exists(large)) : undefined
     // Keep a single account on its date index even with a long history.
     const household = db.select({ id: financialAccount.householdId }).from(financialAccount)
