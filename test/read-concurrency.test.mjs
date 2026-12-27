@@ -284,7 +284,11 @@ test("MCP spending only looks up rates for visible outflows in another currency"
   const agent = { ...who, via: "agent" }
   const spending = async (scope, month = "2026-02") => (await spendingView(agent, scope, month)).structuredContent
   assert.equal((await spending("household", "2026-03")).totalMinor, 0)
+  reads.length = 0
   assert.equal((await spending("household")).totalMinor, 4500)
+  const queries = reads.filter(query => query.includes('from "transaction"'))
+  assert.equal(queries.length, 1)
+  assert.doesNotMatch(queries[0], /group by .*substr/i)
   sqlite.exec(`UPDATE "transaction" SET hidden = 0 WHERE id = 'hidden'`)
   assert.equal((await spending("me")).totalMinor, 4500)
   assert.ok(!fxReads.includes("NOK"))
