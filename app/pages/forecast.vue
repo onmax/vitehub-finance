@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { Forecast } from "#shared/api"
 import type { PlanningForecast } from "#shared/planning"
-import { applyScenario, dailyShare, isBaseline } from "#shared/forecast"
+import { applyScenario, dailyShare, isBaseline, scenarioSafety, type ForecastScenario } from "#shared/forecast"
 
 // Where the money is heading: the balance day by day from the actual one, with a likely range, the lowest point, the
 // payments coming in and going out, what-ifs that rerun it in the browser, month by month, and account by account.
@@ -52,11 +52,19 @@ watch([forecast, me], ([value]) => {
   if (value?.accounts.length && !scenario.value.accountId) scenario.value = { ...scenario.value, accountId: (value.accounts.find(account => account.kind !== 'credit') ?? value.accounts[0])!.id }
 }, { immediate: true })
 const whatIf = computed(() => !isBaseline(scenario.value))
+// The form replaces the draft on each keystroke. Keep the projection stable for reserve-only edits.
+const projectionInputs = computed<ForecastScenario>((previous) => {
+  const { minimumReserveMinor: _, protectGoals: __, ...inputs } = scenario.value
+  const keys = Object.keys(inputs) as (keyof typeof inputs)[]
+  return previous && keys.length === Object.keys(previous).length && keys.every(key => inputs[key] === previous[key]) ? previous : inputs
+})
 const view = computed(() => {
   if (!forecast.value) return null
-  const result = applyScenario(forecast.value, scenario.value)
+  const result = applyScenario(forecast.value, projectionInputs.value)
   return { ...result, series: result.series.map(entry => entry.id === 'plan:purchase' ? { ...entry, name: translate('oneOffWhatIf') } : entry) }
 })
+
+const reserves = computed(() => view.value && forecast.value && scenarioSafety(view.value, scenario.value, forecast.value.planning.protectedGoals))
 
 const series = computed(() => new Map((view.value?.series ?? []).map((entry) => [entry.id, entry])))
 const chartPayments = computed(() =>
@@ -181,11 +189,11 @@ const rangeNote = computed(() => {
           />
         </div>
 
-        <template v-else-if="view">
+        <template v-else-if="view && reserves">
           <ForecastPlans :plans="plans" :active="active" :owned="owned" :busy="busy" :failure="failure" :comparison="comparison" :currency="forecast.currency" @select="select" @save="save" @remove="remove" @compare="compareId = $event" />
-          <div v-if="view.safety" class="sticky top-0 z-20 -my-6 flex items-center justify-between gap-3 border-y border-default bg-default px-1 py-3 text-sm xl:hidden" aria-live="polite">
+          <div v-if="reserves.safety" class="sticky top-0 z-20 -my-6 flex items-center justify-between gap-3 border-y border-default bg-default px-1 py-3 text-sm xl:hidden" aria-live="polite">
             <span class="text-muted">{{ $t('planningAvailableAfterReserve') }}</span>
-            <Money :minor="view.safety.availableMinor" :currency="forecast.currency" :class="view.safety.availableMinor < 0 ? 'text-error' : 'text-highlighted'" />
+            <Money :minor="reserves.safety.availableMinor" :currency="forecast.currency" :class="reserves.safety.availableMinor < 0 ? 'text-error' : 'text-highlighted'" />
           </div>
           <ForecastSummary
             :forecast="forecast"
@@ -278,7 +286,7 @@ const rangeNote = computed(() => {
             <ForecastWhatIf
               v-model="scenario"
               :forecast="forecast"
-              :result="{ lowest: view.lowest, riskDate: view.riskDate, cashRiskDate: view.cashRiskDate, safety: view.safety, accountSafety: view.accountSafety, unavailableAccounts: view.unavailableAccounts }"
+              :result="{ lowest: view.lowest, riskDate: view.riskDate, ...reserves, unavailableAccounts: view.unavailableAccounts }"
               class="self-start"
             />
           </div>
