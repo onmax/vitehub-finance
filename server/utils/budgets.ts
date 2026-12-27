@@ -65,15 +65,19 @@ function toBudget(row: BudgetRow, versions: MonthlyBudgetPlan[], spending: Month
   return plan ? { id: row.id, categoryId: row.categoryId, ownerId: row.ownerId, ...plan, nextChangeMonth: versions.find((version) => version.effectiveMonth > month)?.effectiveMonth ?? null } : null
 }
 
-/** Alerts only need the current month and any months whose unused budget carries into it. */
-export async function readBudgetMonth(who: Member, scope: Scope, month: string, fromMonth = month) {
+export async function readBudgetPlans(who: Member) {
   const [rows, versions] = await Promise.all([
     db.select().from(budget).where(mine(who)),
     db.select({ budgetId: budgetVersion.budgetId, effectiveMonth: budgetVersion.effectiveMonth, amountMinor: budgetVersion.amountMinor, carryEnabled: budgetVersion.carryEnabled })
       .from(budgetVersion).innerJoin(budget, eq(budget.id, budgetVersion.budgetId)).where(mine(who)).orderBy(budgetVersion.effectiveMonth),
   ])
   const byBudget = Map.groupBy(versions, (version) => version.budgetId)
-  const budgets = rows.map((row) => ({ row, plans: versionsFor(row, byBudget.get(row.id) ?? []) }))
+  return rows.map((row) => ({ row, plans: versionsFor(row, byBudget.get(row.id) ?? []) }))
+}
+
+/** Alerts only need the current month and any months whose unused budget carries into it. */
+export async function readBudgetMonth(who: Member, scope: Scope, month: string, fromMonth = month) {
+  const budgets = await readBudgetPlans(who)
   for (const { plans } of budgets) {
     const start = activeBudgetPlan(plans, month)?.carryStartMonth
     if (start && start < fromMonth) fromMonth = start
