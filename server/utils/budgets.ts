@@ -115,16 +115,22 @@ export function budgetItems(data: Awaited<ReturnType<typeof readBudgetMonth>>, c
 export async function listBudgets(who: Member, scope: Scope, month = monthOf(todayIso())): Promise<BudgetsResponse> {
   const today = todayIso()
   const beforeMonth = month < monthOf(today) ? month : monthOf(today)
-  const [currency, data, transfers, months, expenseRows] = await Promise.all([
-    householdCurrency(who.householdId),
-    readBudgetMonth(who, scope, month, shiftMonth(beforeMonth, -3)),
-    readMovedOut(who, { scope, from: monthStart(month), to: monthEnd(month) }),
+  const monthData = readBudgetMonth(who, scope, month, shiftMonth(beforeMonth, -3))
+  const moved = readMovedOut(who, { scope, from: monthStart(month), to: monthEnd(month) })
+  const base = householdCurrency(who.householdId)
+  // A foreign transfer can start the rate lookup while spending is still being grouped.
+  const conversion = Promise.all([base, moved]).then(async ([currency, transfers]): Promise<Converter> => {
+    const foreign = (row: { currency: string }) => row.currency !== currency
+    return transfers.some(foreign) || (await monthData).household.some(foreign) ? converterTo(currency) : (minor) => minor
+  })
+  const [currency, data, transfers, convert, months, expenseRows] = await Promise.all([
+    base,
+    monthData,
+    moved,
+    conversion,
     history(who, scope, beforeMonth),
     db.select({ id: category.id }).from(category).where(and(eq(category.householdId, who.householdId), eq(category.kind, "expense"))),
   ])
-  const foreign = (row: { currency: string }) => row.currency !== currency
-  const needsRates = transfers.some(foreign) || data.household.some(foreign)
-  const convert: Converter = needsRates ? await converterTo(currency) : (minor) => minor
   const movedMinor = movedOut(transfers, convert)
   const spent = budgetItems(data, convert, today)
   const { items } = spent
