@@ -165,7 +165,7 @@ On Cloudflare the dispatch (`server/dispatch/queue.ts`) saves the `sync_run` as 
 sends its id along, so `GET /api/sync/status` shows the sync while it waits and the browser refreshes when it ends. A
 handler that skips the sync must delete that run. After starting a sync, refresh `sync-status` in the browser.
 
-A manual sync holds the lease `sync:<connection id>` from ViteHub's `useLeases()` while it runs, so of two at once only
+A manual or scheduled sync holds the lease `sync:<connection id>` from ViteHub's `useLeases()` while it runs, so of two at once only
 one runs; it frees the lease when it ends (or the lease lapses after 15 minutes for queued runs and 10 minutes inline). `POST /api/connections/:id/sync`
 answers 409 while the lease is held. Rate limits use ViteHub's `requireRateLimit` with literal `limit` and `window` at the
 call site (ViteHub reads them at build time; Cloudflare windows are `10s` or `1m`) and `message: TOO_MANY_TRIES` with its
@@ -349,7 +349,7 @@ Every route requires a member (`requireMember`) unless noted. `scope` is `me` | 
 | `POST /api/connect/wallet` | `{ chain: bitcoin/ethereum/solana/xrpl/nimiq, address, name? }` | `ConnectionSummary` |
 | `POST /api/connect/broker` | `{ provider: ibkr, token, queryId, name? }` (a Flex token and an Activity Flex Query id) | `ConnectionSummary` |
 | `GET /api/connections` | | `ConnectionSummary[]` |
-| `POST /api/connections/:id/sync` | | `{ ok }` — 429 past 3 a minute per connection (a bank: one per 6 hours), 409 while another manual sync of it runs |
+| `POST /api/connections/:id/sync` | | `{ ok }` — 429 past 3 a minute per connection (a bank: one per 6 hours), 409 while a manual or scheduled sync of it runs |
 | `POST /api/connections/:id/reconnect` | | `{ url }` (bank connections) |
 | `DELETE /api/connections/:id` | `keepAccounts=1` | `{ ok }` |
 | `GET /api/connections/:id/runs` | | `SyncRun[]` |
