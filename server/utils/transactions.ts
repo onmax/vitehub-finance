@@ -12,7 +12,7 @@ import { Minor } from "./input"
 import type { Transaction, TransactionPage } from "#shared/api"
 import { canEdit, canHide, canSeeTransaction } from "#shared/access"
 import { category, financialAccount, member, transaction, user as users } from "../databases/default"
-import { requireAccount, visibleTransactions, visibleTransactionsByAccount, visibleTransactionsById, type Scope } from "./access"
+import { requireAccount, visibleAccounts, visibleTransactions, visibleTransactionsByAccount, visibleTransactionsById, type Scope } from "./access"
 import { householdCurrency, type Converter } from "./accounts"
 import { converterTo } from "./fx"
 import { applyRule, ensureRule, textMatches } from "./categorize"
@@ -51,7 +51,7 @@ const columns = {
   ownerId: financialAccount.ownerId,
   visibility: financialAccount.visibility,
   householdPermission: financialAccount.householdPermission,
-  ownerName: users.name,
+  ownerName: sql<string>`${users.name}`.as("owner_name"),
 }
 
 function selection(who: Pick<Member, "userId" | "householdId">, scope: Scope, ids?: string[] | SQLWrapper) {
@@ -187,22 +187,23 @@ export async function searchTransactions(
     ? db.select({ id: transactionReview.transactionId }).from(transactionReview)
         .where(and(eq(transactionReview.assignedTo, who.userId), isNull(transactionReview.reviewedAt)))
     : undefined
-  const where = and(...conditions, shown, after)
-  // Each account can contribute at most one page. Seek inside visible accounts so a
-  // private account's history can't dominate an empty review queue.
-  // Without totals, keep the date seek: a busy account can fill a page before older accounts are read.
-  const candidates = filters.review === "needs-review" && !filters.account && options.totals !== false
-    ? db.select({ id: transaction.id }).from(transaction)
-        .where(and(eq(transaction.accountId, financialAccount.id), visibleTransactionsByAccount(who, scope), where))
-        .orderBy(desc(transaction.date), desc(transaction.id))
-        .limit(limit + 1)
-    : undefined
   const source = selection(who, scope, assigned)
-  const rowsPromise = selectVisible(candidates ? selection(who, scope, candidates) : source, candidates ? undefined : where)
-    .orderBy(desc(transaction.date), desc(transaction.id))
-    .limit(limit + 1)
-  // Totals need every match, so start with visible accounts.
+  const where = and(...conditions, shown, after)
   const totalsSource = assigned ? source : { account: source.account, visible: visibleTransactionsByAccount(who, scope) }
+  const rowsQuery = () => {
+    if (filters.review !== "needs-review" || filters.account || options.totals === false) return selectVisible(source, where)
+    // Seek by account when only one is visible. Otherwise use household date order.
+    // The unused branch gets a NULL lookup key, so SQLite can skip its scan.
+    const accounts = visibleAccounts(who, scope)
+    const onlyAccount = db.select({ id: sql<string>`min(${financialAccount.id})` })
+      .from(financialAccount).where(accounts).having(sql`count(*) = 1`)
+    const household = db.select({ id: financialAccount.householdId })
+      .from(financialAccount).where(accounts).limit(1).offset(1)
+    return selectVisible(totalsSource, and(eq(transaction.accountId, onlyAccount), where))
+      .unionAll(selectVisible(totalsSource, and(eq(transaction.householdId, household), where)))
+  }
+  // Drizzle strips table qualifiers from compound ordering. Both joined tables and transactions have IDs.
+  const rowsPromise = rowsQuery().orderBy(sql`"transaction"."date" desc, "transaction"."id" desc`).limit(limit + 1)
   const totalsPromise =
     options.totals !== false
       ? Promise.all([householdCurrency(who.householdId), sumMatchRows(totalsSource, and(...conditions))]).then(async ([currency, matchRows]) => {

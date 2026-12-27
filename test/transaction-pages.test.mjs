@@ -259,7 +259,7 @@ test("only visible matching amounts need rates, even beyond the first page", asy
   }
 })
 
-test("Needs review pages seek within visible accounts and merge tied dates before applying the limit", async () => {
+test("Needs review uses account or household date order and preserves privacy across tied dates", async () => {
   sqlite.exec("SAVEPOINT inbox")
   try {
     sqlite.exec(`INSERT INTO organization (id, name, slug, created_at) VALUES ('away', 'Away', 'away', 1)`)
@@ -273,12 +273,18 @@ test("Needs review pages seek within visible accounts and merge tied dates befor
     queries.length = 0
     const page = await searchTransactions(u2, filters)
     assert.deepEqual(page.totals, { count: 3, inMinor: 300, outMinor: 0, excluded: 0 })
+    assert.equal(page.items[0].ownerName, "Bo")
     const { sql, bound } = queries.find(({ sql }) => sql.includes('order by "transaction"."date"'))
     const plan = sqlite.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...bound).map(row => row.detail).join("\n")
     assert.match(plan, /transaction_account_date_idx/)
-    assert.doesNotMatch(plan, /transaction_household_date_idx/)
+    assert.match(plan, /transaction_household_date_idx/)
+    assert.equal(queries.filter(({ sql }) => sql.includes('order by "transaction"."date"')).length, 1)
+    assert.deepEqual((await walk(u2, filters)).ids, ["f", "b", "a"])
     assert.deepEqual((await walk(u2, filters, { totals: false })).ids, ["f", "b", "a"])
-    assert.deepEqual((await walk(u2, { ...filters, scope: "me" })).ids, ["f"])
+    const mine = { ...filters, scope: "me" }
+    assert.deepEqual((await walk(u2, mine)).ids, ["f"])
+    assert.deepEqual((await walk(u2, { ...mine, q: "Inbox", category: "none", direction: "in" })).ids, ["f"])
+    assert.deepEqual((await walk(u2, { ...filters, account: "shared" })).ids, ["a"])
     assert.deepEqual((await walk(u1, filters)).ids, ["e", "b", "a"])
     sqlite.exec("UPDATE transaction_review SET reviewed_at = 1 WHERE transaction_id = 'b'")
     assert.deepEqual((await walk(u1, filters)).ids, ["e", "a"])
