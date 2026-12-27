@@ -191,7 +191,9 @@ export async function searchTransactions(
   const where = and(...conditions, shown, after)
   const totalsSource = assigned ? source : { account: source.account, visible: visibleTransactionsByAccount(who, scope) }
   const rowsQuery = () => {
-    if (filters.review !== "needs-review" || filters.account || options.totals === false) return selectVisible(source, where)
+    const textSearch = !filters.review && filters.q?.trim()
+    const needsReview = filters.review === "needs-review" && options.totals !== false
+    if (filters.account || !(textSearch || needsReview)) return selectVisible(source, where)
     // A small visible history is cheaper to sort than a household scan through private
     // rows. Cap the probe so it never counts a large history just to choose an index.
     const large = db.select({ id: transaction.id }).from(transaction)
