@@ -11,6 +11,7 @@ import {
   largePaymentAlerts,
   lowBalanceAlert,
   mergeAlertSettings,
+  PAYMENT_KEY_PREFIX,
   priceIncreaseAlerts,
   sortAlerts,
 } from "./alerts-core"
@@ -41,6 +42,7 @@ export async function saveAlertSettings(who: Member, settings: Omit<AlertSetting
 }
 
 const DISMISSAL_LIMIT = 1024
+const KEY_BATCH = 2000
 
 function dismissals(who: Member, keys?: string[]) {
   const query = db
@@ -50,7 +52,20 @@ function dismissals(who: Member, keys?: string[]) {
       eq(alertDismissal.userId, who.userId),
       keys && sql`${alertDismissal.key} in (select value from json_each(${JSON.stringify(keys)}))`,
     ))
-  return keys ? query : query.limit(DISMISSAL_LIMIT + 1)
+  return keys ? query : query.orderBy(alertDismissal.key).limit(DISMISSAL_LIMIT + 1)
+}
+
+async function paymentsAndDismissals(who: Member, from: string, enabled: boolean) {
+  const [payments, history] = await Promise.all([enabled ? recentPayments(who, from) : [], dismissals(who)])
+  if (history.length <= DISMISSAL_LIMIT) return { payments, history }
+
+  // All other kinds sort before transaction:. If we reached it, only payment keys can still be missing.
+  // Look them up while the budget and forecast finish, without sending an unbounded list of payments.
+  if (!history[DISMISSAL_LIMIT]!.key.startsWith(PAYMENT_KEY_PREFIX) || payments.length > KEY_BATCH) {
+    return { payments, history: null }
+  }
+  const matches = payments.length ? await dismissals(who, payments.map(row => `${PAYMENT_KEY_PREFIX}${row.id}`)) : []
+  return { payments, history: [...history.filter(row => !row.key.startsWith(PAYMENT_KEY_PREFIX)), ...matches] }
 }
 
 /**
@@ -62,13 +77,12 @@ export async function listAlerts(who: Member): Promise<AlertsResponse> {
   const { currency } = settings
   const today = todayIso()
   const month = monthOf(today)
-  const [connections, budgets, ahead, recurring, payments, history] = await Promise.all([
+  const [connections, budgets, ahead, recurring, { payments, history }] = await Promise.all([
     needsAttention(who, "household"),
     settings.budget.enabled ? readBudgetMonth(who, "household", month) : null,
     settings.lowBalance.enabled ? readProjection(who, "household", today) : null,
     settings.priceIncrease.enabled || settings.lowBalance.enabled ? readRecurring(who, "household") : [],
-    settings.largeTransaction.enabled ? recentPayments(who, addDays(today, -LARGE_PAYMENT_DAYS)) : [],
-    dismissals(who),
+    paymentsAndDismissals(who, addDays(today, -LARGE_PAYMENT_DAYS), settings.largeTransaction.enabled),
   ])
   // Transactions and recurring payments can be in a different currency from their account.
   const foreign = (row: { currency: string }) => row.currency !== currency
@@ -86,10 +100,9 @@ export async function listAlerts(who: Member): Promise<AlertsResponse> {
     ...largePaymentAlerts(payments.map(row => ({ ...row, baseMinor: convert(-row.amountMinor, row.currency) })), settings),
     ...priceIncreaseAlerts(insights, settings, today),
   ]
-  // Small histories arrive in parallel. For longer ones, look up only current keys using the user/key index.
-  const dismissed = history.length > DISMISSAL_LIMIT
-    ? (await Promise.all(chunks(drafts.map(draft => draft.key), 2000).map(keys => dismissals(who, keys)))).flat()
-    : history
+  const dismissed = history ?? (await Promise.all(
+    chunks(drafts.map(draft => draft.key), KEY_BATCH).map(keys => dismissals(who, keys)),
+  )).flat()
   const when = new Map(dismissed.map((row) => [row.key, row.at]))
   const alerts = sortAlerts(drafts.map((draft) => ({ ...draft, dismissedAt: when.get(draft.key)?.toISOString() ?? null }) as Alert))
   const open = alerts.filter((alert) => !alert.dismissedAt)
