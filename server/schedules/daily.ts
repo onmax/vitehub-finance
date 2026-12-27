@@ -1,4 +1,4 @@
-import { and, eq, gt, inArray, isNotNull, like, lt, lte, notInArray, type SQL } from "drizzle-orm"
+import { and, eq, gt, inArray, isNotNull, isNull, like, lt, lte, notInArray, or, type SQL } from "drizzle-orm"
 import { createLogger, type RequestLogger } from "evlog"
 import { db } from "vite-hub/database"
 import { defineSchedule } from "vite-hub/schedule"
@@ -66,9 +66,8 @@ async function daily(scheduledAt: Date, log: RequestLogger) {
   )
 
   await step(async () => {
-    const origin = await knownOrigin()
     const expiring = await db
-      .select({ id: connection.id, name: connection.name, until: connection.consentExpiresAt, remindedAt: connection.remindedAt, email: users.email, language: users.language })
+      .select({ id: connection.id, name: connection.name, until: connection.consentExpiresAt, email: users.email, language: users.language })
       .from(connection)
       .innerJoin(users, eq(users.id, connection.ownerId))
       .where(
@@ -76,11 +75,13 @@ async function daily(scheduledAt: Date, log: RequestLogger) {
           eq(connection.status, "active"),
           gt(connection.consentExpiresAt, new Date(now)),
           lte(connection.consentExpiresAt, new Date(now + 7 * DAY)),
+          or(isNull(connection.remindedAt), lte(connection.remindedAt, new Date(now - 6 * DAY))),
           real,
         ),
       )
+    if (!expiring.length) return
+    const origin = await knownOrigin()
     for (const row of expiring) {
-      if (row.remindedAt && now - row.remindedAt.getTime() < 6 * DAY) continue
       const language = isLocale(row.language) ? row.language : "en"
       const t = await translator(language)
       const until = language === "en" ? row.until!.toISOString().slice(0, 10) : new Intl.DateTimeFormat(FORMAT_LOCALES[language], { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" }).format(row.until!)
