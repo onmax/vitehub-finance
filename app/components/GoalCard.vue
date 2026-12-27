@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import type { AccountSummary, Goal } from "#shared/api"
+import type { Goal } from "#shared/api"
 
 // A savings goal: its icon and name, a progress ring, saved of target, the date, what to put aside each month, and
 // where the progress comes from (a linked account's balance, or an amount kept by hand).
-const props = defineProps<{ goal: Goal; account?: AccountSummary; currency: string }>()
+const props = defineProps<{ goal: Goal; currency: string }>()
 const emit = defineEmits<{ edit: []; remove: []; toggleCompleted: [] }>()
+const account = useAccountMark(() => props.goal.accountId)
 const shared = useShared()
 const { format } = useMoney()
 const share = computed(() => (props.goal.targetMinor > 0 ? props.goal.progressMinor / props.goal.targetMinor : 0))
