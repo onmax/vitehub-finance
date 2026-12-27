@@ -102,3 +102,42 @@ test("the header loads alerts once outside the inbox and the balance breakdown u
   props.accounts = []
   assert.deepEqual(parts.value, [])
 })
+
+test("account links survive unrelated navigation and follow the current account and scope", () => {
+  const route = vue.reactive({ path: "/" })
+  const data = vue.shallowRef([])
+  Object.assign(globalThis, vue, {
+    useRoute: () => route,
+    useNuxtData: () => ({ data: vue.ref(null) }),
+    useAccounts: () => ({ data }),
+    useDemoPerson: () => false,
+    provideAccountMarks() {},
+    defineShortcuts() {},
+    MAIN_PAGES: [{ to: "/accounts" }],
+    CONNECT_PAGES: [],
+    SECONDARY_PAGES: [],
+  })
+  const { main } = Layout.setup({}, { expose() {} })
+  const accounts = () => main.value[0]
+  assert.equal(accounts().children, undefined)
+  data.value = [
+    { id: "a", connectionId: "bank", institution: "Bank", name: "Bank Cash" },
+    { id: "b", name: "Manual" },
+    { id: "c", connectionId: "bank", name: "Bank Savings" },
+  ]
+  const links = accounts().children
+  assert.deepEqual(links.map(item => item.label), ["Bank", "Manual"])
+  assert.deepEqual(links[0].children.map(item => item.label), ["Cash", "Savings"])
+  route.path = "/goals"
+  assert.equal(accounts().children, links)
+  route.path = "/accounts/c"
+  assert.equal(accounts().children[0].defaultOpen, true)
+  assert.deepEqual(accounts().children[0].children.map(item => item.active), [false, true])
+  route.path = "/accounts/b"
+  assert.equal(accounts().children[0].defaultOpen, false)
+  assert.equal(accounts().children[1].active, true)
+  route.path = "/transactions"
+  assert.equal(accounts().children[1].active, false)
+  data.value = [data.value[1]]
+  assert.deepEqual(accounts().children.map(item => item.label), ["Manual"])
+})

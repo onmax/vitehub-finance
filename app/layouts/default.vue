@@ -37,11 +37,12 @@ const toItem = (page: { label: string; icon: string; to: string }): NavigationMe
 const { data: accounts, status: accountsStatus } = useAccounts()
 provideAccountMarks(accounts, accountsStatus)
 const inAccounts = computed(() => isActive("/accounts"))
+const accountPath = computed(() => route.path.startsWith("/accounts/") ? route.path : "")
 const accountLink = (account: AccountSummary, label = account.name, ui?: NavigationMenuItem["ui"]): NavigationMenuItem => ({
   label,
   ui,
   to: `/accounts/${account.id}`,
-  active: route.path === `/accounts/${account.id}`,
+  active: accountPath.value === `/accounts/${account.id}`,
   onSelect: () => (open.value = false),
 })
 const withoutBank = (name: string, bank: string) => (name.toLowerCase().startsWith(`${bank.toLowerCase()} `) ? name.slice(bank.length + 1) : name)
@@ -49,11 +50,17 @@ const accountGroups = computed(() => {
   const groups = new Map<string, AccountSummary[]>()
   for (const account of accounts.value) {
     const key = account.connectionId ?? account.id
-    groups.set(key, [...(groups.get(key) ?? []), account])
+    const members = groups.get(key)
+    if (members) members.push(account)
+    else groups.set(key, [account])
   }
   return [...groups.entries()].map(([key, members]) => ({ key, members, bank: members[0]!.institution ?? members[0]!.name }))
 })
-const openGroup = computed(() => accountGroups.value.find((group) => group.members.length > 1 && group.members.some((account) => route.path === `/accounts/${account.id}`))?.key ?? "")
+const openGroup = computed(() => {
+  const path = accountPath.value
+  if (!path) return ""
+  return accountGroups.value.find((group) => group.members.length > 1 && group.members.some((account) => path === `/accounts/${account.id}`))?.key ?? ""
+})
 const accountItems = computed<NavigationMenuItem[]>(() =>
   accountGroups.value.map(({ key, members, bank }) =>
     members.length === 1
