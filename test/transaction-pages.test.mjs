@@ -395,10 +395,23 @@ test("Needs review preserves pages and totals past 2048 rows with two and nine v
       SELECT id, 1, 'r' FROM "transaction" WHERE id LIKE 'old-%'`)
     insAccount.run("partner", "u2", "Partner", "private", now)
     insTx.run("private-new", "partner", "private-new", "2026-07-02", 500, "Private", 0, now)
+    queries.length = 0
     assert.deepEqual(await searchTransactions(u1, filters), before)
     assert.deepEqual((await walk(u1, filters)).ids, ["second", "first"])
 
+    // Observe the size probe at execution time. Both branches appear in EXPLAIN.
+    const { sql, bound } = queries.find(({ sql }) => sql.includes("union all"))
+    let probes = 0
+    sqlite.function("track_offset", (offset) => {
+      if (offset === 2048) probes++
+      return offset
+    })
+    const tracked = sqlite.prepare(sql.replaceAll("offset ?", "offset track_offset(?)"))
+    tracked.all(...bound)
+    assert.equal(probes, 0)
     for (let i = 3; i <= 9; i++) insAccount.run(`bank-${i}`, "u1", "Bank", "household", now)
+    tracked.all(...bound)
+    assert.ok(probes > 0)
     assert.deepEqual(await searchTransactions(u1, filters), before)
     assert.deepEqual((await walk(u1, filters)).ids, ["second", "first"])
   } finally {
