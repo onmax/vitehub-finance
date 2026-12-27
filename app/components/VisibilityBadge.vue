@@ -9,6 +9,6 @@ defineProps<{ visibility: "private" | "household" }>()
     variant="outline"
     size="sm"
     :icon="visibility === 'private' ? 'i-lucide-lock' : 'i-lucide-users'"
-    :label="visibility === 'private' ? $t('private') : $t('shared')"
+    :label="visibility === 'private' ? translate('private') : translate('shared')"
   />
 </template>
