@@ -154,8 +154,9 @@ export function enableBanking(options: EnableBankingOptions): EnableBankingClien
 
     async transactions(_consentId, accountUid, { since } = {}) {
       const rows: EbTransaction[] = []
+      const seen = new Set<string>()
       let continuation: string | undefined
-      // A page cap keeps a misbehaving bank from looping forever.
+      // Stop on any cycle, even A → B → A. Keep the cap for banks that always send a new key.
       for (let page = 0; page < 50; page++) {
         const query = new URLSearchParams({ transaction_status: "BOOK" })
         if (since) query.set("date_from", since)
@@ -165,8 +166,9 @@ export function enableBanking(options: EnableBankingOptions): EnableBankingClien
           `/accounts/${encodeURIComponent(accountUid)}/transactions?${query}`,
         )
         rows.push(...(body.transactions ?? []))
-        if (!body.continuation_key || body.continuation_key === continuation) break
+        if (!body.continuation_key || seen.has(body.continuation_key)) break
         continuation = body.continuation_key
+        seen.add(continuation)
       }
       return mapTransactions(rows)
     },
