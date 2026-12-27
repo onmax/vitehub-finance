@@ -16,7 +16,6 @@ const currency = computed(() => me.value?.household.currency ?? "EUR")
 const notify = useNotify()
 const confirm = useConfirm()
 const overlay = useOverlay()
-const accountOf = (id: string | null) => (id ? accounts.value.find((account) => account.id === id) : undefined)
 
 const totals = computed(() => {
   const list = (goals.value ?? []).filter(goal => !goal.completedAt)
@@ -111,7 +110,6 @@ async function remove(goal: Goal) {
             v-for="goal in goals"
             :key="goal.id"
             :goal="goal"
-            :account="accountOf(goal.accountId)"
             :currency="currency"
             @edit="open(goal)"
             @remove="remove(goal)"
