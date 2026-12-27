@@ -116,7 +116,7 @@ const { listRules, listRuleSuggestions } = await import("../server/utils/rules.t
 const { createGoal, listGoals, updateGoal } = await import("../server/utils/goals.ts")
 const { moneyFlow } = await import("../server/utils/flow.ts")
 const { listBudgets } = await import("../server/utils/budgets.ts")
-const { listAlerts } = await import("../server/utils/alerts.ts")
+const { dismissAlert, listAlerts, restoreAlert, saveAlertSettings } = await import("../server/utils/alerts.ts")
 const { overview } = await import("../server/utils/overview.ts")
 const { recurringOverview } = await import("../server/utils/recurring.ts")
 const { forecast } = await import("../server/utils/forecast.ts")
@@ -292,6 +292,38 @@ test("startup reads recurring payments once and matches the full forecast and ca
   assert.equal(alert("budget").amountMinor, (await listBudgets(who, "household")).items[0].availableMinor)
   const ahead = await forecast(who, "household", 2)
   assert.equal(alert("low_balance").balanceMinor, ahead.days.find(day => day.date > ahead.today && day.balanceMinor < 0).balanceMinor)
+})
+
+test("long dismissal histories only load a bounded sample and current matches for this person", async (t) => {
+  sqlite.exec("SAVEPOINT dismissals")
+  t.after(() => sqlite.exec("ROLLBACK TO dismissals; RELEASE dismissals"))
+  sqlite.exec(`
+    UPDATE "transaction" SET date = date('now'), amount_minor = -58000;
+    WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<12000)
+    INSERT INTO alert_dismissal(user_id, key) SELECT 'u1', 'transaction:old-' || i FROM seq;
+  `)
+  const key = "transaction:tx-1"
+  await dismissAlert(who, key)
+  const { created_at } = sqlite.prepare("SELECT created_at FROM alert_dismissal WHERE key = ?").get(key)
+  resetTracking()
+  const result = await listAlerts(who)
+  assert.ok(rowsRead < 1200)
+  assert.equal(result.alerts.find(row => row.key === key).dismissedAt, new Date(created_at).toISOString())
+  const partner = await listAlerts({ ...who, userId: "u2" })
+  assert.equal(partner.alerts.find(row => row.key === key).dismissedAt, null)
+  const settings = {
+    budget: { enabled: false, percent: 90 },
+    lowBalance: { enabled: false, thresholdMinor: 0 },
+    largeTransaction: { enabled: false, thresholdMinor: 50000 },
+    priceIncrease: { enabled: false },
+  }
+  await saveAlertSettings(who, settings)
+  assert.deepEqual((await listAlerts(who)).alerts, [])
+  settings.largeTransaction.enabled = true
+  await saveAlertSettings(who, settings)
+  assert.equal((await listAlerts(who)).open, 0)
+  await restoreAlert(who, key)
+  assert.equal((await listAlerts(who)).open, 1)
 })
 
 test("foreign payments hidden from a member do not trigger FX, and visible ones retry after an outage", async (t) => {

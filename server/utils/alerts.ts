@@ -1,4 +1,4 @@
-import { and, eq, gte, isNull, lt, ne, or } from "drizzle-orm"
+import { and, eq, gte, isNull, lt, ne, or, sql } from "drizzle-orm"
 import { db } from "vite-hub/database"
 import type { Alert, AlertSettings, AlertsResponse } from "#shared/api"
 import { alertDismissal, alertPreference, category, financialAccount, transaction } from "../databases/default"
@@ -16,6 +16,7 @@ import {
 } from "./alerts-core"
 import { budgetItems, readBudgetMonth } from "./budgets"
 import { addDays, monthOf, todayIso } from "./dates"
+import { chunks } from "./finance-lifecycle"
 import { projectionInputs, readProjection } from "./forecast"
 import { buildForecast } from "./forecast-core"
 import { converterTo } from "./fx"
@@ -39,6 +40,19 @@ export async function saveAlertSettings(who: Member, settings: Omit<AlertSetting
   return alertSettings(who)
 }
 
+const DISMISSAL_LIMIT = 1024
+
+function dismissals(who: Member, keys?: string[]) {
+  const query = db
+    .select({ key: alertDismissal.key, at: alertDismissal.dismissedAt })
+    .from(alertDismissal)
+    .where(and(
+      eq(alertDismissal.userId, who.userId),
+      keys && sql`${alertDismissal.key} in (select value from json_each(${JSON.stringify(keys)}))`,
+    ))
+  return keys ? query : query.limit(DISMISSAL_LIMIT + 1)
+}
+
 /**
  * Everything the caller should look at, open and dismissed, from what they can see: the household's accounts that
  * are shared with them and their own, never another member's private account or hidden transaction.
@@ -48,13 +62,13 @@ export async function listAlerts(who: Member): Promise<AlertsResponse> {
   const { currency } = settings
   const today = todayIso()
   const month = monthOf(today)
-  const [connections, budgets, ahead, recurring, payments, dismissed] = await Promise.all([
+  const [connections, budgets, ahead, recurring, payments, history] = await Promise.all([
     needsAttention(who, "household"),
     settings.budget.enabled ? readBudgetMonth(who, "household", month) : null,
     settings.lowBalance.enabled ? readProjection(who, "household", today) : null,
     settings.priceIncrease.enabled || settings.lowBalance.enabled ? readRecurring(who, "household") : [],
     settings.largeTransaction.enabled ? recentPayments(who, addDays(today, -LARGE_PAYMENT_DAYS)) : [],
-    db.select({ key: alertDismissal.key, at: alertDismissal.dismissedAt }).from(alertDismissal).where(eq(alertDismissal.userId, who.userId)),
+    dismissals(who),
   ])
   // Transactions and recurring payments can be in a different currency from their account.
   const foreign = (row: { currency: string }) => row.currency !== currency
@@ -72,8 +86,12 @@ export async function listAlerts(who: Member): Promise<AlertsResponse> {
     ...largePaymentAlerts(payments.map(row => ({ ...row, baseMinor: convert(-row.amountMinor, row.currency) })), settings),
     ...priceIncreaseAlerts(insights, settings, today),
   ]
-  const when = new Map(dismissed.map((row) => [row.key, row.at.toISOString()]))
-  const alerts = sortAlerts(drafts.map((draft) => ({ ...draft, dismissedAt: when.get(draft.key) ?? null }) as Alert))
+  // Small histories arrive in parallel. For longer ones, look up only current keys using the user/key index.
+  const dismissed = history.length > DISMISSAL_LIMIT
+    ? (await Promise.all(chunks(drafts.map(draft => draft.key), 2000).map(keys => dismissals(who, keys)))).flat()
+    : history
+  const when = new Map(dismissed.map((row) => [row.key, row.at]))
+  const alerts = sortAlerts(drafts.map((draft) => ({ ...draft, dismissedAt: when.get(draft.key)?.toISOString() ?? null }) as Alert))
   const open = alerts.filter((alert) => !alert.dismissedAt)
   return { alerts, open: open.length, severity: open[0]?.severity ?? null }
 }
