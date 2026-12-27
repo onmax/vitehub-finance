@@ -176,6 +176,7 @@ test("assigned pages and totals look up open assignments by id and respect visib
   assert.deepEqual((await walk(u2, { ...filters, scope: "me" })).ids, ["t021"])
   assert.deepEqual((await walk(u2, { ...filters, account: "shared" })).ids, ["t035", "t007"])
   assert.deepEqual((await walk(u1, filters)).ids, ["t028"])
+  assert.deepEqual((await walk(u2, { ...filters, q: "Shop 3" })).ids, ["t021"])
 })
 
 test("text pages seek visible accounts and merge matches in date and ID order", async () => {
@@ -205,6 +206,27 @@ test("text pages seek visible accounts and merge matches in date and ID order", 
     assert.deepEqual(page.totals, { count: 2, excluded: 1, inMinor: 0, outMinor: 200 })
   } finally {
     sqlite.exec("ROLLBACK TO search; RELEASE search")
+  }
+})
+
+test("text search keeps household order across fully visible accounts and scopes", async () => {
+  sqlite.exec("SAVEPOINT common")
+  try {
+    const own = expectedIds(u1)
+    sqlite.exec("UPDATE financial_account SET visibility = 'household'")
+    for (let i = 0; i < 100; i++) {
+      const id = `extra-${i}`
+      insAccount.run(id, "u2", "Extra", "household", now)
+      insTx.run(id, id, id, "2026-03-04", -100, "Shop", 0, now)
+    }
+    const filters = { q: "Shop" }
+    const expected = expectedIds(u1)
+    assert.deepEqual((await walk(u1, filters)).ids, expected)
+    assert.deepEqual((await walk(u1, filters, { totals: false })).ids, expected)
+    const mine = await searchTransactions(u1, { ...filters, scope: "me" })
+    assert.deepEqual(mine.items.map(row => row.id), own)
+  } finally {
+    sqlite.exec("ROLLBACK TO common; RELEASE common")
   }
 })
 
