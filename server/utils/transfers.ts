@@ -1,6 +1,6 @@
-import { and, eq, gte, inArray, isNull, type SQL } from "drizzle-orm"
+import { and, eq, exists, gte, inArray, isNull, notExists, or, type SQL } from "drizzle-orm"
 import { db } from "vite-hub/database"
-import { category, financialAccount, transaction, user as users } from "../databases/default"
+import { category, financialAccount, householdSettings, transaction, user as users } from "../databases/default"
 import { householdCurrency } from "./accounts"
 import { writeBatches } from "./batch"
 import { addDays, todayIso } from "./dates"
@@ -9,6 +9,25 @@ import { looksLikeTransfer, pairTransfers } from "./transfers-core"
 
 /** Far enough back to cover a first sync's year of history. */
 const WINDOW_DAYS = 400
+
+function transferEligible() {
+  return and(
+    eq(transaction.excluded, false),
+    eq(transaction.categoryLocked, false),
+    isNull(transaction.transferId),
+    gte(transaction.date, addDays(todayIso(), -WINDOW_DAYS)),
+  )
+}
+
+/** An empty household still needs its transfer category restored if someone deleted it. */
+export function transferHouseholds() {
+  const householdId = householdSettings.householdId
+  const eligible = db.select({ id: transaction.id }).from(transaction)
+    .where(and(eq(transaction.householdId, householdId), transferEligible()))
+  const transfers = db.select({ id: category.id }).from(category)
+    .where(and(eq(category.householdId, householdId), eq(category.kind, "transfer")))
+  return db.select({ householdId }).from(householdSettings).where(or(exists(eligible), notExists(transfers)))
+}
 
 /** The household's transfer category, created when someone deleted it. */
 export async function transferCategory(householdId: string) {
@@ -32,7 +51,7 @@ export async function transferCategory(householdId: string) {
  * categorized by hand are never touched. Runs after every sync and import; safe to run again.
  */
 export async function detectTransfers(householdId: string, currentDelivery?: SQL) {
-  const since = addDays(todayIso(), -WINDOW_DAYS)
+  const eligible = transferEligible()
   const transfers = await transferCategory(householdId)
   const rows = await db
     .select({
@@ -52,15 +71,7 @@ export async function detectTransfers(householdId: string, currentDelivery?: SQL
     .from(transaction)
     .innerJoin(financialAccount, eq(financialAccount.id, transaction.accountId))
     .innerJoin(users, eq(users.id, financialAccount.ownerId))
-    .where(
-      and(
-        eq(transaction.householdId, householdId),
-        eq(transaction.excluded, false),
-        eq(transaction.categoryLocked, false),
-        isNull(transaction.transferId),
-        gte(transaction.date, since),
-      ),
-    )
+    .where(and(eq(transaction.householdId, householdId), eligible))
   if (!rows.length) return { paired: 0, marked: 0 }
 
   // A hidden row pairs like a private account's: only with its owner's own accounts, so no one else's row turns into
