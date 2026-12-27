@@ -1,14 +1,19 @@
 // What get_finances answers, one function per view. Each reads through the same utils as the REST API and the pages,
 // so an agent sees exactly what its user sees, and returns the text an agent reads plus the same data as structured
 // content.
+import { eq } from "drizzle-orm"
+import { db } from "vite-hub/database"
 import { HTTPError } from "h3"
 import { fromMinor } from "#shared/money"
 import type { Scope } from "#shared/access"
-import { accountDetail, baseCurrency, householdCurrency, listAccounts } from "../utils/accounts"
-import { addDays, isIsoMonth, monthLabel, monthOf, todayIso } from "../utils/dates"
+import { category } from "../databases/default"
+import { accountDetail, householdCurrency, listAccounts, type Converter } from "../utils/accounts"
+import { addDays, isIsoMonth, monthEnd, monthLabel, monthOf, monthStart, todayIso } from "../utils/dates"
 import { forecast } from "../utils/forecast"
 import type { Member } from "../utils/identity"
-import { categorySpending, overview } from "../utils/overview"
+import { converterTo } from "../utils/fx"
+import { monthlyTotals, spendingByMonthCategory } from "../utils/transactions"
+import { overview } from "../utils/overview"
 import { recurringOverview } from "../utils/recurring"
 import { accountLine, money, recurringLine, signed, text } from "./format"
 
@@ -62,8 +67,20 @@ export async function accountsView(who: Member, scope: Scope, archived: boolean)
 export async function spendingView(who: Member, scope: Scope, month: string | undefined) {
   const wanted = month ?? monthOf(todayIso())
   if (!isIsoMonth(wanted)) throw new HTTPError({ status: 400, message: "month must be YYYY-MM." })
-  const { currency, convert } = await baseCurrency(who)
-  const categories = await categorySpending(who, scope, wanted, convert)
+  const [currency, rows, labels] = await Promise.all([
+    householdCurrency(who.householdId),
+    spendingByMonthCategory(who, { scope, from: monthStart(wanted), to: monthEnd(wanted) }),
+    db.select({ categoryId: category.id, name: category.name, icon: category.icon, color: category.color })
+      .from(category).where(eq(category.householdId, who.householdId)),
+  ])
+  const convert: Converter = rows.some((row) => row.currency !== currency) ? await converterTo(currency) : (minor) => minor
+  const totals = monthlyTotals(rows, convert).get(wanted)
+  const known = new Map(labels.map((label) => [label.categoryId, label]))
+  const uncategorized = { categoryId: null, name: "Uncategorized", icon: "i-lucide-circle-help", color: "neutral" }
+  const categories = Array.from(totals ?? [], ([id, amountMinor]) => ({
+    ...((id && known.get(id)) || uncategorized),
+    amountMinor,
+  })).sort((a, b) => b.amountMinor - a.amountMinor)
   const totalMinor = categories.reduce((sum, row) => sum + row.amountMinor, 0)
   const body = categories.length
     ? `${monthLabel(wanted, "long")}: ${money(totalMinor, currency)} spent.\n${categories
