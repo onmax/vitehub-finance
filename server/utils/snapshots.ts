@@ -2,7 +2,7 @@ import { and, desc, eq, gte, sql, type SQL } from "drizzle-orm"
 import { db } from "vite-hub/database"
 import { balanceSnapshot, financialAccount, transaction } from "../databases/default"
 import { currencyDigits } from "#shared/money"
-import { writeBatches } from "./batch"
+import { guardedRows, writeBatches } from "./batch"
 import { addDays, todayIso } from "./dates"
 import { quantityTimeline, valueTimeline, type CoinHistory } from "./holdings-history"
 import { rates } from "./fx"
@@ -26,7 +26,7 @@ export function recordSnapshot(accountId: string, balanceMinor: number, date = t
  * freshly linked bank or an imported CSV then has a chart at once instead of one that starts today. Days that already
  * have a snapshot are left alone.
  */
-export async function backfillSnapshots(accountId: string, days = 400) {
+export async function backfillSnapshots(accountId: string, days = 400, guard?: SQL) {
   const [account] = await db
     .select({ balanceMinor: financialAccount.balanceMinor })
     .from(financialAccount)
@@ -59,14 +59,14 @@ export async function backfillSnapshots(accountId: string, days = 400) {
     day = addDays(day, -1)
     if (!known.has(day)) rows.push({ accountId, date: day, balanceMinor: close })
   }
-  await insertMissing(rows)
+  await insertMissing(rows, guard)
 }
 
 /**
  * A holdings account's past days as the provider valued them (a broker's net asset value), in the account's currency at
  * today's ECB rate, for the days before today without a snapshot. Today's is the live value the sync just wrote.
  */
-export async function backfillDailyValues(accountId: string, currency: string, values: Array<{ date: string; value: number; currency: string }>) {
+export async function backfillDailyValues(accountId: string, currency: string, values: Array<{ date: string; value: number; currency: string }>, guard?: SQL) {
   const past = values.filter((day) => day.date < todayIso())
   if (!past.length) return 0
   // `rates` gives units of each currency per unit of `currency`; an unknown one counts 1:1, as in valueHoldings.
@@ -77,15 +77,20 @@ export async function backfillDailyValues(accountId: string, currency: string, v
     date: day.date,
     balanceMinor: Math.round((day.value / (day.currency === currency ? 1 : (table[day.currency] ?? 1))) * scale),
   }))
-  await insertMissing(rows)
+  await insertMissing(rows, guard)
   return rows.length
 }
 
 // Three parameters a row: 30 rows stay under D1's 100.
-async function insertMissing(rows: Array<{ accountId: string; date: string; balanceMinor: number }>) {
-  const writes = Array.from({ length: Math.ceil(rows.length / 30) }, (_, index) =>
-    db.insert(balanceSnapshot).values(rows.slice(index * 30, (index + 1) * 30)).onConflictDoNothing(),
-  )
+async function insertMissing(rows: Array<{ accountId: string; date: string; balanceMinor: number }>, guard?: SQL) {
+  const keys = ["accountId", "date", "balanceMinor"] as const
+  const writes = Array.from({ length: Math.ceil(rows.length / 30) }, (_, index) => {
+    const chunk = rows.slice(index * 30, (index + 1) * 30)
+    const insert = guard
+      ? db.insert(balanceSnapshot, ...keys).select(guardedRows(balanceSnapshot, keys, chunk, guard))
+      : db.insert(balanceSnapshot).values(chunk)
+    return insert.onConflictDoNothing()
+  })
   await writeBatches(writes)
 }
 
@@ -99,6 +104,7 @@ export async function backfillHoldingSnapshots(
   currency: string,
   holdings: Array<{ symbol: string; quantity: number }>,
   history: CoinHistory,
+  guard?: SQL,
 ) {
   const end = todayIso()
   const timeline = quantityTimeline(holdings, history, end, addDays(end, -365))
@@ -117,6 +123,6 @@ export async function backfillHoldingSnapshots(
   const rows = valueTimeline(missing, price, currencyDigits(currency)).map((day) => ({ accountId, date: day.date, balanceMinor: day.valueMinor }))
   // Without prices (CoinGecko down, nothing cached) write nothing, not just the days worth 0: the next sync tries again.
   if (rows.length < missing.length) return 0
-  await insertMissing(rows)
+  await insertMissing(rows, guard)
   return rows.length
 }

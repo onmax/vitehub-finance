@@ -455,6 +455,79 @@ for (const [sure, count] of [[true, 101], [false, 101], [true, 60], [false, 60]]
   })
 }
 
+const dayAgo = (days) => new Date(Date.now() - days * 86400000).toISOString().slice(0, 10)
+
+async function retryBeforeWrite(matches, takeover) {
+  await dispatchSync("c1", "manual")
+  const [message] = world.messages
+  let retry
+  world.beforeBatch = async (sql) => {
+    if (!matches(sql)) return
+    world.beforeBatch = undefined
+    sqlite.exec("DELETE FROM vitehub_leases")
+    takeover()
+    retry = await deliveryAction(message, 2)
+  }
+  const late = await deliveryAction(message, 1)
+  assert.deepEqual(retry, ["ack"])
+  assert.deepEqual(late, [900])
+}
+
+test("delayed recurring detection cannot restore hidden series or undo the retry's changes", async () => {
+  const account = categoryAccount(0)
+  for (const name of ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet"])
+    for (let i = 0; i < 4; i++) account.transactions.push({
+      description: name, amountMinor: -100, currency: "EUR", date: dayAgo(2 + 30 * i), dedupeKey: `${name}-${i}`,
+    })
+  world.bank = async () => ({ accounts: [account] })
+  await dispatchSync("c1", "manual")
+  await deliver()
+  const scope = "account_id IN (SELECT id FROM financial_account WHERE connection_id = 'c1')"
+  const series = sqlite.prepare(`SELECT key, amount_minor, next_date, status FROM recurring WHERE ${scope} ORDER BY key`)
+  assert.equal(series.all().length, 10)
+  // Queue an update, a removal, a confirmed date advance and seven inserts in the same batch.
+  sqlite.exec(`
+    DELETE FROM recurring WHERE ${scope} AND key > 'out:charlie';
+    UPDATE recurring SET status = 'confirmed', next_date = '2020-01-01' WHERE ${scope} AND key = 'out:charlie';
+    UPDATE "transaction" SET excluded = 1 WHERE ${scope} AND description IN ('bravo', 'charlie')
+  `)
+  await retryBeforeWrite(sql => sql.startsWith('update "recurring"'), () => {
+    sqlite.exec(`UPDATE "transaction" SET excluded = 0, hidden = description > 'charlie', amount_minor = -200,
+      date = date(date, '-1 day') WHERE ${scope}`)
+  })
+  const rows = series.all()
+  assert.deepEqual(rows.map(row => row.key), ["out:alpha", "out:bravo", "out:charlie"])
+  assert.deepEqual(rows.map(row => row.amount_minor), [-200, -200, -200])
+  assert.equal(rows[2].status, "confirmed")
+  assert.equal(rows[2].next_date, rows[0].next_date)
+})
+
+for (const kind of ["bank", "broker", "wallet"]) {
+  test(`delayed ${kind} backfill cannot fill missing days after a retry takes over`, async () => {
+    const account = categoryAccount(0)
+    if (kind === "bank") {
+      account.transactions.push({ date: dayAgo(30), amountMinor: -100, description: "Lunch", currency: "EUR", dedupeKey: "meal" })
+    } else {
+      account.holdings = []
+      if (kind === "broker") account.dailyValues = Array.from({ length: 31 }, (_, i) => ({ date: dayAgo(i + 1), value: 10, currency: "EUR" }))
+      else account.coinHistory = { since: dayAgo(31), changes: [] }
+    }
+    world.bank = async () => ({ accounts: [account] })
+    await retryBeforeWrite(sql => sql.startsWith('insert into "balance_snapshot"'), () => {
+      world.bank = async () => ({ accounts: [] })
+    })
+    const history = sqlite.prepare(`SELECT count(*) n FROM balance_snapshot s JOIN financial_account a ON a.id = s.account_id
+      WHERE a.connection_id = 'c1' AND s.date < ?`)
+    assert.equal(history.get(dayAgo(0)).n, 0)
+    // A fresh initial sync can still fill both chunks.
+    sqlite.exec("UPDATE connection SET last_synced_at = NULL WHERE id = 'c1'")
+    world.bank = async () => ({ accounts: [account] })
+    await dispatchSync("c1", "manual")
+    await deliver(world.messages.at(-1))
+    assert.equal(history.get(dayAgo(0)).n, 31)
+  })
+}
+
 test("a failed snapshot rolls back the balance in the same request", async () => {
   const account = { externalId: "a", name: "Cash", kind: "checking", currency: "EUR", balanceMinor: 100 }
   world.bank = async () => ({ accounts: [account] })
