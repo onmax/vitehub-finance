@@ -345,7 +345,7 @@ test("Needs review uses account or household date order and preserves privacy ac
   }
 })
 
-test("Needs review keeps the same results when visible history grows past the account scan limit", async () => {
+test("Needs review preserves pages and totals past 2048 rows with two and nine visible accounts", async () => {
   sqlite.exec("SAVEPOINT history")
   try {
     insAccount.run("other", "u1", "Other", "household", now)
@@ -362,6 +362,12 @@ test("Needs review keeps the same results when visible history grows past the ac
       SELECT 'old-'||n, 'hh', 'other', 'old-'||n, '2025-01-01', 100, 'EUR', 'Old', 'booked', 0, 0, 1 FROM seq;
       INSERT INTO transaction_review (transaction_id, reviewed_at, revision)
       SELECT id, 1, 'r' FROM "transaction" WHERE id LIKE 'old-%'`)
+    insAccount.run("partner", "u2", "Partner", "private", now)
+    insTx.run("private-new", "partner", "private-new", "2026-07-02", 500, "Private", 0, now)
+    assert.deepEqual(await searchTransactions(u1, filters), before)
+    assert.deepEqual((await walk(u1, filters)).ids, ["second", "first"])
+
+    for (let i = 3; i <= 9; i++) insAccount.run(`bank-${i}`, "u1", "Bank", "household", now)
     assert.deepEqual(await searchTransactions(u1, filters), before)
     assert.deepEqual((await walk(u1, filters)).ids, ["second", "first"])
   } finally {
