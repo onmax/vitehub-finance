@@ -295,6 +295,63 @@ function advanceLeaseClock(seconds) {
   sqlite.prepare("UPDATE vitehub_leases SET expires_at = expires_at - ?").run(seconds * 1000)
 }
 
+for (const [first, next] of [["schedule", "manual"], ["manual", "schedule"]]) {
+  for (const outcome of ["success", "failure"]) {
+    test(`an expired inline ${first} ${outcome} leaves the newer ${next} sync intact`, async () => {
+      const account = { externalId: "a", name: "Cash", kind: "checking", currency: "EUR", balanceMinor: 100 }
+      const started = Promise.withResolvers()
+      const bank = Promise.withResolvers()
+      world.bank = () => {
+        started.resolve()
+        return bank.promise
+      }
+      const late = inlineSync("c1", first)
+      await started.promise
+      advanceLeaseClock(601)
+      world.bank = async () => ({ accounts: [{ ...account, balanceMinor: 200 }] })
+      await inlineSync("c1", next)
+      if (outcome === "failure") bank.reject(new Error("Late failure"))
+      else bank.resolve({ accounts: [account] })
+      const [result] = await Promise.allSettled([late])
+      const { id, balance_minor: balance } = sqlite.prepare("SELECT id, balance_minor FROM financial_account WHERE connection_id = 'c1'").get()
+      const snapshot = sqlite.prepare("SELECT balance_minor FROM balance_snapshot WHERE account_id = ? ORDER BY date DESC").get(id).balance_minor
+      const status = sqlite.prepare("SELECT status FROM connection").get().status
+      assert.deepEqual({ balance, snapshot, status, result: result.status, history: runs().map(run => run.status) },
+        { balance: 200, snapshot: 200, status: "active", result: "fulfilled", history: ["succeeded"] })
+    })
+  }
+}
+
+test("an inline takeover stops a balance write already on its way to SQLite", async () => {
+  const account = { externalId: "a", name: "Cash", kind: "checking", currency: "EUR", balanceMinor: 100 }
+  world.bank = async () => ({ accounts: [account] })
+  await inlineSync("c1", "manual")
+  world.beforeBatch = async (sql) => {
+    if (!sql.startsWith('update "financial_account"')) return
+    world.beforeBatch = undefined
+    advanceLeaseClock(601)
+    world.bank = async () => ({ accounts: [{ ...account, balanceMinor: 200 }] })
+    await inlineSync("c1", "manual")
+  }
+  await inlineSync("c1", "schedule")
+  const balance = sqlite.prepare("SELECT balance_minor FROM financial_account WHERE connection_id = 'c1'").get().balance_minor
+  assert.deepEqual({ balance, history: runs().map(run => run.status) }, { balance: 200, history: ["succeeded", "succeeded"] })
+})
+
+test("a slow inline sync can finish without a successor and leaves queued requests alone", async (t) => {
+  const lookup = t.mock.method(world.leases, "get")
+  await dispatchSync("c1", "manual")
+  const [waiting] = runs()
+  world.bank = async () => {
+    advanceLeaseClock(601)
+    return { accounts: [] }
+  }
+  await inlineSync("c1", "schedule")
+  assert.equal(lookup.mock.callCount(), 0)
+  assert.deepEqual(runs().map(run => run.status), ["running", "succeeded"])
+  assert.deepEqual(runs()[0], waiting)
+})
+
 test("a slow Queue consumer still owns its sync just before the 15 minute limit", async () => {
   const started = Promise.withResolvers()
   const bank = Promise.withResolvers()

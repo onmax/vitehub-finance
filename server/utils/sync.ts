@@ -1,5 +1,6 @@
-import { and, eq, exists, inArray, min, notExists, sql, type SQL } from "drizzle-orm"
+import { and, eq, exists, inArray, like, min, notExists, sql, type SQL } from "drizzle-orm"
 import { createLogger, type RequestLogger } from "evlog"
+import type { Lease } from "vite-hub/runtime"
 import { db, useLeases } from "vite-hub/database"
 import { balanceSnapshot, connection, financialAccount, householdSettings, rule, syncRun, transaction, transactionActivity } from "../databases/default"
 import { dedupeKeys, isDate, ruleActions, type Rule } from "../providers/dedupe"
@@ -357,7 +358,7 @@ export async function syncConnection(connectionId: string, trigger: SyncTrigger,
       }
       return { added: 0, error: null }
     }
-    return await runSync(connectionId, trigger, log, queuedRunId, queuedRunId ? lease?.id : undefined)
+    return await runSync(connectionId, trigger, log, queuedRunId, lease)
   } catch (error) {
     log.set({ sync: { retry: true } })
     throw error
@@ -409,7 +410,7 @@ async function resumeRun(id: string) {
 }
 
 /** Starts the run the dispatch saved, or a new one for inline syncs and retries. */
-async function startRun(connectionId: string, trigger: SyncTrigger, queuedId: string | undefined) {
+async function startRun(connectionId: string, trigger: SyncTrigger, queuedId: string | undefined, inlineLease?: Lease) {
   let retryId: string | undefined
   if (queuedId) {
     const resumed = await resumeRun(queuedId)
@@ -422,13 +423,28 @@ async function startRun(connectionId: string, trigger: SyncTrigger, queuedId: st
       retryId = attempt.id
     }
   }
+  if (inlineLease) {
+    // Replace only the previous inline holder. Queued requests and links have independent runs.
+    // Check the deadline in SQLite in case even starting this batch outlived the lease.
+    const id = `inline:${crypto.randomUUID()}`
+    const startedAt = new Date()
+    const keys = ["id", "connectionId", "trigger", "status", "startedAt"] as const
+    const values = { id, connectionId, trigger, status: "running" as const, startedAt }
+    const valid = sql`(julianday('now') - 2440587.5) * 86400000 < ${inlineLease.expiresAt.getTime()}`
+    const insert = db.insert(syncRun, ...keys).select(guardedRows(syncRun, keys, [values], valid)).returning({ id: syncRun.id })
+    const [, inserted] = await db.batch([
+      db.delete(syncRun).where(and(eq(syncRun.connectionId, connectionId), like(syncRun.id, "inline:%"), eq(syncRun.status, "running"), valid)),
+      insert,
+    ])
+    return inserted.length ? { id, startedAt } : null
+  }
   const id = retryId ?? crypto.randomUUID()
   const startedAt = new Date()
   await db.insert(syncRun).values({ id, connectionId, trigger, status: "running", startedAt })
   return { id, startedAt }
 }
 
-async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestLogger, queuedRunId?: string, leaseId?: string) {
+async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestLogger, queuedRunId?: string, lease?: Lease) {
   const [row] = await db.select().from(connection).where(eq(connection.id, connectionId)).limit(1)
   // Deleted meanwhile, still waiting for its bank, or removed: nothing to do.
   if (!row || row.provider === "manual" || row.status === "pending" || row.status === "revoked") {
@@ -438,7 +454,9 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
   }
   log.set({ householdId: row.householdId, sync: { provider: row.provider, initial: trigger === "link" || !row.lastSyncedAt } })
 
-  const run = await startRun(connectionId, trigger, queuedRunId)
+  const inlineLease = queuedRunId ? undefined : lease
+  const leaseId = queuedRunId ? lease?.id : undefined
+  const run = await startRun(connectionId, trigger, queuedRunId, inlineLease)
   if (!run) {
     log.set({ sync: { skipped: "duplicate" } })
     return { added: 0, error: null }
@@ -456,14 +474,15 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
     // Keep the entire guard to six binds so a 90-row category update fits D1's limit.
     sql`${connection.status} in ('active', 'error', 'expired')`,
   )
-  const link = db.select({ id: connection.id }).from(connection).where(and(eq(connection.id, connectionId), sameLink))
+  const linkedConnection = and(eq(connection.id, connectionId), sameLink)
+  const link = db.select({ id: connection.id }).from(connection).where(linkedConnection)
   const current = and(ownsRun, exists(link))!
   async function discardObsoleteDelivery() {
-    const [linked] = await link
+    const [linked] = await db.select({ id: connection.id }).from(connection).where(and(linkedConnection, inlineLease ? ownsRun : undefined))
     if (linked) return false
     // A redelivery may already be using the replacement credentials and the same run id.
     await db.delete(syncRun).where(running)
-    log.set({ sync: { skipped: "connectionChanged" } })
+    log.set({ sync: { skipped: inlineLease ? "obsolete" : "connectionChanged" } })
     return true
   }
   async function finish(connectionChanges: Partial<typeof connection.$inferInsert>, outcome: Partial<typeof syncRun.$inferInsert>) {
