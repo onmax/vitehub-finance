@@ -356,6 +356,10 @@ test("Needs review uses account or household date order and preserves privacy ac
     const plan = sqlite.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...bound).map(row => row.detail).join("\n")
     assert.match(plan, /transaction_account_date_idx/)
     assert.match(plan, /transaction_household_date_idx/)
+    const sums = queries.find(({ sql }) => sql.includes('group by "transaction"."currency"'))
+    const sumPlan = sqlite.prepare(`EXPLAIN QUERY PLAN ${sums.sql}`).all(...sums.bound).map(row => row.detail).join("\n")
+    assert.match(sumPlan, /SEARCH transaction_review .*LEFT-JOIN/)
+    assert.doesNotMatch(sumPlan, /CORRELATED SCALAR SUBQUERY/)
     assert.equal(queries.filter(({ sql }) => sql.includes('order by "transaction"."date"')).length, 1)
     assert.deepEqual((await walk(u2, filters)).ids, ["f", "b", "a"])
     assert.deepEqual((await walk(u2, filters, { totals: false })).ids, ["f", "b", "a"])
@@ -366,6 +370,7 @@ test("Needs review uses account or household date order and preserves privacy ac
     assert.deepEqual((await walk(u1, filters)).ids, ["e", "b", "a"])
     sqlite.exec("UPDATE transaction_review SET reviewed_at = 1 WHERE transaction_id = 'b'")
     assert.deepEqual((await walk(u1, filters)).ids, ["e", "a"])
+    assert.deepEqual((await searchTransactions(u1, filters)).totals, { count: 2, inMinor: 200, outMinor: 0, excluded: 0 })
   } finally {
     sqlite.exec("ROLLBACK TO inbox; RELEASE inbox")
   }
