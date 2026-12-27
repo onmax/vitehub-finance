@@ -202,7 +202,13 @@ export async function searchTransactions(
     // household order. Check account visibility before probing any transaction rows.
     const outsideScope = db.select({ id: financialAccount.id }).from(financialAccount)
       .where(and(eq(financialAccount.householdId, who.householdId), not(visibleAccounts(who, scope))))
-    const useHousehold = textSearch ? or(notExists(outsideScope), exists(large)) : exists(large)
+    // When some accounts are out of scope, merging a few review pages avoids
+    // scanning a partner's private history. Bound the number of pages to merge.
+    const many = db.select({ id: financialAccount.id }).from(financialAccount)
+      .where(visibleAccounts(who, scope)).limit(1).offset(8)
+    const useHousehold = textSearch
+      ? or(notExists(outsideScope), exists(large))
+      : and(exists(large), or(notExists(outsideScope), exists(many)))
     // Keep a single account on its date index even with a long history.
     const household = db.select({ id: financialAccount.householdId }).from(financialAccount)
       .where(and(visibleAccounts(who, scope), useHousehold)).limit(1).offset(1)
