@@ -14,6 +14,7 @@ function localized<T>(create: (language: string) => T) {
   }
 }
 
+const relativeTime = localized(language => new Intl.RelativeTimeFormat(language, { numeric: "auto", style: "long" }))
 const numbers = localized(language => new Intl.NumberFormat(language))
 const quantities = localized(language => new Intl.NumberFormat(language, { maximumSignificantDigits: 8 }))
 const percentages = localized(() => new Map<string, Intl.NumberFormat>())
@@ -128,11 +129,11 @@ export function timeAgo(value: string | Date | null | undefined) {
   const seconds = Math.round((date.getTime() - Date.now()) / 1000)
   const abs = Math.abs(seconds)
   if (abs < 45) return translate('justNow')
-  const format = new Intl.RelativeTimeFormat(locale(), { numeric: "auto", style: "long" })
+  if (abs >= 7 * 86_400) return formatDate(date)
+  const format = relativeTime()
   if (abs < 3600) return format.format(Math.round(seconds / 60), "minute")
   if (abs < 86_400) return format.format(Math.round(seconds / 3600), "hour")
-  if (abs < 7 * 86_400) return format.format(Math.round(seconds / 86_400), "day")
-  return formatDate(date)
+  return format.format(Math.round(seconds / 86_400), "day")
 }
 
 /** "12 Oct, 14:05" for a timestamp. */

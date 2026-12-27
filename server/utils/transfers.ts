@@ -1,4 +1,4 @@
-import { and, eq, gte, inArray, isNull } from "drizzle-orm"
+import { and, eq, gte, inArray, isNull, type SQL } from "drizzle-orm"
 import { db } from "vite-hub/database"
 import { category, financialAccount, transaction, user as users } from "../databases/default"
 import { householdCurrency } from "./accounts"
@@ -31,7 +31,7 @@ export async function transferCategory(householdId: string) {
  * such a move (a currency exchange, a top-up, a broker deposit) get the transfer category on their own. Rows someone
  * categorized by hand are never touched. Runs after every sync and import; safe to run again.
  */
-export async function detectTransfers(householdId: string) {
+export async function detectTransfers(householdId: string, currentDelivery?: SQL) {
   const since = addDays(todayIso(), -WINDOW_DAYS)
   const transfers = await transferCategory(householdId)
   const rows = await db
@@ -75,7 +75,7 @@ export async function detectTransfers(householdId: string) {
     db
       .update(transaction)
       .set({ transferId: crypto.randomUUID(), categoryId: transfers, categorySource: "rule" })
-      .where(inArray(transaction.id, [pair.out.id, pair.in.id])),
+      .where(and(inArray(transaction.id, [pair.out.id, pair.in.id]), currentDelivery)),
   )
   const paired = new Set(pairs.flatMap((pair) => [pair.out.id, pair.in.id]))
   const marked = candidates.filter((row) => !paired.has(row.id) && row.categoryId !== transfers && looksLikeTransfer(row))
@@ -84,7 +84,7 @@ export async function detectTransfers(householdId: string) {
       db
         .update(transaction)
         .set({ categoryId: transfers, categorySource: "rule" })
-        .where(inArray(transaction.id, marked.slice(index, index + 90).map((row) => row.id))),
+        .where(and(inArray(transaction.id, marked.slice(index, index + 90).map((row) => row.id)), currentDelivery)),
     )
   await writeBatches(writes)
   return { paired: pairs.length, marked: marked.length }
