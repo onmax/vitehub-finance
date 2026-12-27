@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { registerHooks } from "node:module"
 import test from "node:test"
-import { addDay, applyScenario, NO_SCENARIO } from "../shared/forecast.ts"
+import { addDay, applyScenario, NO_SCENARIO, scenarioSafety } from "../shared/forecast.ts"
 
 test("a monthly expense returns to the 31st after February and stops on its end date", () => {
   const today = "2028-01-31"
@@ -59,4 +59,32 @@ test("forecast history combines splits before taking the last transaction per da
     [3, 0, -200], [1, 0, -100], [0, 0, -100],
   ])
   assert.equal(result.days[0].balanceMinor, 2600)
+})
+
+test("reserve and goal edits reuse the same plan and stress cash without counting card debt", () => {
+  const today = "2028-01-01"
+  const days = [0, 1].map(index => ({
+    date: addDay(today, index), balanceMinor: 600, lowMinor: 600 - index * 100, highMinor: 600 + index * 100,
+  }))
+  const forecast = {
+    today, days, startMinor: 600, variableMonthlyMinor: 0, movedMonthlyMinor: 0,
+    accounts: [{ id: "bank", kind: "checking", balanceMinor: 1000 }, { id: "card", kind: "credit", balanceMinor: -400 }],
+    accountDays: {
+      bank: days.map(day => ({ ...day, balanceMinor: 1000 })),
+      card: days.map(day => ({ ...day, balanceMinor: -400 })),
+    },
+    series: [], payments: [],
+  }
+  const plan = applyScenario(forecast, { ...NO_SCENARIO, oneOff: { date: today, amountMinor: 100 } })
+  const goals = [{ accountId: "bank", allocatedMinor: 100 }]
+  const safe = scenarioSafety(plan, { minimumReserveMinor: 700 }, goals)
+  assert.equal(safe.cashRiskDate, null)
+  assert.equal(safe.safety.availableMinor, 100)
+  const risk = scenarioSafety(plan, { minimumReserveMinor: 701 }, goals)
+  assert.equal(risk.cashRiskDate, "2028-01-02")
+  assert.equal(risk.accountSafety.length, 1)
+  const unprotected = scenarioSafety(plan, { minimumReserveMinor: 701, protectGoals: false }, goals)
+  assert.equal(unprotected.cashRiskDate, null)
+  assert.equal(unprotected.safety.availableMinor, 199)
+  assert.equal(plan.days.at(-1).balanceMinor, 500)
 })
