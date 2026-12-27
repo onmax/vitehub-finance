@@ -31,15 +31,19 @@ const range = ref(90)
 const estimated = ref<Array<{ date: string; balanceMinor: number }> | null>(null)
 watch(
   () => account.value && account.value.history.length < 2 && account.value.id,
-  async (accountId) => {
+  async (accountId, _old, onCleanup) => {
     estimated.value = null
     if (!accountId || !account.value || account.value.paymentBalance) return
+    const controller = new AbortController()
+    onCleanup(() => controller.abort())
     const balance = account.value.balanceMinor
     const page = await $fetch<TransactionPage>("/api/transactions", {
+      signal: controller.signal,
       query: { account: accountId, limit: 200, from: addDays(today(), -180), totals: 0 },
     }).catch(() => null)
-    const items = (page?.items ?? []).filter((item) => !item.excluded && item.status === "booked")
-    if (items.length < 2 || typeof page !== "object") return
+    if (controller.signal.aborted || !page?.items) return
+    const items = page.items.filter((item) => !item.excluded && item.status === "booked")
+    if (items.length < 2) return
     const byDay = new Map<string, number>()
     for (const item of items) byDay.set(item.date, (byDay.get(item.date) ?? 0) + item.amountMinor)
     const first = items.reduce((min, item) => (item.date < min ? item.date : min), today())
