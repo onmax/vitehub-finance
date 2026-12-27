@@ -37,6 +37,7 @@ const track = async (fn) => {
   }
 }
 
+let dropReviewRead = false
 const reads = []
 function statement(sqlStr, bound = []) {
   if (!bound.length) reads.push(sqlStr)
@@ -44,6 +45,10 @@ function statement(sqlStr, bound = []) {
   return {
     bind: (...params) => statement(sqlStr, params),
     raw: () => track(() => {
+      if (dropReviewRead && sqlStr.includes('join "transaction_review"')) {
+        dropReviewRead = false
+        throw new Error("disconnected")
+      }
       const s = sqlite.prepare(sqlStr)
       s.setReturnArrays(true)
       const rows = s.all(...bound)
@@ -68,7 +73,7 @@ globalThis.__READ_CONCURRENCY_MOCK__ = {
   rates: async (base) => {
     fxReads.push(base)
     if (offline) throw new Error("offline")
-    return { at: Date.now(), rates: { EUR: 1, USD: 2, [base]: 1 } }
+    return { at: Date.now(), rates: { EUR: base === "SEK" ? 0.1 : 1, USD: 2, [base]: 1 } }
   },
   db: drizzle({ prepare: statement, batch: (writes) => Promise.all(writes.map(write => write.run())) }),
   kv: {
@@ -113,7 +118,10 @@ const { moneyFlow } = await import("../server/utils/flow.ts")
 const { listBudgets } = await import("../server/utils/budgets.ts")
 const { listAlerts } = await import("../server/utils/alerts.ts")
 const { overview } = await import("../server/utils/overview.ts")
+const { recurringOverview } = await import("../server/utils/recurring.ts")
 const { forecast } = await import("../server/utils/forecast.ts")
+const { setupStatus } = await import("../server/utils/setup.ts")
+const { spendingView } = await import("../server/mcp/views.ts")
 aliases.deregister()
 
 const now = Date.now()
@@ -141,8 +149,8 @@ test("overview only needs rates for visible amounts, including foreign transacti
     sqlite.exec("ROLLBACK TO dashboard; RELEASE dashboard")
   })
   sqlite.exec(`
-    UPDATE household_settings SET currency = 'SEK';
-    UPDATE financial_account SET currency = 'SEK';
+    UPDATE household_settings SET currency = 'PLN';
+    UPDATE financial_account SET currency = 'PLN';
     UPDATE "transaction" SET date = date('now'), currency = 'USD', hidden = 1;
   `)
   const partner = { ...who, userId: "u2" }
@@ -150,7 +158,7 @@ test("overview only needs rates for visible amounts, including foreign transacti
   assert.equal(visible.month.outMinor, 0)
   assert.deepEqual(visible.recent, [])
   assert.equal(visible.netWorthMinor, 250000)
-  assert.ok(!fxReads.includes("SEK"))
+  assert.ok(!fxReads.includes("PLN"))
   sqlite.exec("UPDATE financial_account SET archived = 1")
   offline = true
   assert.equal((await overview(who, "household")).month.outMinor, 4500)
@@ -159,7 +167,7 @@ test("overview only needs rates for visible amounts, including foreign transacti
   assert.equal(result.accountCount, 0)
   assert.equal(result.month.outMinor, 2250)
   assert.equal(result.spending[0].amountMinor, 2250)
-  assert.equal(fxReads.filter(base => base === "SEK").length, 2)
+  assert.equal(fxReads.filter(base => base === "PLN").length, 2)
   sqlite.exec(`UPDATE "transaction" SET date = date('now','start of month','-1 month')`)
   assert.equal((await overview(who, "household")).month.previousOutMinor, 2250)
 })
@@ -182,6 +190,82 @@ test("overview converts upcoming bills independently of balances and converts hi
   const result = await overview(who, "me")
   assert.equal(result.netWorthMinor, 125000)
   assert.deepEqual(result.netWorthSeries.map(day => day.valueMinor), [100000, 125000])
+})
+
+test("setup counts reviews in one pass over visible accounts", async (t) => {
+  sqlite.exec("SAVEPOINT inbox")
+  t.after(() => sqlite.exec("ROLLBACK TO inbox; RELEASE inbox"))
+  sqlite.exec(`
+    INSERT INTO user (id, name, email, email_verified, created_at, updated_at) VALUES ('partner', 'Bea', 'bea@example.org', 1, 1, 1);
+    INSERT INTO financial_account (id, household_id, owner_id, name, kind, currency, balance_minor, visibility, created_at)
+      VALUES ('shared', 'hh', 'partner', 'Shared', 'checking', 'EUR', 0, 'household', 1),
+             ('private', 'hh', 'partner', 'Private', 'checking', 'EUR', 0, 'private', 1);
+    WITH items(id, account) AS (VALUES ('mine', 'acc-1'), ('excluded', 'acc-1'), ('done', 'acc-1'),
+      ('open', 'shared'), ('theirs', 'shared'), ('hidden', 'shared'), ('secret', 'private'))
+    INSERT INTO "transaction" (id, household_id, account_id, dedupe_key, date, amount_minor, currency, description, status, excluded, hidden, created_at)
+      SELECT id, 'hh', account, id, '2026-01-01', 1, 'EUR', id, 'booked', id = 'excluded', id IN ('mine', 'hidden'), 1
+      FROM items;
+    INSERT INTO transaction_review (transaction_id, assigned_to, reviewed_at, revision)
+      SELECT id, CASE WHEN id = 'theirs' THEN 'partner' ELSE 'u1' END, CASE WHEN id = 'done' THEN 1 END, 'r'
+      FROM "transaction" WHERE id != 'tx-1';
+  `)
+  async function counts(scope) {
+    reads.length = 0
+    const { transactionCount, needsReview, assignedToMe } = await setupStatus(who, scope)
+    const queries = reads.filter(query => query.includes('from "transaction"'))
+    assert.equal(queries.length, 1)
+    const plan = sqlite.prepare("EXPLAIN QUERY PLAN " + queries[0]).all()
+    assert.ok(plan.some(row => row.detail.includes("transaction_account_date_idx")))
+    return [transactionCount, needsReview, assignedToMe]
+  }
+  assert.deepEqual(await counts("me"), [4, 2, 1])
+  assert.deepEqual(await counts("household"), [6, 4, 2])
+  dropReviewRead = true
+  await assert.rejects(setupStatus(who, "me"), error => error.cause?.message === "disconnected")
+  assert.deepEqual(await counts("me"), [4, 2, 1])
+})
+
+test("recurring and forecast only need rates for visible conversions, including the EUR subscription threshold", async (t) => {
+  sqlite.exec("SAVEPOINT fx")
+  t.after(() => sqlite.exec("ROLLBACK TO fx; RELEASE fx"))
+  sqlite.exec(`
+    UPDATE household_settings SET currency = 'SEK';
+    UPDATE financial_account SET currency = 'SEK';
+    UPDATE "transaction" SET currency = 'USD', hidden = 1, date = date('now');
+    UPDATE category SET name = 'Subscriptions';
+    UPDATE budget_version SET effective_month = strftime('%Y-%m','now');
+    INSERT INTO recurring (id, household_id, account_id, key, name, amount_minor, currency, cadence, last_date, next_date, occurrences)
+      VALUES ('bill', 'hh', 'acc-1', 'out:bill', 'Bill', -5000, 'SEK', 'monthly', date('now','-30 days'), date('now','+1 day'), 4);
+  `)
+  const other = { ...who, userId: "u2" }
+  assert.deepEqual((await recurringOverview(other, "me")).items, [])
+  assert.equal((await recurringOverview(other, "household")).totals.monthlyOutMinor, 5000)
+  const ahead = await forecast(other, "household", 2)
+  assert.equal(ahead.planning.fxAt, null)
+  assert.equal(ahead.planning.budgetMonthlyMinor, 30000)
+  assert.ok(!fxReads.includes("SEK"))
+
+  sqlite.exec("UPDATE recurring SET category_id = 'cat-food'")
+  assert.deepEqual((await recurringOverview(other, "household")).insights, [])
+  assert.ok(fxReads.includes("SEK"))
+  sqlite.exec("UPDATE recurring SET amount_minor = -30000")
+  assert.equal((await recurringOverview(other, "household")).insights[0].kind, "large_subscription")
+})
+
+test("foreign series on a domestic account convert in forecasts and recurring totals", async (t) => {
+  sqlite.exec("SAVEPOINT series")
+  t.after(() => sqlite.exec("ROLLBACK TO series; RELEASE series"))
+  sqlite.exec(`
+    UPDATE household_settings SET currency = 'DKK';
+    UPDATE financial_account SET currency = 'DKK';
+    UPDATE "transaction" SET currency = 'DKK';
+    INSERT INTO recurring (id, household_id, account_id, key, name, amount_minor, currency, cadence, last_date, next_date, occurrences)
+      VALUES ('bill', 'hh', 'acc-1', 'out:bill', 'Bill', -5000, 'USD', 'monthly', date('now','-30 days'), date('now','+1 day'), 4);
+  `)
+  const ahead = await forecast(who, "household", 2)
+  assert.ok(ahead.planning.fxAt)
+  assert.equal(ahead.series[0].amountMinor, -2500)
+  assert.equal((await recurringOverview(who, "household")).totals.yearlyOutMinor, 30000)
 })
 
 test("startup reads recurring payments once and matches the full forecast and carried budget without FX", async (t) => {
@@ -273,6 +357,46 @@ test("transfer pairing uses candidate currencies even when both accounts use ano
   add.run("cad", "other", "cad", 100, "CAD", now)
   assert.deepEqual(await detectTransfers("hh"), { paired: 1, marked: 0 })
   assert.equal(fxReads.filter(base => base === "CAD").length, 1)
+})
+
+test("MCP spending only looks up rates for visible outflows in another currency", async (t) => {
+  sqlite.exec("SAVEPOINT spending")
+  t.after(() => {
+    offline = false
+    sqlite.exec("ROLLBACK TO spending; RELEASE spending")
+  })
+  sqlite.exec(`
+    UPDATE household_settings SET currency = 'NOK';
+    UPDATE "transaction" SET currency = 'NOK';
+    INSERT INTO user (id, name, email, email_verified, created_at, updated_at) VALUES ('partner', 'Bea', 'bea@example.org', 1, 1, 1);
+    INSERT INTO financial_account (id, household_id, owner_id, name, kind, currency, balance_minor, visibility, created_at)
+      VALUES ('shared', 'hh', 'partner', 'Shared', 'checking', 'NOK', 0, 'household', 1),
+             ('private', 'hh', 'partner', 'Private', 'checking', 'USD', 0, 'private', 1);
+    WITH items(id, account) AS (VALUES ('hidden', 'shared'), ('secret', 'private'), ('excluded', 'acc-1'))
+    INSERT INTO "transaction" (id, household_id, account_id, dedupe_key, date, amount_minor, currency, description, status, excluded, hidden, created_at)
+      SELECT id, 'hh', account, id, '2026-02-01', -600, 'USD', id, 'booked', id = 'excluded', id = 'hidden', 1 FROM items;
+  `)
+  const agent = { ...who, via: "agent" }
+  const spending = async (scope, month = "2026-02") => (await spendingView(agent, scope, month)).structuredContent
+  assert.equal((await spending("household", "2026-03")).totalMinor, 0)
+  reads.length = 0
+  assert.equal((await spending("household")).totalMinor, 4500)
+  const queries = reads.filter(query => query.includes('from "transaction"'))
+  assert.equal(queries.length, 1)
+  assert.doesNotMatch(queries[0], /group by .*substr/i)
+  sqlite.exec(`UPDATE "transaction" SET hidden = 0 WHERE id = 'hidden'`)
+  assert.equal((await spending("me")).totalMinor, 4500)
+  assert.ok(!fxReads.includes("NOK"))
+  offline = true
+  assert.equal((await spending("household")).totalMinor, 5100)
+  offline = false
+  const result = await spending("household")
+  assert.equal(result.totalMinor, 4800)
+  assert.deepEqual(result.categories, [
+    { categoryId: "cat-food", name: "Food", icon: "i-lucide-utensils", color: "primary", amountMinor: 4500 },
+    { categoryId: null, name: "Uncategorized", icon: "i-lucide-circle-help", color: "neutral", amountMinor: 300 },
+  ])
+  assert.equal(fxReads.filter(base => base === "NOK").length, 2)
 })
 
 test("bankLogos fetches distinct country caches concurrently", async () => {

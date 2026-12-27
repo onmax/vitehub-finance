@@ -1,3 +1,5 @@
+import { getColumns, sql, type InferInsertModel, type SQL } from "drizzle-orm"
+import type { SQLiteTable } from "drizzle-orm/sqlite-core"
 import type { BatchItem } from "drizzle-orm/batch"
 import { db } from "vite-hub/database"
 
@@ -9,4 +11,11 @@ export async function writeBatches(writes: Array<BatchItem<"sqlite">>) {
     const [first, ...rest] = writes.slice(index, index + BATCH_STATEMENTS)
     await db.batch([first!, ...rest])
   }
+}
+
+/** INSERT … SELECT for a queued write. Keep Drizzle's JSON and timestamp encoders and let omitted columns use their defaults. */
+export function guardedRows<T extends SQLiteTable>(table: T, keys: readonly (keyof InferInsertModel<T> & string)[], rows: InferInsertModel<T>[], guard: SQL) {
+  const columns = getColumns(table)
+  const values = rows.map((row) => sql`${keys.map(key => sql.param(row[key] ?? null, columns[key]))}`)
+  return sql`select * from (values ${sql.join(values, sql`, `)}) where ${guard}`
 }

@@ -24,6 +24,8 @@ const movementSchema = v.pipe(v.object({
   balance_type: v.optional(v.string()),
 }), v.check((row) => Number.isSafeInteger(row.amount - row.fee) && row.net === row.amount - row.fee))
 const pageSchema = v.object({ data: v.array(movementSchema), has_more: v.boolean() })
+const MIN_PAGE_MATCHES = 20
+const revisitPage = v.object({ data: v.array(v.looseObject({ id: transactionId })), has_more: v.boolean() })
 const accountSchema = v.object({ id: v.pipe(v.string(), v.regex(/^acct_[a-zA-Z0-9]+$/)) })
 
 export interface StripeOptions {
@@ -127,7 +129,7 @@ export function stripe(credentials: { key: string }, options: StripeOptions = {}
       parse(pageSchema, await get("balance_transactions", { limit: "1" }))
       return { accountId: account.id }
     },
-    async read(input: { since: string | null; pendingIds?: string[] }): Promise<PaymentRead> {
+    async read(input: { since: string | null; pendingIds?: (string | { id: string; date: string })[] }): Promise<PaymentRead> {
       // Freeze the created-time window so new payments don't move pagination while history is read.
       const params: Record<string, string> = { limit: "100", "created[lte]": String(Math.floor(Date.now() / 1000)) }
       if (input.since) params["created[gte]"] = String(Math.floor(Date.parse(`${input.since}T00:00:00Z`) / 1000))
@@ -144,11 +146,44 @@ export function stripe(credentials: { key: string }, options: StripeOptions = {}
         cursor = next
       }
       // Settlement updates an old row without changing its created timestamp.
-      for (const id of new Set(input.pendingIds ?? [])) {
-        if (movements.has(id)) continue
-        parse(transactionId, id)
-        const row = parse(movementSchema, await get(`balance_transactions/${id}`))
-        if (!row.balance_type || row.balance_type === "payments") movements.set(row.id, movement(row))
+      const pending = new Map<string, PaymentMovement | undefined>()
+      const days = new Map<string, Set<string>>()
+      for (const entry of input.pendingIds ?? []) {
+        const id = typeof entry === "string" ? entry : entry.id
+        if (movements.has(id) || pending.has(id)) continue
+        pending.set(parse(transactionId, id), undefined)
+        if (typeof entry === "string" || !input.since || entry.date >= input.since) continue
+        const ids = days.get(entry.date) ?? new Set<string>()
+        ids.add(id)
+        days.set(entry.date, ids)
+      }
+
+      // Probe busy days only. Stop scanning as soon as a page finds fewer than 20 pending IDs.
+      for (const [date, ids] of days) {
+        const start = Date.parse(`${date}T00:00:00Z`) / 1000
+        if (!Number.isFinite(start)) continue
+        let after: string | undefined
+        while (ids.size >= MIN_PAGE_MATCHES) {
+          const page = parse(revisitPage, await get("balance_transactions", {
+            limit: "100", "created[gte]": String(start), "created[lt]": String(start + 86400),
+            ...(after ? { starting_after: after } : {}),
+          }))
+          const before = ids.size
+          for (const item of page.data) {
+            if (!ids.delete(item.id)) continue
+            const row = parse(movementSchema, item)
+            if (!row.balance_type || row.balance_type === "payments") pending.set(row.id, movement(row))
+          }
+          if (!page.has_more || before - ids.size < MIN_PAGE_MATCHES) break
+          after = page.data.at(-1)?.id
+        }
+      }
+      for (const [id, found] of pending) {
+        if (found) movements.set(id, found)
+        else {
+          const row = parse(movementSchema, await get(`balance_transactions/${id}`))
+          if (!row.balance_type || row.balance_type === "payments") movements.set(row.id, movement(row))
+        }
       }
       return { balances: await balances(), movements: [...movements.values()] }
     },

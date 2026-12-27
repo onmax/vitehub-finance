@@ -223,7 +223,19 @@ export function applyScenario(forecast: Forecast & Partial<Pick<PlanningForecast
     const lowest = points.reduce((low, point) => point.balanceMinor < low.balanceMinor ? point : low, points[0]!)
     return { ...account, endMinor: points.at(-1)!.balanceMinor, lowest, weekly: points.filter((_, index) => index % 7 === 0 || index === points.length - 1) }
   })
-  const protectedGoals = scenario.protectGoals === false ? [] : forecast.planning?.protectedGoals ?? []
+  const months = summarizeMonths({ today: forecast.today, startMinor: forecast.startMinor, days, payments: payments.filter(payment => payment.seriesId !== 'plan:purchase'), series, variableMonthlyMinor, movedMonthlyMinor: forecast.movedMonthlyMinor, oneOffs })
+  payments.sort((a, b) => a.date.localeCompare(b.date) || a.seriesId.localeCompare(b.seriesId))
+  return { days, months, payments, series, accounts, accountDays: shiftedAccounts, payingAccount, unavailableAccounts: unavailableAccounts.size, variableMonthlyMinor, lowest: lowestOf(days), riskDate: riskDateOf(days) }
+}
+
+/** Reserves and protected goals change how much cash is safe to spend, never the projected balances. */
+export function scenarioSafety(
+  projection: ReturnType<typeof applyScenario>,
+  scenario: Pick<ForecastScenario, 'minimumReserveMinor' | 'protectGoals'>,
+  goals: PlanningForecast['planning']['protectedGoals'],
+) {
+  const { accounts, days, accountDays: shiftedAccounts, payingAccount } = projection
+  const protectedGoals = scenario.protectGoals === false ? [] : goals
   const accountSafety = accounts.filter(account => account.kind !== 'credit').map(account => {
     const allocatedMinor = protectedGoals.filter(goal => goal.accountId === account.id).reduce((sum, goal) => sum + goal.allocatedMinor, 0)
     const reserveMinor = (account.id === payingAccount ? scenario.minimumReserveMinor ?? 0 : 0) + allocatedMinor
@@ -238,7 +250,5 @@ export function applyScenario(forecast: Forecast & Partial<Pick<PlanningForecast
     const modelSpreadMinor = day.balanceMinor - day.lowMinor
     return cashMinor - modelSpreadMinor < reservedCashMinor
   })?.date ?? null : null
-  const months = summarizeMonths({ today: forecast.today, startMinor: forecast.startMinor, days, payments: payments.filter(payment => payment.seriesId !== 'plan:purchase'), series, variableMonthlyMinor, movedMonthlyMinor: forecast.movedMonthlyMinor, oneOffs })
-  payments.sort((a, b) => a.date.localeCompare(b.date) || a.seriesId.localeCompare(b.seriesId))
-  return { days, months, payments, series, accounts, accountDays: shiftedAccounts, accountSafety, safety, cashRiskDate, unavailableAccounts: unavailableAccounts.size, variableMonthlyMinor, lowest: lowestOf(days), riskDate: riskDateOf(days) }
+  return { accountSafety, safety, cashRiskDate }
 }

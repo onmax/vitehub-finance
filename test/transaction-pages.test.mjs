@@ -258,3 +258,61 @@ test("only visible matching amounts need rates, even beyond the first page", asy
     sqlite.exec("ROLLBACK TO fx; RELEASE fx")
   }
 })
+
+test("Needs review uses account or household date order and preserves privacy across tied dates", async () => {
+  sqlite.exec("SAVEPOINT inbox")
+  try {
+    sqlite.exec(`INSERT INTO organization (id, name, slug, created_at) VALUES ('away', 'Away', 'away', 1)`)
+    insAccount.run("second", "u1", "Second", "household", now)
+    for (const [id, account] of [["a", "shared"], ["b", "second"], ["c", "second"], ["d", "shared"], ["e", "shared"], ["f", "private-u2"]]) {
+      insTx.run(id, account, id, "2026-06-01", 100, "Inbox", id === "e" ? 1 : 0, now)
+    }
+    sqlite.exec(`UPDATE "transaction" SET household_id = 'away' WHERE id = 'd';
+      INSERT INTO transaction_review (transaction_id, reviewed_at, revision) VALUES ('c', 1, 'r'), ('b', NULL, 'r')`)
+    const filters = { review: "needs-review", from: "2026-06-01", limit: 1 }
+    queries.length = 0
+    const page = await searchTransactions(u2, filters)
+    assert.deepEqual(page.totals, { count: 3, inMinor: 300, outMinor: 0, excluded: 0 })
+    assert.equal(page.items[0].ownerName, "Bo")
+    const { sql, bound } = queries.find(({ sql }) => sql.includes('order by "transaction"."date"'))
+    const plan = sqlite.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...bound).map(row => row.detail).join("\n")
+    assert.match(plan, /transaction_account_date_idx/)
+    assert.match(plan, /transaction_household_date_idx/)
+    assert.equal(queries.filter(({ sql }) => sql.includes('order by "transaction"."date"')).length, 1)
+    assert.deepEqual((await walk(u2, filters)).ids, ["f", "b", "a"])
+    assert.deepEqual((await walk(u2, filters, { totals: false })).ids, ["f", "b", "a"])
+    const mine = { ...filters, scope: "me" }
+    assert.deepEqual((await walk(u2, mine)).ids, ["f"])
+    assert.deepEqual((await walk(u2, { ...mine, q: "Inbox", category: "none", direction: "in" })).ids, ["f"])
+    assert.deepEqual((await walk(u2, { ...filters, account: "shared" })).ids, ["a"])
+    assert.deepEqual((await walk(u1, filters)).ids, ["e", "b", "a"])
+    sqlite.exec("UPDATE transaction_review SET reviewed_at = 1 WHERE transaction_id = 'b'")
+    assert.deepEqual((await walk(u1, filters)).ids, ["e", "a"])
+  } finally {
+    sqlite.exec("ROLLBACK TO inbox; RELEASE inbox")
+  }
+})
+
+test("Needs review keeps the same results when visible history grows past the account scan limit", async () => {
+  sqlite.exec("SAVEPOINT history")
+  try {
+    insAccount.run("other", "u1", "Other", "household", now)
+    insTx.run("first", "shared", "first", "2026-07-01", 100, "First", 0, now)
+    insTx.run("second", "other", "second", "2026-07-01", 200, "Second", 0, now)
+    sqlite.exec(`INSERT OR REPLACE INTO transaction_review (transaction_id, reviewed_at, revision)
+      SELECT id, 1, 'r' FROM "transaction" WHERE date < '2026-07-01'`)
+    const filters = { review: "needs-review", limit: 1 }
+    const before = await searchTransactions(u1, filters)
+    assert.equal(before.totals.count, 2)
+    assert.equal(before.items[0].id, "second")
+    sqlite.exec(`WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n < 2100)
+      INSERT INTO "transaction" (id, household_id, account_id, dedupe_key, date, amount_minor, currency, description, status, excluded, hidden, created_at)
+      SELECT 'old-'||n, 'hh', 'other', 'old-'||n, '2025-01-01', 100, 'EUR', 'Old', 'booked', 0, 0, 1 FROM seq;
+      INSERT INTO transaction_review (transaction_id, reviewed_at, revision)
+      SELECT id, 1, 'r' FROM "transaction" WHERE id LIKE 'old-%'`)
+    assert.deepEqual(await searchTransactions(u1, filters), before)
+    assert.deepEqual((await walk(u1, filters)).ids, ["second", "first"])
+  } finally {
+    sqlite.exec("ROLLBACK TO history; RELEASE history")
+  }
+})

@@ -29,6 +29,11 @@ const ATTRIBUTE = /([^\s<>/=]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g
 
 /** The document as a tree under a `#document` element. Throws a SyntaxError on anything it can't read. */
 export function parseXml(xml: string): XmlElement {
+  return readXml(xml)
+}
+
+/** For attribute-only reports, keep wrappers for nesting but skip unrelated leaves and text. */
+export function readXml(xml: string, selection?: { elements: Set<string>, attributes: Set<string> }): XmlElement {
   const document: XmlElement = { name: "#document", attributes: {}, children: [], text: "" }
   const stack = [document]
   TOKEN.lastIndex = 0
@@ -43,11 +48,22 @@ export function parseXml(xml: string): XmlElement {
       parent.text = parent.text.trim()
       stack.pop()
     } else if (opening !== undefined) {
+      const selected = !selection || selection.elements.has(opening)
+      if (!selected && selfClosing) continue
       const element: XmlElement = { name: opening, attributes: {}, children: [], text: "" }
-      for (const [, name, double, single] of attributes.matchAll(ATTRIBUTE)) element.attributes[name!] = decodeEntities(double ?? single ?? "")
+      if (selected) {
+        let attribute
+        while ((attribute = ATTRIBUTE.exec(attributes))) {
+          const name = attribute[1]!
+          if (selection && !selection.attributes.has(name)) continue
+          const value = attribute[2] ?? attribute[3]!
+          element.attributes[name] = value.includes("&") ? decodeEntities(value) : value
+        }
+      }
       parent.children.push(element)
       if (!selfClosing) stack.push(element)
-    } else if (cdata !== undefined) parent.text += cdata
+    } else if (selection) continue
+    else if (cdata !== undefined) parent.text += cdata
     else if (!token.startsWith("<")) parent.text += decodeEntities(token)
   }
   if (stack.length > 1) throw new SyntaxError(`<${stack.at(-1)!.name}> is never closed.`)

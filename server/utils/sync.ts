@@ -14,6 +14,7 @@ import type { CoinHistory } from "./holdings-history"
 import { bankConfig, englishError, errorMessage } from "./connections"
 import { errorCode } from "./error-codes"
 import { seal, unseal } from "./crypto"
+import { guardedRows } from "./batch"
 import { replaceHoldings } from "./holdings"
 import { saveStaking } from "./staking"
 import { valueCoinTransactions, valueHoldings } from "./prices"
@@ -79,6 +80,7 @@ export async function insertTransactions(
   rules: Rule[],
   transferCategoryId?: string,
   writer?: { who: Member; agent?: Agent },
+  currentDelivery?: SQL,
 ) {
   const valid = rows.filter((row) => isDate(row.date) && Number.isSafeInteger(row.amountMinor))
   const computed = await dedupeKeys(valid)
@@ -119,7 +121,7 @@ export async function insertTransactions(
         }
       })
       insertResultIndices.push(statements.length)
-      if (!writer) {
+      if (!writer && !currentDelivery) {
         statements.push(
           db.insert(transaction).values(values)
             .onConflictDoNothing({ target: [transaction.accountId, transaction.dedupeKey] })
@@ -134,9 +136,10 @@ export async function insertTransactions(
           value ->> 'date', value ->> 'amountMinor', value ->> 'payment', value ->> 'status', value ->> 'currency',
           value ->> 'description', value ->> 'counterparty', value ->> 'categoryId', value ->> 'categorySource',
           coalesce(value ->> 'excluded', 0), value ->> 'excludeSource'
-        from json_each(${JSON.stringify(values)}) where true
+        from json_each(${JSON.stringify(values)}) where ${currentDelivery ?? sql`true`}
         on conflict(account_id, dedupe_key) do nothing returning dedupe_key as dedupeKey
       `))
+      if (!writer) continue
       // Only the fresh ids that survived deduplication exist when the next statement in the batch runs.
       statements.push(
         db.insert(transactionActivity).select(sql`
@@ -166,7 +169,7 @@ export async function insertTransactions(
             payment: row.payment,
             status: settlementStatus(row.payment),
           })
-          .where(and(eq(transaction.accountId, account.id), eq(transaction.dedupeKey, row.dedupeKey))),
+          .where(and(eq(transaction.accountId, account.id), eq(transaction.dedupeKey, row.dedupeKey), currentDelivery)),
       )
     const [firstUpdate, ...restUpdates] = updates
     if (firstUpdate) await db.batch([firstUpdate, ...restUpdates])
@@ -206,26 +209,30 @@ async function applyAccount(context: Context, remote: ProviderAccount, checkLeas
   const existing = context.existing.get(remote.externalId)
   let account = existing
   if (!account) {
-    const [created] = await db
-      .insert(financialAccount)
-      .values({
-        id: crypto.randomUUID(),
-        householdId: row.householdId,
-        ownerId: row.ownerId,
-        connectionId: row.id,
-        externalId: remote.externalId,
-        name: context.single ? row.name : remote.name,
-        institution: remote.institution ?? row.institution,
-        kind: remote.kind,
-        currency,
-        balanceMinor: balance ?? 0,
-        paymentBalance: remote.paymentBalance,
-        iban: remote.iban ?? null,
-        visibility: household.shareNewAccounts ? "household" : "private",
-        balanceUpdatedAt: balance === undefined ? null : now,
-      })
-      .returning()
-    account = created!
+    const values: typeof financialAccount.$inferInsert = {
+      id: crypto.randomUUID(),
+      householdId: row.householdId,
+      ownerId: row.ownerId,
+      connectionId: row.id,
+      externalId: remote.externalId,
+      name: context.single ? row.name : remote.name,
+      institution: remote.institution ?? row.institution,
+      kind: remote.kind,
+      currency,
+      balanceMinor: balance ?? 0,
+      paymentBalance: remote.paymentBalance,
+      iban: remote.iban ?? null,
+      visibility: household.shareNewAccounts ? "household" : "private",
+      balanceUpdatedAt: balance === undefined ? null : now,
+    }
+    const keys = ["id", "householdId", "ownerId", "connectionId", "externalId", "name", "institution", "kind", "currency",
+      "balanceMinor", "paymentBalance", "iban", "visibility", "balanceUpdatedAt"] as const
+    const insert = currentDelivery
+      ? db.insert(financialAccount, ...keys).select(guardedRows(financialAccount, keys, [values], currentDelivery))
+      : db.insert(financialAccount).values(values)
+    const [created] = await insert.returning()
+    if (!created) throw new SyncLeaseBusy()
+    account = created
     context.existing.set(remote.externalId, account)
   } else {
     // Names and kinds may have been edited by hand; the provider only owns the numbers.
@@ -248,8 +255,8 @@ async function applyAccount(context: Context, remote: ProviderAccount, checkLeas
   }
   if (hasHoldings) {
     await checkLease()
-    await replaceHoldings(account.id, holdings)
-    if (remote.staking) await saveStaking(account.id, remote.staking)
+    await replaceHoldings(account.id, holdings, currentDelivery)
+    if (remote.staking) await saveStaking(account.id, remote.staking, currentDelivery)
   }
   if (!existing || hasHoldings) {
     await checkLease()
@@ -267,7 +274,7 @@ async function applyAccount(context: Context, remote: ProviderAccount, checkLeas
     accountId: account.id,
     hasHoldings,
     history,
-    added: rows.length ? await insertTransactions(account, rows, context.rules, transfers) : 0,
+    added: rows.length ? await insertTransactions(account, rows, context.rules, transfers, undefined, currentDelivery) : 0,
   }
 }
 
@@ -478,11 +485,11 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
           : dayString(row.lastSyncedAt!.getTime() - 10 * DAY)
     const provider = providerFor(row.provider, { enableBanking: bankConfig() })
     const pendingPaymentIds = row.provider === "stripe"
-      ? (await db.select({ externalId: transaction.externalId })
+      ? (await db.select({ externalId: transaction.externalId, date: transaction.date })
           .from(transaction)
           .innerJoin(financialAccount, eq(financialAccount.id, transaction.accountId))
           .where(and(eq(financialAccount.connectionId, row.id), eq(transaction.status, "pending"))))
-          .flatMap((entry) => entry.externalId ? [entry.externalId] : [])
+          .flatMap((entry) => entry.externalId ? [{ id: entry.externalId, date: entry.date }] : [])
       : undefined
     const paymentCurrencies = row.provider === "stripe"
       ? (await db.select({ currency: financialAccount.currency }).from(financialAccount).where(eq(financialAccount.connectionId, row.id)))
@@ -532,12 +539,19 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
 
     // Transfers first: a move between two accounts often arrives with the second account's sync.
     const step = (name: string, run: () => Promise<unknown>) =>
-      run().catch((error) => log.warn(`${name} failed`, { sync: { failedStep: name, stepError: errorMessage(error) } }))
-    if (touched.length) await step("Transfer detection", () => detectTransfers(row.householdId))
+      run().catch((error) => {
+        if (error instanceof SyncLeaseBusy) throw error
+        log.warn(`${name} failed`, { sync: { failedStep: name, stepError: errorMessage(error) } })
+      })
+    if (touched.length) await step("Transfer detection", () => detectTransfers(row.householdId, context.currentDelivery))
     // AI after rules and transfers, for what they left uncategorized; recurring detection then sees its categories. Never
     // hidden rows, nor a private account's through the household's key (`AiRows` in ai-categorize.ts).
     if (touched.length)
-      await step("AI categories", () => categorizeWithAi(row.householdId, { accounts: inArray(financialAccount.id, touched) }, { limit: SYNC_LIMIT, log }))
+      await step("AI categories", () => categorizeWithAi(row.householdId, { accounts: inArray(financialAccount.id, touched) }, {
+        limit: SYNC_LIMIT,
+        log,
+        delivery: leaseId ? { current, checkLease } : undefined,
+      }))
     if (touched.length) await step("Recurring detection", () => detectRecurring(row.householdId, touched))
     // The first sync brings a year of history: give its accounts a balance chart from it.
     if (initial) for (const accountId of backfill) await step("Snapshot backfill", () => backfillSnapshots(accountId))

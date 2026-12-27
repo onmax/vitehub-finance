@@ -1,5 +1,5 @@
 import { HTTPError } from "./http-error"
-import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, notExists, or, sql, type SQL, type SQLWrapper } from "drizzle-orm"
+import { and, desc, eq, exists, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, notExists, or, sql, type SQL, type SQLWrapper } from "drizzle-orm"
 
 import { db } from "vite-hub/database"
 import { kv } from "vite-hub/kv"
@@ -12,13 +12,13 @@ import { Minor } from "./input"
 import type { Transaction, TransactionPage } from "#shared/api"
 import { canEdit, canHide, canSeeTransaction } from "#shared/access"
 import { category, financialAccount, member, transaction, user as users } from "../databases/default"
-import { requireAccount, visibleTransactions, visibleTransactionsByAccount, visibleTransactionsById, type Scope } from "./access"
+import { requireAccount, visibleAccounts, visibleTransactions, visibleTransactionsByAccount, visibleTransactionsById, type Scope } from "./access"
 import { householdCurrency, type Converter } from "./accounts"
 import { converterTo } from "./fx"
 import { applyRule, ensureRule, textMatches } from "./categorize"
 import { similarMatch } from "./rule-suggestions-core"
 import { decodeCursor, encodeCursor } from "./cursor"
-import { eachDay, isIsoDate } from "./dates"
+import { eachDay, isIsoDate, monthOf } from "./dates"
 import type { Member } from "./identity"
 import { detectRecurring } from "./recurring"
 import { requireCategory } from "./rule-input"
@@ -51,7 +51,7 @@ const columns = {
   ownerId: financialAccount.ownerId,
   visibility: financialAccount.visibility,
   householdPermission: financialAccount.householdPermission,
-  ownerName: users.name,
+  ownerName: sql<string>`${users.name}`.as("owner_name"),
 }
 
 function selection(who: Pick<Member, "userId" | "householdId">, scope: Scope, ids?: string[] | SQLWrapper) {
@@ -188,11 +188,25 @@ export async function searchTransactions(
         .where(and(eq(transactionReview.assignedTo, who.userId), isNull(transactionReview.reviewedAt)))
     : undefined
   const source = selection(who, scope, assigned)
-  const rowsPromise = selectVisible(source, and(...conditions, shown, after))
-    .orderBy(desc(transaction.date), desc(transaction.id))
-    .limit(limit + 1)
-  // Totals need every match, so start with visible accounts. Pages still need the household date order.
+  const where = and(...conditions, shown, after)
   const totalsSource = assigned ? source : { account: source.account, visible: visibleTransactionsByAccount(who, scope) }
+  const rowsQuery = () => {
+    if (filters.review !== "needs-review" || filters.account || options.totals === false) return selectVisible(source, where)
+    // A small visible history is cheaper to sort than a household scan through private
+    // rows. Cap the probe so it never counts a large history just to choose an index.
+    const large = db.select({ id: transaction.id }).from(transaction)
+      .innerJoin(financialAccount, source.account).where(totalsSource.visible).limit(1).offset(2048)
+    // Keep a single account on its date index even with a long history.
+    const household = db.select({ id: financialAccount.householdId }).from(financialAccount)
+      .where(and(visibleAccounts(who, scope), exists(large))).limit(1).offset(1)
+    const candidates = db.select({ id: transaction.id }).from(transaction)
+      .where(and(eq(transaction.accountId, financialAccount.id), totalsSource.visible, where))
+      .orderBy(desc(transaction.date), desc(transaction.id)).limit(limit + 1)
+    return selectVisible(selection(who, scope, candidates), notExists(household))
+      .unionAll(selectVisible(totalsSource, and(eq(transaction.householdId, household), where)))
+  }
+  // Drizzle strips table qualifiers from compound ordering. Both joined tables and transactions have IDs.
+  const rowsPromise = rowsQuery().orderBy(sql`"transaction"."date" desc, "transaction"."id" desc`).limit(limit + 1)
   const totalsPromise =
     options.totals !== false
       ? Promise.all([householdCurrency(who.householdId), sumMatchRows(totalsSource, and(...conditions))]).then(async ([currency, matchRows]) => {
@@ -506,7 +520,9 @@ export function spendingByCategory(rows: Awaited<ReturnType<typeof readSpendingB
 
 /** Net category spending grouped by bank month, in one query for budget history and carry. */
 export async function spendingByMonthCategory(who: Member, options: FlowOptions) {
-  const month = sql<string>`substr(${transaction.date}, 1, 7)`
+  const start = monthOf(options.from)
+  const singleMonth = start === monthOf(options.to)
+  const month = singleMonth ? sql<string>`${start}` : sql<string>`substr(${transaction.date}, 1, 7)`
   return db.select({ month, categoryId: allocationCategory, currency: transaction.currency, outMinor: sql<number>`coalesce(sum(-${allocationAmount}), 0)` })
     .from(transaction)
     .innerJoin(financialAccount, eq(financialAccount.id, transaction.accountId))
@@ -514,7 +530,7 @@ export async function spendingByMonthCategory(who: Member, options: FlowOptions)
     .leftJoin(allocationSource, sql`1 = 1`)
     .leftJoin(category, eq(category.id, allocationCategory))
     .where(and(flowConditions(who, options), or(sql`${allocationAmount} < 0`, isRefund)))
-    .groupBy(month, allocationCategory, transaction.currency)
+    .groupBy(...(singleMonth ? [] : [month]), allocationCategory, transaction.currency)
 }
 
 export function monthlyTotals(rows: Awaited<ReturnType<typeof spendingByMonthCategory>>, convert: Converter) {
@@ -685,7 +701,7 @@ export async function refundCandidates(who: Member, id: string) {
     lt(transaction.amountMinor, 0),
     lte(transaction.date, refund.row.date),
     eq(transaction.excluded, false),
-    inArray(transaction.categoryId, db.select({ id: category.id }).from(category).where(eq(category.kind, "expense"))),
+    inArray(transaction.categoryId, db.select({ id: category.id }).from(category).where(and(eq(category.householdId, who.householdId), eq(category.kind, "expense")))),
     isNull(transactionReview.splits),
   )).orderBy(desc(transaction.date)).limit(100)
   return rows.filter((row) => sameAudience(audienceOf(row), audienceOf(refund))).map((row) => toTransaction(row, who))

@@ -63,7 +63,7 @@ const lastRequest = (url) => requests.findLast((request) => request.url === url)
 test("components that mount while the first request is in flight share it", (t) => {
   useMe()
   mountCategories(t)
-  useFxRates()
+  useFxRates({ value: "EUR" })
   for (const url of ["/api/me", "/api/categories", "/api/fx"]) assert.equal(lastRequest(url).options.dedupe, "defer", url)
 })
 
