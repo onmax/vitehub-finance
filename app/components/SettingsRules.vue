@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { DropdownMenuItem } from "@nuxt/ui"
 import type { Rule } from "#shared/api"
+import { activeLocale } from "~/lib/i18n"
 
 // The household's rules: when a description or payee has a rule's words, the rule files it under its category,
 // excludes it (Revolut's round-ups, say: out of the transactions list and every total), or both. Each one says how many
@@ -107,7 +108,12 @@ const matchesLink = (rule: Rule) => ({ path: "/transactions", query: { q: rule.m
     <div v-else-if="error" class="py-4"><PageError :error="error" @retry="refresh()" /></div>
     <p v-else-if="!rules.length" class="py-4 text-sm text-muted">{{ $t('noRulesYetAddAWordAboveOrChangeA') }}</p>
     <ul v-else class="divide-y divide-default">
-      <li v-for="rule in sorted" :key="rule.id" class="flex min-h-12 items-center gap-3 py-1.5">
+      <li
+        v-for="rule in sorted"
+        :key="rule.id"
+        v-memo="[rule.match, rule.matches, rule.categoryId, rule.exclude, busy === rule.id, activeLocale]"
+        class="flex min-h-12 items-center gap-3 py-1.5"
+      >
         <span class="flex w-28 shrink-0 sm:w-44"><code class="min-w-0 truncate rounded-sm bg-elevated px-1.5 py-0.5 font-mono text-xs text-highlighted" :title="rule.match">{{ rule.match }}</code></span>
         <UIcon name="i-lucide-arrow-right" class="size-3.5 shrink-0 text-dimmed" :aria-label="$t('filesUnder')" />
         <span class="flex min-w-0 flex-1 items-center gap-2 text-sm">
