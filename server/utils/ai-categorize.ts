@@ -68,7 +68,11 @@ function allowedRows(rows: AiRows, route: Route): SQL {
  * Nothing happens without a key (the household's or the server's, server/utils/ai-gateway.ts), for the demo's household,
  * or when the household turned it off. The log gets the route, counts, token usage, and cost, never the transactions' text.
  */
-export async function categorizeWithAi(householdId: string, rows: AiRows, options: { limit: number; log?: Log }): Promise<AiOutcome | null> {
+export async function categorizeWithAi(householdId: string, rows: AiRows, options: {
+  limit: number
+  log?: Log
+  delivery?: { current: SQL; checkLease: () => Promise<void> }
+}): Promise<AiOutcome | null> {
   if (await demoHousehold(householdId)) return null
   const route = await routeFor(householdId)
   if (!route) return null
@@ -113,7 +117,7 @@ export async function categorizeWithAi(householdId: string, rows: AiRows, option
   const started = Date.now()
   let result: Awaited<ReturnType<typeof classify>>
   try {
-    result = await classify(batch, categories, { gateway: route.gateway, names })
+    result = await classify(batch, categories, { gateway: route.gateway, names, beforeAsk: options.delivery?.checkLease })
   } catch (error) {
     options.log?.warn("AI categories failed", { ai: { ...where(route), error: error instanceof Error ? error.message : String(error) } })
     throw error
@@ -130,7 +134,7 @@ export async function categorizeWithAi(householdId: string, rows: AiRows, option
       const updated = await db
         .update(transaction)
         .set({ categoryId, categorySource: "ai", aiCheckedAt: now })
-        .where(and(inArray(transaction.id, ids.slice(index, index + 90)), isNull(transaction.categoryId), eq(transaction.categoryLocked, false)))
+        .where(and(inArray(transaction.id, ids.slice(index, index + 90)), isNull(transaction.categoryId), eq(transaction.categoryLocked, false), options.delivery?.current))
         .returning({ id: transaction.id })
       categorized += updated.length
     }
@@ -140,7 +144,7 @@ export async function categorizeWithAi(householdId: string, rows: AiRows, option
     if (!decision.categoryId) byGuess.set(decision.guessId, [...(byGuess.get(decision.guessId) ?? []), decision.id])
   for (const [aiGuessId, ids] of byGuess)
     for (let index = 0; index < ids.length; index += 90)
-      await db.update(transaction).set({ aiCheckedAt: now, aiGuessId }).where(inArray(transaction.id, ids.slice(index, index + 90)))
+      await db.update(transaction).set({ aiCheckedAt: now, aiGuessId }).where(and(inArray(transaction.id, ids.slice(index, index + 90)), options.delivery?.current))
 
   log(options.log, route, usage, { asked: decisions.length, categorized, durationMs: Date.now() - started })
   const [left] = await db
