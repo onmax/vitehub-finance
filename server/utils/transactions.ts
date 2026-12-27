@@ -18,7 +18,7 @@ import { converterTo } from "./fx"
 import { applyRule, ensureRule, textMatches } from "./categorize"
 import { similarMatch } from "./rule-suggestions-core"
 import { decodeCursor, encodeCursor } from "./cursor"
-import { eachDay, isIsoDate } from "./dates"
+import { eachDay, isIsoDate, monthOf } from "./dates"
 import type { Member } from "./identity"
 import { detectRecurring } from "./recurring"
 import { requireCategory } from "./rule-input"
@@ -510,7 +510,9 @@ export async function spendingByCategory(who: Member, options: FlowOptions, conv
 
 /** Net category spending grouped by bank month, in one query for budget history and carry. */
 export async function spendingByMonthCategory(who: Member, options: FlowOptions) {
-  const month = sql<string>`substr(${transaction.date}, 1, 7)`
+  const start = monthOf(options.from)
+  const singleMonth = start === monthOf(options.to)
+  const month = singleMonth ? sql<string>`${start}` : sql<string>`substr(${transaction.date}, 1, 7)`
   return db.select({ month, categoryId: allocationCategory, currency: transaction.currency, outMinor: sql<number>`coalesce(sum(-${allocationAmount}), 0)` })
     .from(transaction)
     .innerJoin(financialAccount, eq(financialAccount.id, transaction.accountId))
@@ -518,7 +520,7 @@ export async function spendingByMonthCategory(who: Member, options: FlowOptions)
     .leftJoin(allocationSource, sql`1 = 1`)
     .leftJoin(category, eq(category.id, allocationCategory))
     .where(and(flowConditions(who, options), or(sql`${allocationAmount} < 0`, isRefund)))
-    .groupBy(month, allocationCategory, transaction.currency)
+    .groupBy(...(singleMonth ? [] : [month]), allocationCategory, transaction.currency)
 }
 
 export function monthlyTotals(rows: Awaited<ReturnType<typeof spendingByMonthCategory>>, convert: Converter) {
