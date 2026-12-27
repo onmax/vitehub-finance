@@ -71,9 +71,11 @@ const kvStore = new Map([
 
 let offline = false
 const fxReads = []
+let concurrentRateReads = 0
 globalThis.__READ_CONCURRENCY_MOCK__ = {
   rates: async (base) => {
     fxReads.push(base)
+    concurrentRateReads = active
     if (offline) throw new Error("offline")
     return { at: Date.now(), rates: { EUR: base === "SEK" ? 0.1 : 1, USD: 2, [base]: 1 } }
   },
@@ -540,6 +542,7 @@ test("monthly totals need rates only for visible foreign spending, transfers or 
   assert.ok(!fxReads.includes("MXN"))
   offline = true
   assert.equal((await listBudgets(who, "me", "2026-02")).movedMinor, 1002)
+  assert.ok(concurrentRateReads > 0, "a visible foreign transfer starts rates before the remaining budget reads finish")
   offline = false
   const flow = await moneyFlow(who, "me", "2026-02")
   assert.equal(flow.movedMinor, 501)
