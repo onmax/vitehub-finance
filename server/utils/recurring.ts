@@ -8,7 +8,8 @@ import { canEdit } from "#shared/access"
 import { formatMoney } from "#shared/money"
 import { category, financialAccount, recurring, transaction, user as users } from "../databases/default"
 import { requireAccount, visibleAccounts, type Scope } from "./access"
-import { baseCurrency, type Converter } from "./accounts"
+import { baseCurrency, householdCurrency, type Converter } from "./accounts"
+import { converterTo } from "./fx"
 import { guardedRows, writeBatches } from "./batch"
 import { addDays, todayIso } from "./dates"
 import type { Member } from "./identity"
@@ -166,15 +167,22 @@ export function recurringItems(rows: Awaited<ReturnType<typeof readRecurring>>, 
 }
 
 export async function recurringOverview(who: Member, scope: Scope): Promise<RecurringResponse> {
-  const [{ currency, convert }, [subscriptions]] = await Promise.all([
-    baseCurrency(who),
+  const [currency, payments, [subscriptions]] = await Promise.all([
+    householdCurrency(who.householdId),
+    readRecurring(who, scope),
     db
       .select({ id: category.id })
       .from(category)
       .where(and(eq(category.householdId, who.householdId), sql`lower(${category.name}) in ('subscriptions', 'suscripciones', 'abonnements', 'abos', 'subscrições')`))
       .limit(1),
   ])
-  const rows = await listRecurringRows(who, scope, convert)
+  // Even a domestic subscription may need the EUR threshold for large charges.
+  const needsRates = payments.some(({ row }) =>
+    row.currency !== currency ||
+    (currency !== "EUR" && subscriptions && row.categoryId === subscriptions.id && row.status !== "dismissed" && row.amountMinor < 0),
+  )
+  const convert: Converter = needsRates ? await converterTo(currency) : (minor) => minor
+  const rows = recurringItems(payments, convert)
   const active = rows.filter((row) => row.status !== "dismissed")
   const totals = { monthlyOutMinor: 0, yearlyOutMinor: 0, monthlyInMinor: 0 }
   for (const row of active) {

@@ -176,6 +176,58 @@ test("assigned pages and totals look up open assignments by id and respect visib
   assert.deepEqual((await walk(u2, { ...filters, scope: "me" })).ids, ["t021"])
   assert.deepEqual((await walk(u2, { ...filters, account: "shared" })).ids, ["t035", "t007"])
   assert.deepEqual((await walk(u1, filters)).ids, ["t028"])
+  assert.deepEqual((await walk(u2, { ...filters, q: "Shop 3" })).ids, ["t021"])
+})
+
+test("text pages seek visible accounts and merge matches in date and ID order", async () => {
+  sqlite.exec("SAVEPOINT search")
+  try {
+    insAccount.run("other", "u1", "Other", "private", now)
+    for (const [id, account, description, hidden] of [
+      ["x1", "shared", "Paid 50%_off", 0],
+      ["x2", "other", "Card", 0],
+      ["x3", "shared", "Card", 1],
+      ["x4", "private-u2", "50%_off", 0],
+      ["x5", "shared", "50A_off", 0],
+      ["x6", "shared", "50%Xoff", 0],
+    ]) insTx.run(id, account, id, "2026-03-05", -100, description, hidden, now)
+    sqlite.exec(`UPDATE "transaction" SET counterparty = '50%_OFF' WHERE id = 'x2';
+                 UPDATE "transaction" SET note = '50%_off', excluded = 1 WHERE id = 'x3'`)
+    const filters = { q: " 50%_Off ", limit: 1 }
+    queries.length = 0
+    assert.deepEqual((await walk(u1, filters, { totals: false })).ids, ["x3", "x2", "x1"])
+    const { sql, bound } = queries.find(({ sql }) => sql.includes('order by "transaction"."date" desc'))
+    const plan = sqlite.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...bound).map(row => row.detail).join("\n")
+    assert.match(plan, /transaction_account_date_idx/)
+    assert.match(plan, /transaction_household_date_idx/)
+    assert.deepEqual((await walk(u2, filters)).ids, ["x4", "x1"])
+    const page = await searchTransactions(u1, { ...filters, hideExcluded: true })
+    assert.deepEqual(page.items.map(row => row.id), ["x2"])
+    assert.deepEqual(page.totals, { count: 2, excluded: 1, inMinor: 0, outMinor: 200 })
+  } finally {
+    sqlite.exec("ROLLBACK TO search; RELEASE search")
+  }
+})
+
+test("text search keeps household order across fully visible accounts and scopes", async () => {
+  sqlite.exec("SAVEPOINT common")
+  try {
+    const own = expectedIds(u1)
+    sqlite.exec("UPDATE financial_account SET visibility = 'household'")
+    for (let i = 0; i < 100; i++) {
+      const id = `extra-${i}`
+      insAccount.run(id, "u2", "Extra", "household", now)
+      insTx.run(id, id, id, "2026-03-04", -100, "Shop", 0, now)
+    }
+    const filters = { q: "Shop" }
+    const expected = expectedIds(u1)
+    assert.deepEqual((await walk(u1, filters)).ids, expected)
+    assert.deepEqual((await walk(u1, filters, { totals: false })).ids, expected)
+    const mine = await searchTransactions(u1, { ...filters, scope: "me" })
+    assert.deepEqual(mine.items.map(row => row.id), own)
+  } finally {
+    sqlite.exec("ROLLBACK TO common; RELEASE common")
+  }
 })
 
 test("totals seek by visible account without binding each account or counting private and hidden rows", async () => {
@@ -293,7 +345,7 @@ test("Needs review uses account or household date order and preserves privacy ac
   }
 })
 
-test("Needs review keeps the same results when visible history grows past the account scan limit", async () => {
+test("Needs review preserves pages and totals past 2048 rows with two and nine visible accounts", async () => {
   sqlite.exec("SAVEPOINT history")
   try {
     insAccount.run("other", "u1", "Other", "household", now)
@@ -310,6 +362,12 @@ test("Needs review keeps the same results when visible history grows past the ac
       SELECT 'old-'||n, 'hh', 'other', 'old-'||n, '2025-01-01', 100, 'EUR', 'Old', 'booked', 0, 0, 1 FROM seq;
       INSERT INTO transaction_review (transaction_id, reviewed_at, revision)
       SELECT id, 1, 'r' FROM "transaction" WHERE id LIKE 'old-%'`)
+    insAccount.run("partner", "u2", "Partner", "private", now)
+    insTx.run("private-new", "partner", "private-new", "2026-07-02", 500, "Private", 0, now)
+    assert.deepEqual(await searchTransactions(u1, filters), before)
+    assert.deepEqual((await walk(u1, filters)).ids, ["second", "first"])
+
+    for (let i = 3; i <= 9; i++) insAccount.run(`bank-${i}`, "u1", "Bank", "household", now)
     assert.deepEqual(await searchTransactions(u1, filters), before)
     assert.deepEqual((await walk(u1, filters)).ids, ["second", "first"])
   } finally {
