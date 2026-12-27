@@ -543,11 +543,14 @@ export function spendingByCategory(rows: Awaited<ReturnType<typeof readSpendingB
 }
 
 /** Net category spending grouped by bank month, in one query for budget history and carry. */
-export async function spendingByMonthCategory(who: Member, options: FlowOptions) {
+export async function spendingByMonthCategory(who: Member, options: FlowOptions & { withPersonal?: boolean }) {
   const start = monthOf(options.from)
   const singleMonth = start === monthOf(options.to)
   const month = singleMonth ? sql<string>`${start}` : sql<string>`substr(${transaction.date}, 1, 7)`
-  return db.select({ month, categoryId: allocationCategory, currency: transaction.currency, outMinor: sql<number>`coalesce(sum(-${allocationAmount}), 0)` })
+  const personalMinor = options.withPersonal
+    ? sql<number | null>`sum(-${allocationAmount}) filter (where ${eq(financialAccount.ownerId, who.userId)})`
+    : sql<null>`null`
+  return db.select({ month, categoryId: allocationCategory, currency: transaction.currency, outMinor: sql<number>`coalesce(sum(-${allocationAmount}), 0)`, personalMinor })
     .from(transaction)
     .innerJoin(financialAccount, eq(financialAccount.id, transaction.accountId))
     .leftJoin(transactionReview, eq(transactionReview.transactionId, transaction.id))
