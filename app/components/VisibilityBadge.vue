@@ -8,7 +8,7 @@ defineProps<{ visibility: "private" | "household" }>()
     color="neutral"
     variant="outline"
     size="sm"
-    :icon="visibility === 'private' ? 'i-lucide-lock' : 'i-lucide-users'"
-    :label="visibility === 'private' ? translate('private') : translate('shared')"
+    :icon="ACCOUNT_VISIBILITY[visibility].icon"
+    :label="ACCOUNT_VISIBILITY[visibility].label"
   />
 </template>
