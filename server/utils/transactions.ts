@@ -1,5 +1,5 @@
 import { HTTPError } from "./http-error"
-import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, notExists, or, sql, type SQL, type SQLWrapper } from "drizzle-orm"
+import { and, desc, eq, exists, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, notExists, or, sql, type SQL, type SQLWrapper } from "drizzle-orm"
 
 import { db } from "vite-hub/database"
 import { kv } from "vite-hub/kv"
@@ -192,14 +192,17 @@ export async function searchTransactions(
   const totalsSource = assigned ? source : { account: source.account, visible: visibleTransactionsByAccount(who, scope) }
   const rowsQuery = () => {
     if (filters.review !== "needs-review" || filters.account || options.totals === false) return selectVisible(source, where)
-    // Seek by account when only one is visible. Otherwise use household date order.
-    // The unused branch gets a NULL lookup key, so SQLite can skip its scan.
-    const accounts = visibleAccounts(who, scope)
-    const onlyAccount = db.select({ id: sql<string>`min(${financialAccount.id})` })
-      .from(financialAccount).where(accounts).having(sql`count(*) = 1`)
-    const household = db.select({ id: financialAccount.householdId })
-      .from(financialAccount).where(accounts).limit(1).offset(1)
-    return selectVisible(totalsSource, and(eq(transaction.accountId, onlyAccount), where))
+    // A small visible history is cheaper to sort than a household scan through private
+    // rows. Cap the probe so it never counts a large history just to choose an index.
+    const large = db.select({ id: transaction.id }).from(transaction)
+      .innerJoin(financialAccount, source.account).where(totalsSource.visible).limit(1).offset(2048)
+    // Keep a single account on its date index even with a long history.
+    const household = db.select({ id: financialAccount.householdId }).from(financialAccount)
+      .where(and(visibleAccounts(who, scope), exists(large))).limit(1).offset(1)
+    const candidates = db.select({ id: transaction.id }).from(transaction)
+      .where(and(eq(transaction.accountId, financialAccount.id), totalsSource.visible, where))
+      .orderBy(desc(transaction.date), desc(transaction.id)).limit(limit + 1)
+    return selectVisible(selection(who, scope, candidates), notExists(household))
       .unionAll(selectVisible(totalsSource, and(eq(transaction.householdId, household), where)))
   }
   // Drizzle strips table qualifiers from compound ordering. Both joined tables and transactions have IDs.
