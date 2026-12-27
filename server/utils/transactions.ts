@@ -151,11 +151,6 @@ async function filterConditions(who: Member, filters: TransactionFilters) {
     const categoryId = filters.category === "none" ? null : filters.category
     conditions.push(sql`exists (select 1 from json_each(coalesce((select splits from transaction_review where transaction_id = ${transaction.id}), '[null]')) split where (case when split.value is null then ${transaction.categoryId} else json_extract(split.value, '$.categoryId') end) is ${categoryId})`)
   }
-  if (filters.review === "needs-review") {
-    const reviewed = db.select({ id: transactionReview.transactionId }).from(transactionReview)
-      .where(and(eq(transactionReview.transactionId, transaction.id), isNotNull(transactionReview.reviewedAt)))
-    conditions.push(notExists(reviewed))
-  }
   if (filters.from) {
     if (!isIsoDate(filters.from)) throw new HTTPError({ status: 400, statusText: "from must be YYYY-MM-DD." })
     conditions.push(gte(transaction.date, filters.from))
@@ -189,12 +184,19 @@ export async function searchTransactions(
         .where(and(eq(transactionReview.assignedTo, who.userId), isNull(transactionReview.reviewedAt)))
     : undefined
   const source = selection(who, scope, assigned)
-  const where = and(...conditions, shown, after)
+  // Account scans can check the one review per transaction with a left join.
+  // Household scans reject reviewed rows before joining accounts and owners.
+  const needsReview = filters.review === "needs-review"
+  const reviewed = needsReview
+    ? db.select({ id: transactionReview.transactionId }).from(transactionReview)
+        .where(and(eq(transactionReview.transactionId, transaction.id), isNotNull(transactionReview.reviewedAt)))
+    : undefined
+  const where = and(...conditions, shown, after, reviewed && notExists(reviewed))
+  const accountMatches = and(...conditions, needsReview ? isNull(transactionReview.reviewedAt) : undefined)
   const totalsSource = assigned ? source : { account: source.account, visible: visibleTransactionsByAccount(who, scope) }
   const textSearch = !filters.account && !filters.review && filters.q?.trim()
   const rowsQuery = () => {
-    const needsReview = filters.review === "needs-review" && options.totals !== false
-    if (filters.account || !(textSearch || needsReview)) return selectVisible(source, where)
+    if (filters.account || !(textSearch || (needsReview && options.totals !== false))) return selectVisible(source, where)
     // A small visible history is cheaper to sort than a household scan through private
     // rows. Cap the probe so it never counts a large history just to choose an index.
     const large = db.select({ id: transaction.id }).from(transaction)
@@ -213,8 +215,9 @@ export async function searchTransactions(
     // Keep a single account on its date index even with a long history.
     const household = db.select({ id: financialAccount.householdId }).from(financialAccount)
       .where(and(visibleAccounts(who, scope), useHousehold)).limit(1).offset(1)
-    const candidates = db.select({ id: transaction.id }).from(transaction)
-      .where(and(eq(transaction.accountId, financialAccount.id), totalsSource.visible, where))
+    const ids = db.select({ id: transaction.id }).from(transaction)
+    const candidates = (needsReview ? ids.leftJoin(transactionReview, eq(transactionReview.transactionId, transaction.id)) : ids)
+      .where(and(eq(transaction.accountId, financialAccount.id), totalsSource.visible, accountMatches, shown, after))
       .orderBy(desc(transaction.date), desc(transaction.id)).limit(limit + 1)
     return selectVisible(selection(who, scope, candidates), notExists(household))
       .unionAll(selectVisible(totalsSource, and(eq(transaction.householdId, household), where)))
@@ -223,7 +226,7 @@ export async function searchTransactions(
   const rowsPromise = rowsQuery().orderBy(sql`"transaction"."date" desc, "transaction"."id" desc`).limit(limit + 1)
   const totalsPromise =
     options.totals !== false
-      ? Promise.all([householdCurrency(who.householdId), sumMatchRows(totalsSource, and(...conditions))]).then(async ([currency, matchRows]) => {
+      ? Promise.all([householdCurrency(who.householdId), sumMatchRows(totalsSource, accountMatches, needsReview)]).then(async ([currency, matchRows]) => {
           const needsRates = matchRows.some((row) => row.currency !== currency && (row.inMinor > 0 || row.outMinor > 0))
           const convert: Converter = needsRates ? await converterTo(currency) : (minor) => minor
           const sums = sumMatchesFromRows(matchRows, convert)
@@ -247,8 +250,8 @@ export async function searchTransactions(
  * In and out (positive) over the matches, without excluded rows; `count` counts every match the caller may see, and
  * `excluded` the excluded ones among them.
  */
-function sumMatchRows({ account, visible }: ReturnType<typeof selection>, where: SQL | undefined) {
-  return db
+function sumMatchRows({ account, visible }: ReturnType<typeof selection>, where: SQL | undefined, needsReview: boolean) {
+  const sums = db
     .select({
       currency: transaction.currency,
       inMinor: sql<number>`coalesce(sum(case when ${transaction.excluded} = 0 and ${transaction.amountMinor} > 0 then ${transaction.amountMinor} else 0 end), 0)`,
@@ -258,6 +261,7 @@ function sumMatchRows({ account, visible }: ReturnType<typeof selection>, where:
     })
     .from(transaction)
     .innerJoin(financialAccount, account)
+  return (needsReview ? sums.leftJoin(transactionReview, eq(transactionReview.transactionId, transaction.id)) : sums)
     .where(and(visible, where))
     .groupBy(transaction.currency)
 }
