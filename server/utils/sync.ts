@@ -263,7 +263,7 @@ async function applyAccount(context: Context, remote: ProviderAccount, checkLeas
     await recordSnapshot(account.id, balance ?? account.balanceMinor, undefined, currentDelivery)
   }
   // A broker's own daily values fill the chart's past; only days without a snapshot, so it runs every time.
-  if (hasHoldings && remote.dailyValues?.length) await backfillDailyValues(account.id, currency, remote.dailyValues)
+  if (hasHoldings && remote.dailyValues?.length) await backfillDailyValues(account.id, currency, remote.dailyValues, currentDelivery)
   // A wallet's history, to walk back from what it holds now into a balance chart once its rows are in.
   const history: HoldingsHistory | null = hasHoldings && remote.coinHistory ? { currency, holdings: remote.holdings!, coins: remote.coinHistory } : null
   // A wallet's coin movements, valued in the account's currency. They never set its balance: the holdings do.
@@ -552,13 +552,13 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
         log,
         delivery: leaseId ? { current, checkLease } : undefined,
       }))
-    if (touched.length) await step("Recurring detection", () => detectRecurring(row.householdId, touched))
+    if (touched.length) await step("Recurring detection", () => detectRecurring(row.householdId, touched, context.currentDelivery))
     // The first sync brings a year of history: give its accounts a balance chart from it.
-    if (initial) for (const accountId of backfill) await step("Snapshot backfill", () => backfillSnapshots(accountId))
+    if (initial) for (const accountId of backfill) await step("Snapshot backfill", () => backfillSnapshots(accountId, undefined, context.currentDelivery))
     // A wallet's past value from what it held each day; it fills only days without a snapshot, so it runs every time.
     for (const { accountId, history } of histories)
       await step("Holdings history", async () => {
-        const written = await backfillHoldingSnapshots(accountId, history.currency, history.holdings, history.coins)
+        const written = await backfillHoldingSnapshots(accountId, history.currency, history.holdings, history.coins, context.currentDelivery)
         if (written) log.set({ sync: { historyDays: written } })
       })
 

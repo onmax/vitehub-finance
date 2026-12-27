@@ -1,5 +1,5 @@
 import { HTTPError } from "./http-error"
-import { and, desc, eq, exists, gte, inArray, or, sql } from "drizzle-orm"
+import { and, desc, eq, exists, gte, inArray, or, sql, type SQL } from "drizzle-orm"
 import type { BatchItem } from "drizzle-orm/batch"
 
 import { db } from "vite-hub/database"
@@ -9,7 +9,7 @@ import { formatMoney } from "#shared/money"
 import { category, financialAccount, recurring, transaction, user as users } from "../databases/default"
 import { requireAccount, visibleAccounts, type Scope } from "./access"
 import { baseCurrency, type Converter } from "./accounts"
-import { writeBatches } from "./batch"
+import { guardedRows, writeBatches } from "./batch"
 import { addDays, todayIso } from "./dates"
 import type { Member } from "./identity"
 import { detectSeries, findInsights, monthlyAmount, nextDueDate, PER_YEAR, seriesKey, WINDOW_DAYS, type RecurringItem } from "./recurring-core"
@@ -22,7 +22,7 @@ import { detectSeries, findInsights, monthlyAmount, nextDueDate, PER_YEAR, serie
  * Everyone who sees an account sees its recurring payments, so hidden transactions never make a series, and a series
  * with hidden charges that detection no longer finds goes, even a confirmed one.
  */
-export async function detectRecurring(householdId: string, accountIds: string[]): Promise<void> {
+export async function detectRecurring(householdId: string, accountIds: string[], guard?: SQL): Promise<void> {
   const today = todayIso()
   // Even yearly series need two charges. Existing series always need a fresh check for hidden or removed charges.
   const existing = db.select({ id: recurring.id }).from(recurring).where(eq(recurring.accountId, financialAccount.id))
@@ -46,11 +46,11 @@ export async function detectRecurring(householdId: string, accountIds: string[])
         inArray(financialAccount.id, accountIds.slice(index, index + 80)),
         or(exists(existing), exists(secondCharge)),
       ))
-    for (const account of accounts) await detectAccount(householdId, account, today)
+    for (const account of accounts) await detectAccount(householdId, account, today, guard)
   }
 }
 
-async function detectAccount(householdId: string, account: { id: string; currency: string }, today: string) {
+async function detectAccount(householdId: string, account: { id: string; currency: string }, today: string, guard?: SQL) {
   const rows = await db
     .select({
       id: transaction.id,
@@ -83,20 +83,27 @@ async function detectAccount(householdId: string, account: { id: string; currenc
       categoryId: series.categoryId,
     }
     const current = byKey.get(series.key)
-    if (current) writes.push(db.update(recurring).set({ ...values, householdId }).where(eq(recurring.id, current.id)))
+    if (current) writes.push(db.update(recurring).set({ ...values, householdId }).where(and(eq(recurring.id, current.id), guard)))
     else inserts.push({ ...values, id: crypto.randomUUID(), householdId, accountId: account.id, key: series.key })
   }
-  // 14 columns a row: six rows stay under D1's 100 bound parameters.
-  for (let index = 0; index < inserts.length; index += 6) writes.push(db.insert(recurring).values(inserts.slice(index, index + 6)))
+  // Six rows plus the delivery check stay under D1's 100 bound parameters.
+  const keys = ["id", "householdId", "accountId", "key", "name", "amountMinor", "previousAmountMinor", "currency",
+    "cadence", "lastDate", "nextDate", "occurrences", "categoryId"] as const
+  for (let index = 0; index < inserts.length; index += 6) {
+    const chunk = inserts.slice(index, index + 6)
+    writes.push(guard
+      ? db.insert(recurring, ...keys).select(guardedRows(recurring, keys, chunk, guard))
+      : db.insert(recurring).values(chunk))
+  }
 
   const detected = new Set(found.map((series) => series.key))
   const gone = existing.filter((row) => !detected.has(row.key) && (row.status !== "confirmed" || hiddenKeys.has(row.key))).map((row) => row.id)
-  for (let index = 0; index < gone.length; index += 90) writes.push(db.delete(recurring).where(inArray(recurring.id, gone.slice(index, index + 90))))
+  for (let index = 0; index < gone.length; index += 90) writes.push(db.delete(recurring).where(and(inArray(recurring.id, gone.slice(index, index + 90)), guard)))
 
   // A confirmed series detection no longer sees keeps its last values, but its next date still moves past today.
   for (const row of existing)
     if (!detected.has(row.key) && row.status === "confirmed" && !gone.includes(row.id) && row.nextDate < today) {
-      writes.push(db.update(recurring).set({ nextDate: nextDueDate(row.lastDate, row.cadence, today) }).where(eq(recurring.id, row.id)))
+      writes.push(db.update(recurring).set({ nextDate: nextDueDate(row.lastDate, row.cadence, today) }).where(and(eq(recurring.id, row.id), guard)))
     }
   await writeBatches(writes)
 }
