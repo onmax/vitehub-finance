@@ -106,6 +106,17 @@ const hooks = registerHooks({
 const { dispatchSync } = await import("../server/dispatch/queue.ts")
 const { default: queue } = await import("../server/queues/sync.ts")
 const { default: status } = await import("../server/api/sync/status.get.ts")
+Object.assign(mocks, {
+  "vite-hub/schedule": "export const defineSchedule = x => x",
+  "#dispatch": "export const dispatchSync = async () => {}",
+  "../demo/seed": "export const seedDemo = async () => {}",
+  "../utils/translate": mocks["./translate"],
+  "../utils/connections": "export const errorMessage = String; export const knownOrigin = async () => { globalThis.__QUEUED_SYNC__.origins++; return 'https://example.invalid' }",
+  "../utils/mail": "export const sendEmail = message => globalThis.__QUEUED_SYNC__.send(message)",
+  "../utils/holdings": "export const revalueManualHoldings = async () => {}",
+  "../utils/transfers": "export const transferHouseholds = async () => []; export const detectTransfers = async () => {}",
+})
+const { default: daily } = await import("../server/schedules/daily.ts")
 hooks.deregister()
 
 sqlite.exec(`
@@ -754,4 +765,32 @@ test("status and warnings respect account visibility and personal scope", async 
   assert.equal(mine.connections, 1)
   assert.deepEqual(mine.syncing, [])
   assert.deepEqual(mine.attention.map(row => row.id), ["c1"])
+})
+
+test("daily reminds only due owners, retries failed sends and skips the origin lookup when done", async () => {
+  const scheduledAt = new Date("2026-12-27T05:00:00Z")
+  const now = scheduledAt.getTime()
+  const day = 86400000
+  sqlite.exec(`
+    DELETE FROM connection;
+    INSERT INTO user (id, name, email, email_verified, created_at, updated_at) VALUES ('other', 'Other', 'other@example.com', 1, 0, 0);
+    INSERT INTO connection (id, household_id, owner_id, provider, name, status, consent_expires_at, reminded_at) VALUES
+      ('first', 'hh', 'u1', 'enable_banking', 'A', 'active', ${now + day}, NULL),
+      ('due', 'hh', 'other', 'enable_banking', 'B', 'active', ${now + 7 * day}, ${now - 6 * day}),
+      ('recent', 'hh', 'other', 'enable_banking', 'C', 'active', ${now + day}, ${now - 6 * day + 1});
+  `)
+  const recipients = []
+  world.origins = 0
+  world.send = async ({ to }) => {
+    recipients.push(to)
+    if (to === "ada@example.com" && world.origins === 1) throw new Error("offline")
+  }
+  assert.equal((await daily.handler({ scheduledAt })).failures, 1)
+  assert.deepEqual(recipients.sort(), ["ada@example.com", "other@example.com"])
+  recipients.length = 0
+  assert.equal((await daily.handler({ scheduledAt })).failures, 0)
+  assert.deepEqual(recipients, ["ada@example.com"])
+  assert.equal((await daily.handler({ scheduledAt })).failures, 0)
+  assert.equal(world.origins, 2)
+  assert.equal(recipients.length, 1)
 })
