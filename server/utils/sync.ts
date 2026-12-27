@@ -539,12 +539,19 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
 
     // Transfers first: a move between two accounts often arrives with the second account's sync.
     const step = (name: string, run: () => Promise<unknown>) =>
-      run().catch((error) => log.warn(`${name} failed`, { sync: { failedStep: name, stepError: errorMessage(error) } }))
-    if (touched.length) await step("Transfer detection", () => detectTransfers(row.householdId))
+      run().catch((error) => {
+        if (error instanceof SyncLeaseBusy) throw error
+        log.warn(`${name} failed`, { sync: { failedStep: name, stepError: errorMessage(error) } })
+      })
+    if (touched.length) await step("Transfer detection", () => detectTransfers(row.householdId, context.currentDelivery))
     // AI after rules and transfers, for what they left uncategorized; recurring detection then sees its categories. Never
     // hidden rows, nor a private account's through the household's key (`AiRows` in ai-categorize.ts).
     if (touched.length)
-      await step("AI categories", () => categorizeWithAi(row.householdId, { accounts: inArray(financialAccount.id, touched) }, { limit: SYNC_LIMIT, log }))
+      await step("AI categories", () => categorizeWithAi(row.householdId, { accounts: inArray(financialAccount.id, touched) }, {
+        limit: SYNC_LIMIT,
+        log,
+        delivery: leaseId ? { current, checkLease } : undefined,
+      }))
     if (touched.length) await step("Recurring detection", () => detectRecurring(row.householdId, touched))
     // The first sync brings a year of history: give its accounts a balance chart from it.
     if (initial) for (const accountId of backfill) await step("Snapshot backfill", () => backfillSnapshots(accountId))

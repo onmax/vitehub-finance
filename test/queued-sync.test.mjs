@@ -68,6 +68,8 @@ const world = (globalThis.__QUEUED_SYNC__ = {
 })
 
 const mocks = {
+  "nitro/runtime-config": "export const useRuntimeConfig = () => ({ public: { demo: false } })",
+  "./ai-gateway": "export const routeFor = async () => globalThis.__QUEUED_SYNC__.route",
   // Node does not load the translation JSON without import attributes.
   "./translate": "export const translator = async () => code => code",
   "../../utils/identity": "export const requireMember = () => ({userId:'u1',householdId:'hh'})",
@@ -131,7 +133,7 @@ async function deliveryAction(body, attempts) {
 }
 
 beforeEach(() => {
-  Object.assign(world, { messages: [], sendError: undefined, bank: async () => ({ accounts: [] }) })
+  Object.assign(world, { route: null, messages: [], sendError: undefined, bank: async () => ({ accounts: [] }) })
   sqlite.exec("DELETE FROM connection; INSERT INTO connection (id, household_id, owner_id, provider, name, status, credentials) VALUES ('c1', 'hh', 'u1', 'kraken', 'Kraken', 'active', 'sealed')")
 })
 
@@ -386,6 +388,70 @@ for (const stage of ["insert", "update"]) {
       assert.equal(JSON.parse(row.payment).sourceId, "new")
       if (stage === "update") assert.deepEqual([row.hidden, row.excluded, row.note], [1, 1, "mine"])
     }
+  })
+}
+
+const categoryAccount = (count, description = "Lunch") => ({
+  externalId: "cash", name: "Cash", kind: "checking", currency: "EUR", balanceMinor: 100,
+  transactions: Array.from({ length: count }, (_, i) => ({
+    date: new Date().toISOString().slice(0, 10), amountMinor: -100, description, currency: "EUR", dedupeKey: `meal-${i}`,
+  })),
+})
+const categoryRows = `FROM "transaction" WHERE account_id IN (SELECT id FROM financial_account WHERE connection_id = 'c1')`
+const answers = (state, choice, confidence) => [null, Object.fromEntries(state.transactions.flatMap((_, i) => [
+  [`category_${i}`, { choice, confidence }], [`fits_${i}`, { chance: 1 }],
+]))]
+
+test("delayed transfer detection cannot overwrite a category chosen during the retry", async () => {
+  sqlite.exec("INSERT INTO category (id, household_id, name) VALUES ('manual', 'hh', 'Manual')")
+  const deposit = categoryAccount(1)
+  deposit.externalId = "savings"
+  deposit.transactions[0].amountMinor = 100
+  world.bank = async () => ({ accounts: [categoryAccount(91, "Top-up from card"), deposit] })
+  await dispatchSync("c1", "manual")
+  const [message] = world.messages
+  let retry
+  world.beforeBatch = async (sql) => {
+    if (!sql.startsWith('update "transaction"')) return
+    world.beforeBatch = undefined
+    sqlite.exec("DELETE FROM vitehub_leases")
+    world.bank = async () => ({ accounts: [] })
+    retry = await deliveryAction(message, 2)
+    sqlite.exec(`UPDATE "transaction" SET category_id = 'manual', category_source = 'manual', category_locked = 1
+      WHERE id IN (SELECT id ${categoryRows})`)
+  }
+  const late = await deliveryAction(message, 1)
+  assert.deepEqual(retry, ["ack"])
+  assert.deepEqual(late, [900])
+  assert.equal(sqlite.prepare(`SELECT count(*) n ${categoryRows} AND category_id = 'manual' AND transfer_id IS NULL`).get().n, 92)
+})
+
+for (const [sure, count] of [[true, 101], [false, 101], [true, 60], [false, 60]]) {
+  test(`a delayed AI ${sure ? "category" : "guess"} preserves the retry's ${count} answers and stops asking`, async () => {
+    sqlite.exec("INSERT OR IGNORE INTO category (id, household_id, name) VALUES ('food', 'hh', 'Food'), ('travel', 'hh', 'Travel')")
+    world.bank = async () => ({ accounts: [categoryAccount(count)] })
+    const started = Promise.withResolvers()
+    const resume = Promise.withResolvers()
+    let calls = 0
+    world.route = { source: "server", gateway: { async ask(state) {
+      if (++calls === 3) started.resolve()
+      await resume.promise
+      return answers(state, "Travel", sure ? 1 : 0)
+    } } }
+    await dispatchSync("c1", "manual")
+    const [message] = world.messages
+    const late = deliveryAction(message, 1)
+    await Promise.race([started.promise, late])
+    assert.equal(calls, 3)
+    sqlite.exec("DELETE FROM vitehub_leases")
+    world.route = { source: "server", gateway: { ask: async state => answers(state, "Food", sure ? 0 : 1) } }
+    const retry = await deliveryAction(message, 2)
+    resume.resolve()
+    assert.deepEqual(await late, [900])
+    assert.deepEqual(retry, ["ack"])
+    const match = sure ? "category_id IS NULL AND ai_guess_id = 'food'" : "category_id = 'food' AND ai_guess_id IS NULL"
+    const kept = sqlite.prepare(`SELECT count(*) n ${categoryRows} AND ${match}`).get().n
+    assert.deepEqual({ calls, kept }, { calls: 3, kept: count })
   })
 }
 
