@@ -24,6 +24,8 @@ test("row icons follow the layout's accounts without fetching or keeping the pre
   app.mount({})
   assert.equal(marks.length, 100)
   assert.ok(marks.every(mark => mark.value === accounts.value[0]))
+  id.value = null
+  assert.ok(marks.every(mark => mark.value === undefined))
   id.value = "b"
   assert.equal(marks[0].value, accounts.value[1])
 

@@ -43,6 +43,7 @@ interface TransactionFilters {
 
 const DEFAULT_LIMIT = 50
 const MAX_LIMIT = 200
+const SMALL_HISTORY = 2048
 
 const columns = {
   row: transaction,
@@ -190,14 +191,14 @@ export async function searchTransactions(
   const source = selection(who, scope, assigned)
   const where = and(...conditions, shown, after)
   const totalsSource = assigned ? source : { account: source.account, visible: visibleTransactionsByAccount(who, scope) }
+  const textSearch = !filters.account && !filters.review && filters.q?.trim()
   const rowsQuery = () => {
-    const textSearch = !filters.review && filters.q?.trim()
     const needsReview = filters.review === "needs-review" && options.totals !== false
     if (filters.account || !(textSearch || needsReview)) return selectVisible(source, where)
     // A small visible history is cheaper to sort than a household scan through private
     // rows. Cap the probe so it never counts a large history just to choose an index.
     const large = db.select({ id: transaction.id }).from(transaction)
-      .innerJoin(financialAccount, source.account).where(totalsSource.visible).limit(1).offset(2048)
+      .innerJoin(financialAccount, source.account).where(totalsSource.visible).limit(1).offset(SMALL_HISTORY)
     // With every account in scope, text search can stop at the first page in
     // household order. Check account visibility before probing any transaction rows.
     const outsideScope = db.select({ id: financialAccount.id }).from(financialAccount)
@@ -206,9 +207,9 @@ export async function searchTransactions(
     // scanning a partner's private history. Bound the number of pages to merge.
     const many = db.select({ id: financialAccount.id }).from(financialAccount)
       .where(visibleAccounts(who, scope)).limit(1).offset(8)
-    const useHousehold = textSearch
-      ? or(notExists(outsideScope), exists(large))
-      : and(exists(large), or(notExists(outsideScope), exists(many)))
+    const useHousehold = needsReview
+      ? and(exists(large), or(notExists(outsideScope), exists(many)))
+      : !cursor?.manyMatches ? or(notExists(outsideScope), exists(large)) : undefined
     // Keep a single account on its date index even with a long history.
     const household = db.select({ id: financialAccount.householdId }).from(financialAccount)
       .where(and(visibleAccounts(who, scope), useHousehold)).limit(1).offset(1)
@@ -233,7 +234,10 @@ export async function searchTransactions(
   const [rows, totals] = await Promise.all([rowsPromise, totalsPromise])
   const page = rows.slice(0, limit)
   const last = page.at(-1)
-  const nextCursor = rows.length > limit && last ? encodeCursor({ date: last.row.date, id: last.row.id }) : null
+  // A large match count already proves the visible history is large. Carry only
+  // a plan hint across pages without totals. Both plans recheck visibility.
+  const manyMatches = !!textSearch && (options.totals === false ? cursor?.manyMatches : totals.count > SMALL_HISTORY)
+  const nextCursor = rows.length > limit && last ? encodeCursor({ date: last.row.date, id: last.row.id, manyMatches }) : null
 
   const [partner, linked] = await Promise.all([transferPartners(who, page), visibleReimbursements(who, page)])
   return { items: page.map((row) => toTransaction(row, who, partner(row), linked.get(row.row.id) ?? null)), nextCursor, totals }
@@ -482,9 +486,9 @@ function flowConditions(who: Member, options: FlowOptions) {
   )
 }
 
-/** What left visible accounts as transfers (positive, household currency): moves the spending totals leave out. */
-export async function movedOut(who: Member, options: FlowOptions, convert: Converter) {
-  const rows = await db
+/** What left visible accounts as transfers (positive, by currency): moves the spending totals leave out. */
+export async function readMovedOut(who: Member, options: FlowOptions) {
+  return db
     .select({ currency: transaction.currency, outMinor: sql<number>`coalesce(sum(-${allocationAmount}), 0)` })
     .from(transaction)
     .innerJoin(financialAccount, eq(financialAccount.id, transaction.accountId))
@@ -503,6 +507,9 @@ export async function movedOut(who: Member, options: FlowOptions, convert: Conve
       ),
     )
     .groupBy(transaction.currency)
+}
+
+export function movedOut(rows: Awaited<ReturnType<typeof readMovedOut>>, convert: Converter) {
   return rows.reduce((sum, row) => sum + convert(Number(row.outMinor), row.currency), 0)
 }
 
@@ -532,11 +539,14 @@ export function spendingByCategory(rows: Awaited<ReturnType<typeof readSpendingB
 }
 
 /** Net category spending grouped by bank month, in one query for budget history and carry. */
-export async function spendingByMonthCategory(who: Member, options: FlowOptions) {
+export async function spendingByMonthCategory(who: Member, options: FlowOptions & { withPersonal?: boolean }) {
   const start = monthOf(options.from)
   const singleMonth = start === monthOf(options.to)
   const month = singleMonth ? sql<string>`${start}` : sql<string>`substr(${transaction.date}, 1, 7)`
-  return db.select({ month, categoryId: allocationCategory, currency: transaction.currency, outMinor: sql<number>`coalesce(sum(-${allocationAmount}), 0)` })
+  const personalMinor = options.withPersonal
+    ? sql<number | null>`sum(-${allocationAmount}) filter (where ${eq(financialAccount.ownerId, who.userId)})`
+    : sql<null>`null`
+  return db.select({ month, categoryId: allocationCategory, currency: transaction.currency, outMinor: sql<number>`coalesce(sum(-${allocationAmount}), 0)`, personalMinor })
     .from(transaction)
     .innerJoin(financialAccount, eq(financialAccount.id, transaction.accountId))
     .leftJoin(transactionReview, eq(transactionReview.transactionId, transaction.id))
@@ -557,10 +567,9 @@ export function monthlyTotals(rows: Awaited<ReturnType<typeof spendingByMonthCat
   return months
 }
 
-/** Money in and out (both positive, household currency) per category between two dates, without transfers. */
-export async function flowByCategory(who: Member, options: FlowOptions, convert: Converter) {
-  const totals = new Map<string | null, { inMinor: number; outMinor: number }>()
-  const rows = await db
+/** Money in and out (both positive, by currency) per category between two dates, without transfers. */
+export async function readFlowByCategory(who: Member, options: FlowOptions) {
+  return db
     .select({
       categoryId: allocationCategory,
       currency: transaction.currency,
@@ -574,6 +583,10 @@ export async function flowByCategory(who: Member, options: FlowOptions, convert:
     .leftJoin(category, eq(category.id, allocationCategory))
     .where(flowConditions(who, options))
     .groupBy(allocationCategory, transaction.currency)
+}
+
+export function flowByCategory(rows: Awaited<ReturnType<typeof readFlowByCategory>>, convert: Converter) {
+  const totals = new Map<string | null, { inMinor: number; outMinor: number }>()
   for (const row of rows) {
     const current = totals.get(row.categoryId) ?? { inMinor: 0, outMinor: 0 }
     current.inMinor += convert(Number(row.inMinor), row.currency)

@@ -38,9 +38,11 @@ const track = async (fn) => {
 }
 
 let dropReviewRead = false
+let concurrentDismissalReads = 0
 const reads = []
 function statement(sqlStr, bound = []) {
   if (!bound.length) reads.push(sqlStr)
+  if (bound.length && sqlStr.includes('from "alert_dismissal"') && sqlStr.includes("json_each")) concurrentDismissalReads = active
   assert.ok(bound.length <= 100, "D1 limits a statement to 100 parameters")
   return {
     bind: (...params) => statement(sqlStr, params),
@@ -116,7 +118,7 @@ const { listRules, listRuleSuggestions } = await import("../server/utils/rules.t
 const { createGoal, listGoals, updateGoal } = await import("../server/utils/goals.ts")
 const { moneyFlow } = await import("../server/utils/flow.ts")
 const { listBudgets } = await import("../server/utils/budgets.ts")
-const { listAlerts } = await import("../server/utils/alerts.ts")
+const { dismissAlert, listAlerts, restoreAlert, saveAlertSettings } = await import("../server/utils/alerts.ts")
 const { overview } = await import("../server/utils/overview.ts")
 const { recurringOverview } = await import("../server/utils/recurring.ts")
 const { forecast } = await import("../server/utils/forecast.ts")
@@ -196,6 +198,7 @@ test("setup counts reviews in one pass over visible accounts", async (t) => {
   sqlite.exec("SAVEPOINT inbox")
   t.after(() => sqlite.exec("ROLLBACK TO inbox; RELEASE inbox"))
   sqlite.exec(`
+    INSERT INTO budget (id, household_id, owner_id, category_id, amount_minor, created_at) VALUES ('personal', 'hh', 'u1', 'cat-food', 5000, 0);
     INSERT INTO user (id, name, email, email_verified, created_at, updated_at) VALUES ('partner', 'Bea', 'bea@example.org', 1, 1, 1);
     INSERT INTO financial_account (id, household_id, owner_id, name, kind, currency, balance_minor, visibility, created_at)
       VALUES ('shared', 'hh', 'partner', 'Shared', 'checking', 'EUR', 0, 'household', 1),
@@ -294,6 +297,63 @@ test("startup reads recurring payments once and matches the full forecast and ca
   assert.equal(alert("low_balance").balanceMinor, ahead.days.find(day => day.date > ahead.today && day.balanceMinor < 0).balanceMinor)
 })
 
+test("payment dismissal lookups overlap other reads past the cutoff and keep budget dismissals", async (t) => {
+  sqlite.exec("SAVEPOINT mixed")
+  t.after(() => sqlite.exec("ROLLBACK TO mixed; RELEASE mixed"))
+  sqlite.exec(`
+    UPDATE "transaction" SET date = date('now'), amount_minor = -58000;
+    UPDATE budget_version SET effective_month = strftime('%Y-%m','now');
+    WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<1022)
+    INSERT INTO alert_dismissal(user_id, key) SELECT 'u1', 'transaction:old-' || i FROM seq;
+  `)
+  const { alerts } = await listAlerts(who)
+  assert.deepEqual(alerts.map(row => row.kind), ["budget", "large_transaction"])
+  for (const alert of alerts) await dismissAlert(who, alert.key)
+  concurrentDismissalReads = 0
+  const expected = await listAlerts(who)
+  assert.equal(expected.open, 0)
+  assert.equal(concurrentDismissalReads, 0)
+  await dismissAlert(who, "transaction:old-last")
+  assert.deepEqual(await listAlerts(who), expected)
+  assert.ok(concurrentDismissalReads > 0)
+
+  sqlite.exec("UPDATE alert_dismissal SET key = 'budget:' || key WHERE key LIKE 'transaction:old-%'")
+  await dismissAlert(who, "budget:old-last")
+  assert.deepEqual(await listAlerts(who), expected)
+})
+
+test("long dismissal histories only load a bounded sample and current matches for this person", async (t) => {
+  sqlite.exec("SAVEPOINT dismissals")
+  t.after(() => sqlite.exec("ROLLBACK TO dismissals; RELEASE dismissals"))
+  sqlite.exec(`
+    UPDATE "transaction" SET date = date('now'), amount_minor = -58000;
+    WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<12000)
+    INSERT INTO alert_dismissal(user_id, key) SELECT 'u1', 'transaction:old-' || i FROM seq;
+  `)
+  const key = "transaction:tx-1"
+  await dismissAlert(who, key)
+  const { created_at } = sqlite.prepare("SELECT created_at FROM alert_dismissal WHERE key = ?").get(key)
+  resetTracking()
+  const result = await listAlerts(who)
+  assert.ok(rowsRead < 1200)
+  assert.equal(result.alerts.find(row => row.key === key).dismissedAt, new Date(created_at).toISOString())
+  const partner = await listAlerts({ ...who, userId: "u2" })
+  assert.equal(partner.alerts.find(row => row.key === key).dismissedAt, null)
+  const settings = {
+    budget: { enabled: false, percent: 90 },
+    lowBalance: { enabled: false, thresholdMinor: 0 },
+    largeTransaction: { enabled: false, thresholdMinor: 50000 },
+    priceIncrease: { enabled: false },
+  }
+  await saveAlertSettings(who, settings)
+  assert.deepEqual((await listAlerts(who)).alerts, [])
+  settings.largeTransaction.enabled = true
+  await saveAlertSettings(who, settings)
+  assert.equal((await listAlerts(who)).open, 0)
+  await restoreAlert(who, key)
+  assert.equal((await listAlerts(who)).open, 1)
+})
+
 test("foreign payments hidden from a member do not trigger FX, and visible ones retry after an outage", async (t) => {
   sqlite.exec("SAVEPOINT payments")
   t.after(() => {
@@ -368,6 +428,7 @@ test("MCP spending only looks up rates for visible outflows in another currency"
   sqlite.exec(`
     UPDATE household_settings SET currency = 'NOK';
     UPDATE "transaction" SET currency = 'NOK';
+    INSERT INTO budget (id, household_id, owner_id, category_id, amount_minor, created_at) VALUES ('personal', 'hh', 'u1', 'cat-food', 5000, 0);
     INSERT INTO user (id, name, email, email_verified, created_at, updated_at) VALUES ('partner', 'Bea', 'bea@example.org', 1, 1, 1);
     INSERT INTO financial_account (id, household_id, owner_id, name, kind, currency, balance_minor, visibility, created_at)
       VALUES ('shared', 'hh', 'partner', 'Shared', 'checking', 'NOK', 0, 'household', 1),
@@ -457,6 +518,50 @@ test("only active, reviewed goals with visible foreign funding need rates", asyn
   assert.equal(fxReads.filter(base => base === "NZD").length, 2)
 })
 
+test("monthly totals need rates only for visible foreign spending, transfers or budget history", async (t) => {
+  sqlite.exec("SAVEPOINT monthly")
+  t.after(() => {
+    offline = false
+    sqlite.exec("ROLLBACK TO monthly; RELEASE monthly")
+  })
+  sqlite.exec(`
+    UPDATE household_settings SET currency = 'MXN';
+    UPDATE financial_account SET currency = 'MXN';
+    UPDATE "transaction" SET currency = 'MXN';
+    INSERT INTO category (id, household_id, name, kind, icon, color) VALUES ('move', 'hh', 'Move', 'transfer', 'home', 'primary');
+    INSERT INTO "transaction" (id, household_id, account_id, dedupe_key, date, amount_minor, currency, description, category_id, status, excluded, hidden, created_at)
+      VALUES ('transfer', 'hh', 'acc-1', 'transfer', '2026-02-01', -1002, 'USD', 'Move', 'move', 'booked', 0, 1, 0);
+  `)
+  const partner = { ...who, userId: "u2" }
+  for (const read of [moneyFlow, listBudgets]) {
+    assert.equal((await read(partner, "household", "2026-02")).movedMinor, 0)
+    assert.equal((await read(partner, "me", "2026-02")).movedMinor, 0)
+  }
+  assert.ok(!fxReads.includes("MXN"))
+  offline = true
+  assert.equal((await listBudgets(who, "me", "2026-02")).movedMinor, 1002)
+  offline = false
+  const flow = await moneyFlow(who, "me", "2026-02")
+  assert.equal(flow.movedMinor, 501)
+  assert.equal(flow.outMinor, 4500)
+  assert.equal((await listBudgets(who, "me", "2026-02")).movedMinor, 501)
+  assert.equal(fxReads.filter(base => base === "MXN").length, 2)
+
+  sqlite.exec(`
+    UPDATE household_settings SET currency = 'JPY';
+    UPDATE financial_account SET currency = 'JPY';
+    UPDATE "transaction" SET currency = 'JPY' WHERE id = 'tx-1';
+    UPDATE "transaction" SET category_id = 'cat-food', date = '2026-01-01' WHERE id = 'transfer';
+    UPDATE budget_version SET effective_month = '2026-01', carry_enabled = 1;
+  `)
+  assert.equal((await moneyFlow(who, "household", "2026-02")).outMinor, 4500)
+  assert.ok(!fxReads.includes("JPY"))
+  const budgets = await listBudgets(who, "household", "2026-02")
+  assert.equal(budgets.items[0].carriedMinor, 29995)
+  assert.equal(budgets.suggestions.personal[0].amountMinor, 5)
+  assert.equal((await moneyFlow(who, "household", "2026-01")).outMinor, 5)
+})
+
 test("listGoals, moneyFlow, and listBudgets fan out independent database reads in parallel", async () => {
   resetTracking()
   const goals = await listGoals(who)
@@ -467,7 +572,7 @@ test("listGoals, moneyFlow, and listBudgets fan out independent database reads i
 
   resetTracking()
   const flow = await moneyFlow(who, "household", "2026-02")
-  assert.equal(maxParallel, 2)
+  assert.equal(maxParallel, 4)
   assert.equal(flow.currency, "EUR")
   assert.equal(flow.outMinor, 4500)
 
@@ -561,6 +666,33 @@ test("budget histories keep personal carry, scheduled changes and unversioned li
   assert.equal(personal.nextChangeMonth, "2026-03")
   assert.equal(february.items.find(b => b.id === "b-1").availableMinor, 30000)
   assert.deepEqual(february.scheduled, [])
+})
+
+test("one spending scan keeps partner refunds and activity out of personal budgets", async (t) => {
+  sqlite.exec("SAVEPOINT joint")
+  t.after(() => sqlite.exec("ROLLBACK TO joint; RELEASE joint"))
+  sqlite.exec(`
+    INSERT INTO budget (id, household_id, owner_id, category_id, amount_minor, created_at) VALUES ('personal', 'hh', 'u1', 'cat-food', 5000, 0);
+    INSERT INTO user (id, name, email, email_verified, created_at, updated_at) VALUES ('partner', 'Partner', 'partner@example.com', 1, 0, 0);
+    INSERT INTO financial_account (id, household_id, owner_id, name, kind, currency, balance_minor, visibility, created_at)
+      VALUES ('joint', 'hh', 'partner', 'Shared', 'checking', 'EUR', 100, 'household', 0);
+    INSERT INTO "transaction" (id, household_id, account_id, dedupe_key, date, amount_minor, currency, description, category_id, status, excluded, hidden, created_at) VALUES
+      ('prior', 'hh', 'joint', 'prior', '2025-12-10', -100, 'EUR', 'Prior', 'cat-food', 'booked', 0, 0, 0),
+      ('refund', 'hh', 'joint', 'refund', '2026-02-05', 5000, 'EUR', 'Refund', 'cat-food', 'booked', 0, 0, 0),
+      ('march', 'hh', 'joint', 'march', '2026-03-05', -1200, 'EUR', 'March', 'cat-food', 'booked', 0, 0, 0),
+      ('hidden', 'hh', 'joint', 'hidden', '2026-03-05', -1000, 'EUR', 'Hidden', 'cat-food', 'booked', 0, 1, 0),
+      ('april', 'hh', 'acc-1', 'april', '2026-04-05', -900, 'EUR', 'April', 'cat-food', 'booked', 0, 0, 0);
+  `)
+  reads.length = 0
+  const joint = await listBudgets(who, "household", "2026-05")
+  assert.equal(reads.filter(query => query.includes("json_each") && query.includes("substr")).length, 1)
+  assert.deepEqual(joint.suggestions.household, [{ categoryId: "cat-food", amountMinor: 700, sampleMonths: ["2026-02", "2026-03", "2026-04"] }])
+  assert.deepEqual(joint.suggestions.personal, [{ categoryId: "cat-food", amountMinor: 900, sampleMonths: ["2026-04"] }])
+  assert.deepEqual((await listBudgets(who, "me", "2026-05")).suggestions.household, joint.suggestions.personal)
+  const february = await listBudgets(who, "household", "2026-02")
+  assert.equal(february.items.find(item => !item.ownerId).spentMinor, 0)
+  assert.equal(february.items.find(item => item.ownerId).spentMinor, 4500)
+  assert.equal((await listBudgets(who, "me", "2026-02")).items[0].spentMinor, 4500)
 })
 
 test("budget suggestions use recent full months with activity, and any older transaction completes the first one", async () => {

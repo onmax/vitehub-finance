@@ -18,7 +18,10 @@ export function provideAccountMarks(accounts: Ref<AccountSummary[]>, status: Ref
   provide(accountMarks, computed(() => status.value === "success" ? new Map(accounts.value.map((account) => [account.id, account])) : undefined))
 }
 
-export function useAccountMark(id: () => string) {
+export function useAccountMark(id: () => string | null) {
   const marks = inject(accountMarks)
-  return computed(() => marks?.value?.get(id()))
+  return computed(() => {
+    const accountId = id()
+    return accountId ? marks?.value?.get(accountId) : undefined
+  })
 }

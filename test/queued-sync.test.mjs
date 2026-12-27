@@ -88,8 +88,8 @@ const mocks = {
   "../providers/index": "export const WALLET_PROVIDERS = []; export const providerFor = () => () => globalThis.__QUEUED_SYNC__.bank()",
   // Node can't strip these files' parameter properties.
   "../providers/types": "export class ProviderError extends Error { constructor(code, message) { super(message); this.code = code } } export const providerMessageCode = () => 'providerUnavailable'; export const USER_AGENT = 'test'",
-  "../providers/enable-banking": "export const sessionDigest = async () => ''; export const listBanks = async () => []; export const startAuth = async () => ({}); export const bankApplication = async () => ({}); export const createSession = async () => ({}); export const deleteSession = async () => {}",
-  "./crypto": "export const unseal = async () => ({}); export const seal = async () => 'sealed'",
+  "../providers/enable-banking": "export const sessionDigest = async () => 'sha256:digest'; export const listBanks = async () => []; export const startAuth = async () => ({}); export const bankApplication = async () => ({}); export const createSession = async () => ({}); export const deleteSession = async () => {}",
+  "./crypto": "export const unseal = async () => ({ sessionId: 'legacy' }); export const seal = async () => 'sealed'",
 }
 const hooks = registerHooks({
   resolve(specifier, context, next) {
@@ -106,6 +106,17 @@ const hooks = registerHooks({
 const { dispatchSync } = await import("../server/dispatch/queue.ts")
 const { default: queue } = await import("../server/queues/sync.ts")
 const { default: status } = await import("../server/api/sync/status.get.ts")
+Object.assign(mocks, {
+  "vite-hub/schedule": "export const defineSchedule = x => x",
+  "#dispatch": "export const dispatchSync = async () => {}",
+  "../demo/seed": "export const seedDemo = async () => {}",
+  "../utils/translate": mocks["./translate"],
+  "../utils/connections": "export const errorMessage = String; export const knownOrigin = async () => { globalThis.__QUEUED_SYNC__.origins++; return 'https://example.invalid' }",
+  "../utils/mail": "export const sendEmail = message => globalThis.__QUEUED_SYNC__.send(message)",
+  "../utils/holdings": "export const revalueManualHoldings = async () => {}",
+  "../utils/transfers": "export const transferHouseholds = async () => []; export const detectTransfers = async () => {}",
+})
+const { default: daily } = await import("../server/schedules/daily.ts")
 hooks.deregister()
 
 sqlite.exec(`
@@ -674,6 +685,136 @@ test("a revoked connection drops a stalled retry and keeps its failure history",
   assert.deepEqual(runs(), [{ id: message.runId, status: "failed" }])
 })
 
+async function stalledRetry(change, result) {
+  world.bank = async () => { throw new Error("Temporary outage") }
+  await dispatchSync("c1", "manual")
+  const [message] = world.messages
+  assert.deepEqual(await deliveryAction(message, 1), [300])
+  const started = Promise.withResolvers()
+  const provider = Promise.withResolvers()
+  world.bank = () => {
+    started.resolve()
+    return provider.promise
+  }
+  const retry = deliveryAction(message, 2)
+  await started.promise
+  await change()
+  if (result instanceof Error) provider.reject(result)
+  else provider.resolve(result)
+  return retry
+}
+
+for (const change of ["disconnect", "relink", "relink with late failure", "revoke"]) {
+  test(`stalled retry ignores a provider response after ${change}`, async () => {
+    const disconnected = change === "disconnect"
+    const revoked = change === "revoke"
+    const account = { externalId: "old", name: "Old", kind: "checking", currency: "EUR", balanceMinor: 500 }
+    const action = await stalledRetry(() => {
+      if (disconnected) sqlite.exec("DELETE FROM connection WHERE id = 'c1'")
+      else if (revoked) sqlite.exec("UPDATE connection SET status = 'revoked' WHERE id = 'c1'")
+      else sqlite.exec("UPDATE connection SET credentials = 'replacement', status = 'active', last_error = NULL WHERE id = 'c1'")
+    }, change.endsWith("failure") ? new Error("Old provider failed") : { accounts: [account] })
+    const row = sqlite.prepare("SELECT status, last_synced_at FROM connection WHERE id = 'c1'").get()
+    const accounts = sqlite.prepare("SELECT count(*) n FROM financial_account WHERE connection_id = 'c1'").get().n
+    assert.deepEqual({ action, accounts, status: row?.status, synced: row?.last_synced_at, history: runs().map(run => run.status) }, {
+      action: ["ack"], accounts: 0, status: disconnected ? undefined : revoked ? "revoked" : "active",
+      synced: disconnected ? undefined : null, history: disconnected ? [] : ["failed"],
+    })
+  })
+}
+
+for (const stage of ["relink before insert", "relink before update", "disconnect before insert"]) {
+  test(`a stalled retry cannot write after a ${stage}`, async () => {
+    const account = { externalId: "cash", name: "Cash", kind: "checking", currency: "EUR", balanceMinor: 100 }
+    const existing = stage.endsWith("update")
+    const disconnected = stage.startsWith("disconnect")
+    if (existing) {
+      world.bank = async () => ({ accounts: [account] })
+      await dispatchSync("c1", "manual")
+      await deliver()
+    }
+    const action = await stalledRetry(() => {
+      const hook = existing ? "beforeBatch" : "beforeAccountInsert"
+      world[hook] = () => {
+        world[hook] = undefined
+        sqlite.exec(disconnected ? "DELETE FROM connection WHERE id = 'c1'" : "UPDATE connection SET credentials = 'replacement', status = 'active'")
+      }
+    }, { accounts: [{ ...account, balanceMinor: 900 }] })
+    const balances = sqlite.prepare("SELECT balance_minor FROM financial_account WHERE connection_id = 'c1'").all().map(row => row.balance_minor)
+    const snapshots = sqlite.prepare("SELECT balance_minor FROM balance_snapshot WHERE account_id IN (SELECT id FROM financial_account WHERE connection_id = 'c1')").all().map(row => row.balance_minor)
+    const expected = existing ? [100] : []
+    assert.deepEqual({ action, balances, snapshots, runs: runs().map(run => run.status) }, {
+      action: ["ack"], balances: expected, snapshots: expected,
+      runs: disconnected ? [] : existing ? ["succeeded", "failed"] : ["failed"],
+    })
+  })
+}
+
+test("a relink just before completion keeps the new credentials and drops the stale run", async () => {
+  const action = await stalledRetry(() => {
+    world.beforeBatch = () => {
+      world.beforeBatch = undefined
+      sqlite.exec("UPDATE connection SET credentials = 'replacement', status = 'active'")
+    }
+  }, { accounts: [], credentials: { sessionId: "old" } })
+  assert.deepEqual(action, ["ack"])
+  assert.equal(sqlite.prepare("SELECT credentials FROM connection").get().credentials, "replacement")
+  assert.deepEqual(runs().map(run => run.status), ["failed"])
+})
+
+test("a manual delivery can migrate a raw bank session and rotate credentials", async () => {
+  sqlite.exec("UPDATE connection SET provider = 'enable_banking', external_id = 'legacy', credentials = 'original'")
+  world.bank = async () => ({ credentials: { sessionId: "fresh" }, accounts: [
+    { externalId: "cash", name: "Cash", kind: "checking", currency: "EUR", balanceMinor: 100 },
+  ] })
+  await dispatchSync("c1", "manual")
+  await deliver()
+  const row = sqlite.prepare("SELECT external_id, credentials FROM connection").get()
+  assert.deepEqual({ ...row }, { external_id: "sha256:digest", credentials: "sealed" })
+  assert.equal(sqlite.prepare("SELECT balance_minor FROM financial_account WHERE connection_id = 'c1'").get().balance_minor, 100)
+  assert.deepEqual(runs().map(run => run.status), ["succeeded"])
+})
+
+test("stalled retry skips a removed account and refreshes the surviving account", async () => {
+  const account = { externalId: "removed", name: "Cash", kind: "checking", currency: "EUR", balanceMinor: 100 }
+  const other = { ...account, externalId: "other" }
+  world.bank = async () => ({ accounts: [account, other] })
+  await dispatchSync("c1", "manual")
+  await deliver()
+  const action = await stalledRetry(() => {
+    sqlite.exec("DELETE FROM financial_account WHERE connection_id = 'c1' AND external_id = 'removed'")
+  }, { accounts: [account, { ...other, balanceMinor: 200 }] })
+  assert.deepEqual(action, ["ack"])
+  const balances = sqlite.prepare("SELECT external_id, balance_minor FROM financial_account WHERE connection_id = 'c1' ORDER BY external_id")
+  balances.setReturnArrays(true)
+  assert.deepEqual(balances.all(), [["other", 200]])
+  world.bank = async () => ({ accounts: [account, other] })
+  await dispatchSync("c1", "manual")
+  await deliver(world.messages.at(-1))
+  assert.deepEqual(balances.all(), [["other", 100], ["removed", 100]])
+})
+
+test("stalled retry cleanup leaves a new delivery using the replacement credentials running", async () => {
+  const started = Promise.withResolvers()
+  const provider = Promise.withResolvers()
+  let next
+  const late = await stalledRetry(async () => {
+    sqlite.exec("UPDATE connection SET credentials = 'replacement', status = 'active'; DELETE FROM vitehub_leases")
+    world.bank = () => {
+      started.resolve()
+      return provider.promise
+    }
+    next = deliveryAction(world.messages[0], 3)
+    await started.promise
+  }, { accounts: [] })
+  const during = runs().map(run => run.status)
+  provider.resolve({ accounts: [] })
+  assert.deepEqual(await next, ["ack"])
+  assert.deepEqual(late, ["ack"])
+  assert.deepEqual(during, ["failed", "running"])
+  assert.deepEqual(runs().map(run => run.status), ["failed", "succeeded"])
+})
+
 test("deleting a connection before a retry acknowledges it without fetching again", async () => {
   await dispatchSync("c1", "manual")
   const [message] = world.messages
@@ -754,4 +895,32 @@ test("status and warnings respect account visibility and personal scope", async 
   assert.equal(mine.connections, 1)
   assert.deepEqual(mine.syncing, [])
   assert.deepEqual(mine.attention.map(row => row.id), ["c1"])
+})
+
+test("daily reminds only due owners, retries failed sends and skips the origin lookup when done", async () => {
+  const scheduledAt = new Date("2026-12-27T05:00:00Z")
+  const now = scheduledAt.getTime()
+  const day = 86400000
+  sqlite.exec(`
+    DELETE FROM connection;
+    INSERT INTO user (id, name, email, email_verified, created_at, updated_at) VALUES ('other', 'Other', 'other@example.com', 1, 0, 0);
+    INSERT INTO connection (id, household_id, owner_id, provider, name, status, consent_expires_at, reminded_at) VALUES
+      ('first', 'hh', 'u1', 'enable_banking', 'A', 'active', ${now + day}, NULL),
+      ('due', 'hh', 'other', 'enable_banking', 'B', 'active', ${now + 7 * day}, ${now - 6 * day}),
+      ('recent', 'hh', 'other', 'enable_banking', 'C', 'active', ${now + day}, ${now - 6 * day + 1});
+  `)
+  const recipients = []
+  world.origins = 0
+  world.send = async ({ to }) => {
+    recipients.push(to)
+    if (to === "ada@example.com" && world.origins === 1) throw new Error("offline")
+  }
+  assert.equal((await daily.handler({ scheduledAt })).failures, 1)
+  assert.deepEqual(recipients.sort(), ["ada@example.com", "other@example.com"])
+  recipients.length = 0
+  assert.equal((await daily.handler({ scheduledAt })).failures, 0)
+  assert.deepEqual(recipients, ["ada@example.com"])
+  assert.equal((await daily.handler({ scheduledAt })).failures, 0)
+  assert.equal(world.origins, 2)
+  assert.equal(recipients.length, 1)
 })
