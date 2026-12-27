@@ -198,6 +198,7 @@ test("setup counts reviews in one pass over visible accounts", async (t) => {
   sqlite.exec("SAVEPOINT inbox")
   t.after(() => sqlite.exec("ROLLBACK TO inbox; RELEASE inbox"))
   sqlite.exec(`
+    INSERT INTO budget (id, household_id, owner_id, category_id, amount_minor, created_at) VALUES ('personal', 'hh', 'u1', 'cat-food', 5000, 0);
     INSERT INTO user (id, name, email, email_verified, created_at, updated_at) VALUES ('partner', 'Bea', 'bea@example.org', 1, 1, 1);
     INSERT INTO financial_account (id, household_id, owner_id, name, kind, currency, balance_minor, visibility, created_at)
       VALUES ('shared', 'hh', 'partner', 'Shared', 'checking', 'EUR', 0, 'household', 1),
@@ -427,6 +428,7 @@ test("MCP spending only looks up rates for visible outflows in another currency"
   sqlite.exec(`
     UPDATE household_settings SET currency = 'NOK';
     UPDATE "transaction" SET currency = 'NOK';
+    INSERT INTO budget (id, household_id, owner_id, category_id, amount_minor, created_at) VALUES ('personal', 'hh', 'u1', 'cat-food', 5000, 0);
     INSERT INTO user (id, name, email, email_verified, created_at, updated_at) VALUES ('partner', 'Bea', 'bea@example.org', 1, 1, 1);
     INSERT INTO financial_account (id, household_id, owner_id, name, kind, currency, balance_minor, visibility, created_at)
       VALUES ('shared', 'hh', 'partner', 'Shared', 'checking', 'NOK', 0, 'household', 1),
@@ -664,6 +666,33 @@ test("budget histories keep personal carry, scheduled changes and unversioned li
   assert.equal(personal.nextChangeMonth, "2026-03")
   assert.equal(february.items.find(b => b.id === "b-1").availableMinor, 30000)
   assert.deepEqual(february.scheduled, [])
+})
+
+test("one spending scan keeps partner refunds and activity out of personal budgets", async (t) => {
+  sqlite.exec("SAVEPOINT joint")
+  t.after(() => sqlite.exec("ROLLBACK TO joint; RELEASE joint"))
+  sqlite.exec(`
+    INSERT INTO budget (id, household_id, owner_id, category_id, amount_minor, created_at) VALUES ('personal', 'hh', 'u1', 'cat-food', 5000, 0);
+    INSERT INTO user (id, name, email, email_verified, created_at, updated_at) VALUES ('partner', 'Partner', 'partner@example.com', 1, 0, 0);
+    INSERT INTO financial_account (id, household_id, owner_id, name, kind, currency, balance_minor, visibility, created_at)
+      VALUES ('joint', 'hh', 'partner', 'Shared', 'checking', 'EUR', 100, 'household', 0);
+    INSERT INTO "transaction" (id, household_id, account_id, dedupe_key, date, amount_minor, currency, description, category_id, status, excluded, hidden, created_at) VALUES
+      ('prior', 'hh', 'joint', 'prior', '2025-12-10', -100, 'EUR', 'Prior', 'cat-food', 'booked', 0, 0, 0),
+      ('refund', 'hh', 'joint', 'refund', '2026-02-05', 5000, 'EUR', 'Refund', 'cat-food', 'booked', 0, 0, 0),
+      ('march', 'hh', 'joint', 'march', '2026-03-05', -1200, 'EUR', 'March', 'cat-food', 'booked', 0, 0, 0),
+      ('hidden', 'hh', 'joint', 'hidden', '2026-03-05', -1000, 'EUR', 'Hidden', 'cat-food', 'booked', 0, 1, 0),
+      ('april', 'hh', 'acc-1', 'april', '2026-04-05', -900, 'EUR', 'April', 'cat-food', 'booked', 0, 0, 0);
+  `)
+  reads.length = 0
+  const joint = await listBudgets(who, "household", "2026-05")
+  assert.equal(reads.filter(query => query.includes("json_each") && query.includes("substr")).length, 1)
+  assert.deepEqual(joint.suggestions.household, [{ categoryId: "cat-food", amountMinor: 700, sampleMonths: ["2026-02", "2026-03", "2026-04"] }])
+  assert.deepEqual(joint.suggestions.personal, [{ categoryId: "cat-food", amountMinor: 900, sampleMonths: ["2026-04"] }])
+  assert.deepEqual((await listBudgets(who, "me", "2026-05")).suggestions.household, joint.suggestions.personal)
+  const february = await listBudgets(who, "household", "2026-02")
+  assert.equal(february.items.find(item => !item.ownerId).spentMinor, 0)
+  assert.equal(february.items.find(item => item.ownerId).spentMinor, 4500)
+  assert.equal((await listBudgets(who, "me", "2026-02")).items[0].spentMinor, 4500)
 })
 
 test("budget suggestions use recent full months with activity, and any older transaction completes the first one", async () => {

@@ -88,7 +88,7 @@ export async function listAlerts(who: Member): Promise<AlertsResponse> {
   const foreign = (row: { currency: string }) => row.currency !== currency
   const needsRates = payments.some(foreign) || recurring.some(({ row }) => foreign(row)) ||
     ahead?.rows.some(({ account }) => foreign(account)) || ahead?.transactions.some(foreign) ||
-    budgets?.household.some(foreign) || budgets?.personal?.some(foreign)
+    budgets?.household.some(foreign)
   const convert: Converter = needsRates ? await converterTo(currency) : (minor) => minor
   const series = recurringItems(recurring, convert)
   const days = ahead ? buildForecast({ ...projectionInputs(ahead, series, convert), months: 2, history: [] }).days : []
