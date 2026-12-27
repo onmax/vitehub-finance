@@ -457,6 +457,50 @@ test("only active, reviewed goals with visible foreign funding need rates", asyn
   assert.equal(fxReads.filter(base => base === "NZD").length, 2)
 })
 
+test("monthly totals need rates only for visible foreign spending, transfers or budget history", async (t) => {
+  sqlite.exec("SAVEPOINT monthly")
+  t.after(() => {
+    offline = false
+    sqlite.exec("ROLLBACK TO monthly; RELEASE monthly")
+  })
+  sqlite.exec(`
+    UPDATE household_settings SET currency = 'MXN';
+    UPDATE financial_account SET currency = 'MXN';
+    UPDATE "transaction" SET currency = 'MXN';
+    INSERT INTO category (id, household_id, name, kind, icon, color) VALUES ('move', 'hh', 'Move', 'transfer', 'home', 'primary');
+    INSERT INTO "transaction" (id, household_id, account_id, dedupe_key, date, amount_minor, currency, description, category_id, status, excluded, hidden, created_at)
+      VALUES ('transfer', 'hh', 'acc-1', 'transfer', '2026-02-01', -1002, 'USD', 'Move', 'move', 'booked', 0, 1, 0);
+  `)
+  const partner = { ...who, userId: "u2" }
+  for (const read of [moneyFlow, listBudgets]) {
+    assert.equal((await read(partner, "household", "2026-02")).movedMinor, 0)
+    assert.equal((await read(partner, "me", "2026-02")).movedMinor, 0)
+  }
+  assert.ok(!fxReads.includes("MXN"))
+  offline = true
+  assert.equal((await listBudgets(who, "me", "2026-02")).movedMinor, 1002)
+  offline = false
+  const flow = await moneyFlow(who, "me", "2026-02")
+  assert.equal(flow.movedMinor, 501)
+  assert.equal(flow.outMinor, 4500)
+  assert.equal((await listBudgets(who, "me", "2026-02")).movedMinor, 501)
+  assert.equal(fxReads.filter(base => base === "MXN").length, 2)
+
+  sqlite.exec(`
+    UPDATE household_settings SET currency = 'JPY';
+    UPDATE financial_account SET currency = 'JPY';
+    UPDATE "transaction" SET currency = 'JPY' WHERE id = 'tx-1';
+    UPDATE "transaction" SET category_id = 'cat-food', date = '2026-01-01' WHERE id = 'transfer';
+    UPDATE budget_version SET effective_month = '2026-01', carry_enabled = 1;
+  `)
+  assert.equal((await moneyFlow(who, "household", "2026-02")).outMinor, 4500)
+  assert.ok(!fxReads.includes("JPY"))
+  const budgets = await listBudgets(who, "household", "2026-02")
+  assert.equal(budgets.items[0].carriedMinor, 29995)
+  assert.equal(budgets.suggestions.personal[0].amountMinor, 5)
+  assert.equal((await moneyFlow(who, "household", "2026-01")).outMinor, 5)
+})
+
 test("listGoals, moneyFlow, and listBudgets fan out independent database reads in parallel", async () => {
   resetTracking()
   const goals = await listGoals(who)
@@ -467,7 +511,7 @@ test("listGoals, moneyFlow, and listBudgets fan out independent database reads i
 
   resetTracking()
   const flow = await moneyFlow(who, "household", "2026-02")
-  assert.equal(maxParallel, 2)
+  assert.equal(maxParallel, 4)
   assert.equal(flow.currency, "EUR")
   assert.equal(flow.outMinor, 4500)
 

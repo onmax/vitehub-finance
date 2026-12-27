@@ -685,6 +685,84 @@ test("a revoked connection drops a stalled retry and keeps its failure history",
   assert.deepEqual(runs(), [{ id: message.runId, status: "failed" }])
 })
 
+async function stalledRetry(change, result) {
+  world.bank = async () => { throw new Error("Temporary outage") }
+  await dispatchSync("c1", "manual")
+  const [message] = world.messages
+  assert.deepEqual(await deliveryAction(message, 1), [300])
+  const started = Promise.withResolvers()
+  const provider = Promise.withResolvers()
+  world.bank = () => {
+    started.resolve()
+    return provider.promise
+  }
+  const retry = deliveryAction(message, 2)
+  await started.promise
+  await change()
+  if (result instanceof Error) provider.reject(result)
+  else provider.resolve(result)
+  return retry
+}
+
+for (const change of ["disconnect", "relink", "relink with late failure", "revoke"]) {
+  test(`stalled retry ignores a provider response after ${change}`, async () => {
+    const disconnected = change === "disconnect"
+    const revoked = change === "revoke"
+    const account = { externalId: "old", name: "Old", kind: "checking", currency: "EUR", balanceMinor: 500 }
+    const action = await stalledRetry(() => {
+      if (disconnected) sqlite.exec("DELETE FROM connection WHERE id = 'c1'")
+      else if (revoked) sqlite.exec("UPDATE connection SET status = 'revoked' WHERE id = 'c1'")
+      else sqlite.exec("UPDATE connection SET credentials = 'replacement', status = 'active', last_error = NULL WHERE id = 'c1'")
+    }, change.endsWith("failure") ? new Error("Old provider failed") : { accounts: [account] })
+    const row = sqlite.prepare("SELECT status, last_synced_at FROM connection WHERE id = 'c1'").get()
+    const accounts = sqlite.prepare("SELECT count(*) n FROM financial_account WHERE connection_id = 'c1'").get().n
+    assert.deepEqual({ action, accounts, status: row?.status, synced: row?.last_synced_at, history: runs().map(run => run.status) }, {
+      action: ["ack"], accounts: 0, status: disconnected ? undefined : revoked ? "revoked" : "active",
+      synced: disconnected ? undefined : null, history: disconnected ? [] : ["failed"],
+    })
+  })
+}
+
+test("stalled retry skips a removed account and refreshes the surviving account", async () => {
+  const account = { externalId: "removed", name: "Cash", kind: "checking", currency: "EUR", balanceMinor: 100 }
+  const other = { ...account, externalId: "other" }
+  world.bank = async () => ({ accounts: [account, other] })
+  await dispatchSync("c1", "manual")
+  await deliver()
+  const action = await stalledRetry(() => {
+    sqlite.exec("DELETE FROM financial_account WHERE connection_id = 'c1' AND external_id = 'removed'")
+  }, { accounts: [account, { ...other, balanceMinor: 200 }] })
+  assert.deepEqual(action, ["ack"])
+  const balances = sqlite.prepare("SELECT external_id, balance_minor FROM financial_account WHERE connection_id = 'c1' ORDER BY external_id")
+  balances.setReturnArrays(true)
+  assert.deepEqual(balances.all(), [["other", 200]])
+  world.bank = async () => ({ accounts: [account, other] })
+  await dispatchSync("c1", "manual")
+  await deliver(world.messages.at(-1))
+  assert.deepEqual(balances.all(), [["other", 100], ["removed", 100]])
+})
+
+test("stalled retry cleanup leaves a new delivery using the replacement credentials running", async () => {
+  const started = Promise.withResolvers()
+  const provider = Promise.withResolvers()
+  let next
+  const late = await stalledRetry(async () => {
+    sqlite.exec("UPDATE connection SET credentials = 'replacement', status = 'active'; DELETE FROM vitehub_leases")
+    world.bank = () => {
+      started.resolve()
+      return provider.promise
+    }
+    next = deliveryAction(world.messages[0], 3)
+    await started.promise
+  }, { accounts: [] })
+  const during = runs().map(run => run.status)
+  provider.resolve({ accounts: [] })
+  assert.deepEqual(await next, ["ack"])
+  assert.deepEqual(late, ["ack"])
+  assert.deepEqual(during, ["failed", "running"])
+  assert.deepEqual(runs().map(run => run.status), ["failed", "succeeded"])
+})
+
 test("deleting a connection before a retry acknowledges it without fetching again", async () => {
   await dispatchSync("c1", "manual")
   const [message] = world.messages
