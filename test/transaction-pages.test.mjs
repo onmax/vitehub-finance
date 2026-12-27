@@ -256,6 +256,30 @@ test("large text searches skip the size check on later pages and recheck access"
   }
 })
 
+test("text searches size only the visible history in the requested date range", async () => {
+  sqlite.exec("SAVEPOINT dates")
+  try {
+    insAccount.run("other", "u1", "Other", "household", now)
+    sqlite.exec(`WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n < 2100)
+      INSERT INTO "transaction" (id, household_id, account_id, dedupe_key, date, amount_minor, currency, description, status, excluded, hidden, created_at)
+      SELECT 'old-'||n, 'hh', 'other', 'old-'||n, '2025-01-01', 100, 'EUR', 'Shop', 'booked', 0, 0, 1 FROM seq`)
+    const filters = { q: "shop", from: "2026-03-01", to: "2026-03-02", limit: 3 }
+    const expected = sqlite.prepare('SELECT id FROM "transaction" WHERE account_id = ? AND date BETWEEN ? AND ? ORDER BY date DESC, id DESC').all("shared", filters.from, filters.to).map(row => row.id)
+    queries.length = 0
+    const page = await searchTransactions(u1, filters)
+    assert.equal(page.totals.count, expected.length)
+    const { sql, bound } = queries.find(({ sql }) => sql.includes('order by "transaction"."date"'))
+    const plan = sqlite.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...bound).map(row => row.detail)
+    const scans = plan.filter(detail => detail.includes("transaction_account_date_idx"))
+    assert.ok(scans.length > 0)
+    assert.ok(scans.every(detail => detail.includes("date>? AND date<?")))
+    assert.deepEqual((await walk(u1, filters, { totals: false })).ids, expected)
+    assert.deepEqual((await walk(u1, { ...filters, to: undefined })).ids, expectedIds(u1).filter(id => id.startsWith("t")))
+  } finally {
+    sqlite.exec("ROLLBACK TO dates; RELEASE dates")
+  }
+})
+
 test("totals seek by visible account without binding each account or counting private and hidden rows", async () => {
   sqlite.exec("SAVEPOINT totals")
   try {

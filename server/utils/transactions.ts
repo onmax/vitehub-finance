@@ -151,17 +151,13 @@ async function filterConditions(who: Member, filters: TransactionFilters) {
     const categoryId = filters.category === "none" ? null : filters.category
     conditions.push(sql`exists (select 1 from json_each(coalesce((select splits from transaction_review where transaction_id = ${transaction.id}), '[null]')) split where (case when split.value is null then ${transaction.categoryId} else json_extract(split.value, '$.categoryId') end) is ${categoryId})`)
   }
-  if (filters.from) {
-    if (!isIsoDate(filters.from)) throw new HTTPError({ status: 400, statusText: "from must be YYYY-MM-DD." })
-    conditions.push(gte(transaction.date, filters.from))
-  }
-  if (filters.to) {
-    if (!isIsoDate(filters.to)) throw new HTTPError({ status: 400, statusText: "to must be YYYY-MM-DD." })
-    conditions.push(lte(transaction.date, filters.to))
-  }
+  if (filters.from && !isIsoDate(filters.from)) throw new HTTPError({ status: 400, statusText: "from must be YYYY-MM-DD." })
+  if (filters.to && !isIsoDate(filters.to)) throw new HTTPError({ status: 400, statusText: "to must be YYYY-MM-DD." })
+  const dates = and(filters.from ? gte(transaction.date, filters.from) : undefined, filters.to ? lte(transaction.date, filters.to) : undefined)
+  if (dates) conditions.push(dates)
   if (filters.direction === "in") conditions.push(gt(transaction.amountMinor, 0))
   if (filters.direction === "out") conditions.push(lt(transaction.amountMinor, 0))
-  return conditions
+  return { conditions, dates }
 }
 
 /** One page of matching transactions, newest first, plus totals over every match. */
@@ -172,7 +168,7 @@ export async function searchTransactions(
 ): Promise<TransactionPage> {
   const scope = filters.scope ?? "household"
   const limit = Math.min(MAX_LIMIT, Math.max(1, Math.floor(filters.limit ?? DEFAULT_LIMIT) || DEFAULT_LIMIT))
-  const conditions = await filterConditions(who, filters)
+  const { conditions, dates } = await filterConditions(who, filters)
   const cursor = decodeCursor(filters.cursor)
   const after = cursor
     ? and(lte(transaction.date, cursor.date), or(lt(transaction.date, cursor.date), and(eq(transaction.date, cursor.date), lt(transaction.id, cursor.id))))
@@ -200,7 +196,8 @@ export async function searchTransactions(
     // A small visible history is cheaper to sort than a household scan through private
     // rows. Cap the probe so it never counts a large history just to choose an index.
     const large = db.select({ id: transaction.id }).from(transaction)
-      .innerJoin(financialAccount, source.account).where(totalsSource.visible).limit(1).offset(SMALL_HISTORY)
+      .innerJoin(financialAccount, source.account)
+      .where(and(totalsSource.visible, textSearch ? dates : undefined)).limit(1).offset(SMALL_HISTORY)
     // With every account in scope, text search can stop at the first page in
     // household order. Check account visibility before probing any transaction rows.
     const outsideScope = db.select({ id: financialAccount.id }).from(financialAccount)
