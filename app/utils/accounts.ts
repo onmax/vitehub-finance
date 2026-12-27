@@ -1,18 +1,30 @@
 // Account kinds as people read them, how /accounts groups them, and what each connection provider is called.
 // Icons here must be in nuxt.config's `icon.clientBundle.icons`: the icon scanner reads .vue files, not .ts.
+import { computed } from "vue"
 import type { AccountKind, ConnectionStatus, ProviderId } from "#shared/api"
 import type { ConnectPage } from "./connect-catalog"
 import { CURRENCIES as SUPPORTED } from "#shared/money"
 
+// All rows read the same reactive label for each kind, visibility and sync state.
+function withLabel<const T extends object>(key: string, meta: T) {
+  const label = computed(() => translate(key))
+  return { ...meta, get label() { return label.value } }
+}
+
+export const ACCOUNT_VISIBILITY = {
+  private: withLabel("private", { icon: "i-lucide-lock" }),
+  household: withLabel("shared", { icon: "i-lucide-users" }),
+}
+
 export const ACCOUNT_KINDS: Record<AccountKind, { label: string; icon: string; group: AccountGroup }> = {
-  checking: { get label() { return translate('checking') }, icon: "i-lucide-landmark", group: "cash" },
-  savings: { get label() { return translate('savings') }, icon: "i-lucide-piggy-bank", group: "cash" },
-  cash: { get label() { return translate('cash') }, icon: "i-lucide-wallet", group: "cash" },
-  credit: { get label() { return translate('creditCard') }, icon: "i-lucide-credit-card", group: "credit" },
-  loan: { get label() { return translate('loan') }, icon: "i-lucide-hand-coins", group: "credit" },
-  investment: { get label() { return translate('investments') }, icon: "i-lucide-trending-up", group: "investments" },
-  crypto: { get label() { return translate('crypto') }, icon: "i-lucide-bitcoin", group: "crypto" },
-  other: { get label() { return translate('other') }, icon: "i-lucide-box", group: "other" },
+  checking: withLabel("checking", { icon: "i-lucide-landmark", group: "cash" }),
+  savings: withLabel("savings", { icon: "i-lucide-piggy-bank", group: "cash" }),
+  cash: withLabel("cash", { icon: "i-lucide-wallet", group: "cash" }),
+  credit: withLabel("creditCard", { icon: "i-lucide-credit-card", group: "credit" }),
+  loan: withLabel("loan", { icon: "i-lucide-hand-coins", group: "credit" }),
+  investment: withLabel("investments", { icon: "i-lucide-trending-up", group: "investments" }),
+  crypto: withLabel("crypto", { icon: "i-lucide-bitcoin", group: "crypto" }),
+  other: withLabel("other", { icon: "i-lucide-box", group: "other" }),
 }
 
 export type AccountGroup = "cash" | "credit" | "investments" | "crypto" | "other"
@@ -57,12 +69,13 @@ export function connectPageOf(provider: ProviderId): ConnectPage {
 }
 
 /** A connection's state in words, and the semantic color its dot takes. */
+export const MANUAL_STATUS = withLabel("manual", { color: "neutral" })
 export const CONNECTION_STATUS: Record<ConnectionStatus, { label: string; color: "success" | "warning" | "error" | "neutral" }> = {
-  active: { get label() { return translate('upToDate') }, color: "success" },
-  pending: { get label() { return translate('waitingForTheBank') }, color: "neutral" },
-  expired: { get label() { return translate('consentExpired') }, color: "warning" },
-  error: { get label() { return translate('syncFailed') }, color: "error" },
-  revoked: { get label() { return translate('disconnected') }, color: "neutral" },
+  active: withLabel("upToDate", { color: "success" }),
+  pending: withLabel("waitingForTheBank", { color: "neutral" }),
+  expired: withLabel("consentExpired", { color: "warning" }),
+  error: withLabel("syncFailed", { color: "error" }),
+  revoked: withLabel("disconnected", { color: "neutral" }),
 }
 
 /** For selects, which want a mutable list. */
