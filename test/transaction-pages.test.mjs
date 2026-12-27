@@ -178,6 +178,36 @@ test("assigned pages and totals look up open assignments by id and respect visib
   assert.deepEqual((await walk(u1, filters)).ids, ["t028"])
 })
 
+test("text pages seek visible accounts and merge matches in date and ID order", async () => {
+  sqlite.exec("SAVEPOINT search")
+  try {
+    insAccount.run("other", "u1", "Other", "private", now)
+    for (const [id, account, description, hidden] of [
+      ["x1", "shared", "Paid 50%_off", 0],
+      ["x2", "other", "Card", 0],
+      ["x3", "shared", "Card", 1],
+      ["x4", "private-u2", "50%_off", 0],
+      ["x5", "shared", "50A_off", 0],
+      ["x6", "shared", "50%Xoff", 0],
+    ]) insTx.run(id, account, id, "2026-03-05", -100, description, hidden, now)
+    sqlite.exec(`UPDATE "transaction" SET counterparty = '50%_OFF' WHERE id = 'x2';
+                 UPDATE "transaction" SET note = '50%_off', excluded = 1 WHERE id = 'x3'`)
+    const filters = { q: " 50%_Off ", limit: 1 }
+    queries.length = 0
+    assert.deepEqual((await walk(u1, filters, { totals: false })).ids, ["x3", "x2", "x1"])
+    const { sql, bound } = queries.find(({ sql }) => sql.includes('order by "transaction"."date" desc'))
+    const plan = sqlite.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...bound).map(row => row.detail).join("\n")
+    assert.match(plan, /transaction_account_date_idx/)
+    assert.match(plan, /transaction_household_date_idx/)
+    assert.deepEqual((await walk(u2, filters)).ids, ["x4", "x1"])
+    const page = await searchTransactions(u1, { ...filters, hideExcluded: true })
+    assert.deepEqual(page.items.map(row => row.id), ["x2"])
+    assert.deepEqual(page.totals, { count: 2, excluded: 1, inMinor: 0, outMinor: 200 })
+  } finally {
+    sqlite.exec("ROLLBACK TO search; RELEASE search")
+  }
+})
+
 test("totals seek by visible account without binding each account or counting private and hidden rows", async () => {
   sqlite.exec("SAVEPOINT totals")
   try {
