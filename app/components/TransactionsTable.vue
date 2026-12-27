@@ -16,6 +16,8 @@ const selected = defineModel<string[]>("selected", { default: () => [] })
 const emit = defineEmits<{ open: [transaction: Transaction]; category: [transaction: Transaction, categoryId: string | null] }>()
 
 const desktop = useMediaQuery("(min-width: 768px)")
+const showAccount = useMediaQuery("(min-width: 80rem)")
+const columnVisibility = computed(() => ({ account: showAccount.value }))
 const root = useTemplateRef<HTMLElement>("root")
 const scroller = () => root.value?.closest<HTMLElement>("[data-slot='body']") ?? null
 const { find } = useCategories()
@@ -27,7 +29,7 @@ const columns = computed<TableColumn<Transaction>[]>(() => [
   { accessorKey: "date", header: translate('date'), meta: { class: { th: "w-24", td: "w-24 money text-muted" } } },
   { id: "description", header: translate('description'), meta: { class: { td: "max-w-0" } } },
   { id: "category", header: translate('category'), meta: { class: { th: "w-48", td: "w-48 py-1.5" } } },
-  { id: "account", header: translate('account'), meta: { class: { th: "w-48 hidden xl:table-cell", td: "w-48 hidden xl:table-cell" } } },
+  { id: "account", header: translate('account'), meta: { class: { th: "w-48", td: "w-48" } } },
   { accessorKey: "amountMinor", header: translate('amount'), meta: { class: { th: "w-36 text-right", td: "w-36 text-right" } } },
 ])
 
@@ -96,6 +98,7 @@ function onKeydown(event: KeyboardEvent) {
       v-else-if="desktop"
       :data="rows"
       :columns="columns"
+      :column-visibility="columnVisibility"
       :get-row-id="(row: Transaction) => row.id"
       sticky
       :virtualize="{ estimateSize: 53, getScrollElement: scroller, rangeExtractor }"
