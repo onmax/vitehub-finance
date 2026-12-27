@@ -1,4 +1,4 @@
-import { and, eq, exists, inArray, min, sql, type SQL } from "drizzle-orm"
+import { and, eq, exists, inArray, min, notExists, sql, type SQL } from "drizzle-orm"
 import { createLogger, type RequestLogger } from "evlog"
 import { db, useLeases } from "vite-hub/database"
 import { balanceSnapshot, connection, financialAccount, householdSettings, rule, syncRun, transaction, transactionActivity } from "../databases/default"
@@ -449,18 +449,20 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
   // The lease lookup can race a redelivery. Commit both updates together only while this
   // delivery still owns the running row. A lost commit response must never undo success.
   const running = and(eq(syncRun.id, runId), eq(syncRun.status, "running"), leaseId ? eq(syncRun.startedAt, startedAt) : undefined)
-  // Check again inside the write in case a retry took over while the request was in flight.
-  const current = exists(db.select({ id: syncRun.id }).from(syncRun).where(running))
+  const ownsRun = exists(db.select({ id: syncRun.id }).from(syncRun).where(running))
   // A reconnect replaces the sealed credentials on the same connection id. The lease alone
   // cannot tell whether the provider answered for the link the person still has.
   const sameLink = leaseId ? and(
     eq(connection.householdId, row.householdId),
     sql`${connection.credentials} is ${row.credentials}`,
-    inArray(connection.status, ["active", "error", "expired"]),
+    // Keep the entire guard to six binds so a 90-row category update fits D1's limit.
+    sql`${connection.status} in ('active', 'error', 'expired')`,
   ) : undefined
+  const link = db.select({ id: connection.id }).from(connection).where(and(eq(connection.id, connectionId), sameLink))
+  const current = and(ownsRun, exists(link))!
   async function discardObsoleteDelivery() {
     if (!sameLink) return false
-    const [linked] = await db.select({ id: connection.id }).from(connection).where(and(eq(connection.id, connectionId), sameLink))
+    const [linked] = await link
     if (linked) return false
     // A redelivery may already be using the replacement credentials and the same run id.
     await db.delete(syncRun).where(running)
@@ -468,10 +470,11 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
     return true
   }
   async function finish(connectionChanges: Partial<typeof connection.$inferInsert>, outcome: Partial<typeof syncRun.$inferInsert>) {
-    await db.batch([
-      db.update(connection).set(connectionChanges).where(and(eq(connection.id, connectionId), sameLink, current)),
-      db.update(syncRun).set({ ...outcome, finishedAt: new Date() }).where(running),
-    ])
+    const update = db.update(connection).set(connectionChanges).where(and(eq(connection.id, connectionId), ownsRun))
+    const complete = db.update(syncRun).set({ ...outcome, finishedAt: new Date() }).where(running)
+    // Drop an obsolete attempt before a successful sync can rotate its own credentials.
+    if (sameLink) await db.batch([db.delete(syncRun).where(and(running, notExists(link))), update, complete])
+    else await db.batch([update, complete])
   }
 
   // A redelivery of this same run gets a different lease. Check before applying the response
@@ -489,7 +492,7 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
     })
     if (!credentials) throw new ProviderError("expired", "This connection has no credentials. Reconnect it.")
     // Bank links made before the digest kept the raw session id in `externalId`; replace it with the digest.
-    if (row.provider === "enable_banking") await replaceRawSessionId(row, credentials as EnableBankingCredentials)
+    if (row.provider === "enable_banking") await replaceRawSessionId(row, credentials as EnableBankingCredentials, sameLink)
     const initial = trigger === "link" || !row.lastSyncedAt
     // A wallet reads its whole history (up to the crypto package's page caps) until it has it; then the last few days.
     const wallet = (WALLET_PROVIDERS as readonly string[]).includes(row.provider)
@@ -604,9 +607,9 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
     log.set({ sync: { status: "succeeded" } })
     return { added, error: partial }
   } catch (error) {
+    if (await discardObsoleteDelivery()) return { added: 0, error: null }
     if (error instanceof SyncLeaseBusy) throw error
     await checkLease()
-    if (await discardObsoleteDelivery()) return { added: 0, error: null }
     // The provider's words (and failed accounts' names) for the run, which only the owner reads; the stable code's copy
     // for the connection, which members who share one of its accounts read (`AccountFailure`).
     const message = errorMessage(error).slice(0, 500)
@@ -630,10 +633,10 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
   }
 }
 
-async function replaceRawSessionId(row: typeof connection.$inferSelect, credentials: EnableBankingCredentials) {
+async function replaceRawSessionId(row: typeof connection.$inferSelect, credentials: EnableBankingCredentials, sameLink?: SQL) {
   if (!credentials.sessionId) return
   const digest = await sessionDigest(credentials.sessionId)
-  if (row.externalId !== digest) await db.update(connection).set({ externalId: digest }).where(eq(connection.id, row.id))
+  if (row.externalId !== digest) await db.update(connection).set({ externalId: digest }).where(and(eq(connection.id, row.id), sameLink))
 }
 
 /**

@@ -88,8 +88,8 @@ const mocks = {
   "../providers/index": "export const WALLET_PROVIDERS = []; export const providerFor = () => () => globalThis.__QUEUED_SYNC__.bank()",
   // Node can't strip these files' parameter properties.
   "../providers/types": "export class ProviderError extends Error { constructor(code, message) { super(message); this.code = code } } export const providerMessageCode = () => 'providerUnavailable'; export const USER_AGENT = 'test'",
-  "../providers/enable-banking": "export const sessionDigest = async () => ''; export const listBanks = async () => []; export const startAuth = async () => ({}); export const bankApplication = async () => ({}); export const createSession = async () => ({}); export const deleteSession = async () => {}",
-  "./crypto": "export const unseal = async () => ({}); export const seal = async () => 'sealed'",
+  "../providers/enable-banking": "export const sessionDigest = async () => 'sha256:digest'; export const listBanks = async () => []; export const startAuth = async () => ({}); export const bankApplication = async () => ({}); export const createSession = async () => ({}); export const deleteSession = async () => {}",
+  "./crypto": "export const unseal = async () => ({ sessionId: 'legacy' }); export const seal = async () => 'sealed'",
 }
 const hooks = registerHooks({
   resolve(specifier, context, next) {
@@ -722,6 +722,58 @@ for (const change of ["disconnect", "relink", "relink with late failure", "revok
     })
   })
 }
+
+for (const stage of ["relink before insert", "relink before update", "disconnect before insert"]) {
+  test(`a stalled retry cannot write after a ${stage}`, async () => {
+    const account = { externalId: "cash", name: "Cash", kind: "checking", currency: "EUR", balanceMinor: 100 }
+    const existing = stage.endsWith("update")
+    const disconnected = stage.startsWith("disconnect")
+    if (existing) {
+      world.bank = async () => ({ accounts: [account] })
+      await dispatchSync("c1", "manual")
+      await deliver()
+    }
+    const action = await stalledRetry(() => {
+      const hook = existing ? "beforeBatch" : "beforeAccountInsert"
+      world[hook] = () => {
+        world[hook] = undefined
+        sqlite.exec(disconnected ? "DELETE FROM connection WHERE id = 'c1'" : "UPDATE connection SET credentials = 'replacement', status = 'active'")
+      }
+    }, { accounts: [{ ...account, balanceMinor: 900 }] })
+    const balances = sqlite.prepare("SELECT balance_minor FROM financial_account WHERE connection_id = 'c1'").all().map(row => row.balance_minor)
+    const snapshots = sqlite.prepare("SELECT balance_minor FROM balance_snapshot WHERE account_id IN (SELECT id FROM financial_account WHERE connection_id = 'c1')").all().map(row => row.balance_minor)
+    const expected = existing ? [100] : []
+    assert.deepEqual({ action, balances, snapshots, runs: runs().map(run => run.status) }, {
+      action: ["ack"], balances: expected, snapshots: expected,
+      runs: disconnected ? [] : existing ? ["succeeded", "failed"] : ["failed"],
+    })
+  })
+}
+
+test("a relink just before completion keeps the new credentials and drops the stale run", async () => {
+  const action = await stalledRetry(() => {
+    world.beforeBatch = () => {
+      world.beforeBatch = undefined
+      sqlite.exec("UPDATE connection SET credentials = 'replacement', status = 'active'")
+    }
+  }, { accounts: [], credentials: { sessionId: "old" } })
+  assert.deepEqual(action, ["ack"])
+  assert.equal(sqlite.prepare("SELECT credentials FROM connection").get().credentials, "replacement")
+  assert.deepEqual(runs().map(run => run.status), ["failed"])
+})
+
+test("a manual delivery can migrate a raw bank session and rotate credentials", async () => {
+  sqlite.exec("UPDATE connection SET provider = 'enable_banking', external_id = 'legacy', credentials = 'original'")
+  world.bank = async () => ({ credentials: { sessionId: "fresh" }, accounts: [
+    { externalId: "cash", name: "Cash", kind: "checking", currency: "EUR", balanceMinor: 100 },
+  ] })
+  await dispatchSync("c1", "manual")
+  await deliver()
+  const row = sqlite.prepare("SELECT external_id, credentials FROM connection").get()
+  assert.deepEqual({ ...row }, { external_id: "sha256:digest", credentials: "sealed" })
+  assert.equal(sqlite.prepare("SELECT balance_minor FROM financial_account WHERE connection_id = 'c1'").get().balance_minor, 100)
+  assert.deepEqual(runs().map(run => run.status), ["succeeded"])
+})
 
 test("stalled retry skips a removed account and refreshes the surviving account", async () => {
   const account = { externalId: "removed", name: "Cash", kind: "checking", currency: "EUR", balanceMinor: 100 }
