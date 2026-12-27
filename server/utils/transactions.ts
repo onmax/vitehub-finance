@@ -482,9 +482,9 @@ function flowConditions(who: Member, options: FlowOptions) {
   )
 }
 
-/** What left visible accounts as transfers (positive, household currency): moves the spending totals leave out. */
-export async function movedOut(who: Member, options: FlowOptions, convert: Converter) {
-  const rows = await db
+/** What left visible accounts as transfers (positive, by currency): moves the spending totals leave out. */
+export async function readMovedOut(who: Member, options: FlowOptions) {
+  return db
     .select({ currency: transaction.currency, outMinor: sql<number>`coalesce(sum(-${allocationAmount}), 0)` })
     .from(transaction)
     .innerJoin(financialAccount, eq(financialAccount.id, transaction.accountId))
@@ -503,6 +503,9 @@ export async function movedOut(who: Member, options: FlowOptions, convert: Conve
       ),
     )
     .groupBy(transaction.currency)
+}
+
+export function movedOut(rows: Awaited<ReturnType<typeof readMovedOut>>, convert: Converter) {
   return rows.reduce((sum, row) => sum + convert(Number(row.outMinor), row.currency), 0)
 }
 
@@ -557,10 +560,9 @@ export function monthlyTotals(rows: Awaited<ReturnType<typeof spendingByMonthCat
   return months
 }
 
-/** Money in and out (both positive, household currency) per category between two dates, without transfers. */
-export async function flowByCategory(who: Member, options: FlowOptions, convert: Converter) {
-  const totals = new Map<string | null, { inMinor: number; outMinor: number }>()
-  const rows = await db
+/** Money in and out (both positive, by currency) per category between two dates, without transfers. */
+export async function readFlowByCategory(who: Member, options: FlowOptions) {
+  return db
     .select({
       categoryId: allocationCategory,
       currency: transaction.currency,
@@ -574,6 +576,10 @@ export async function flowByCategory(who: Member, options: FlowOptions, convert:
     .leftJoin(category, eq(category.id, allocationCategory))
     .where(flowConditions(who, options))
     .groupBy(allocationCategory, transaction.currency)
+}
+
+export function flowByCategory(rows: Awaited<ReturnType<typeof readFlowByCategory>>, convert: Converter) {
+  const totals = new Map<string | null, { inMinor: number; outMinor: number }>()
   for (const row of rows) {
     const current = totals.get(row.categoryId) ?? { inMinor: 0, outMinor: 0 }
     current.inMinor += convert(Number(row.inMinor), row.currency)
