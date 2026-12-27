@@ -451,9 +451,25 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
   const running = and(eq(syncRun.id, runId), eq(syncRun.status, "running"), leaseId ? eq(syncRun.startedAt, startedAt) : undefined)
   // Check again inside the write in case a retry took over while the request was in flight.
   const current = exists(db.select({ id: syncRun.id }).from(syncRun).where(running))
+  // A reconnect replaces the sealed credentials on the same connection id. The lease alone
+  // cannot tell whether the provider answered for the link the person still has.
+  const sameLink = leaseId ? and(
+    eq(connection.householdId, row.householdId),
+    sql`${connection.credentials} is ${row.credentials}`,
+    inArray(connection.status, ["active", "error", "expired"]),
+  ) : undefined
+  async function discardObsoleteDelivery() {
+    if (!sameLink) return false
+    const [linked] = await db.select({ id: connection.id }).from(connection).where(and(eq(connection.id, connectionId), sameLink))
+    if (linked) return false
+    // A redelivery may already be using the replacement credentials and the same run id.
+    await db.delete(syncRun).where(running)
+    log.set({ sync: { skipped: "connectionChanged" } })
+    return true
+  }
   async function finish(connectionChanges: Partial<typeof connection.$inferInsert>, outcome: Partial<typeof syncRun.$inferInsert>) {
     await db.batch([
-      db.update(connection).set(connectionChanges).where(and(eq(connection.id, connectionId), current)),
+      db.update(connection).set(connectionChanges).where(and(eq(connection.id, connectionId), sameLink, current)),
       db.update(syncRun).set({ ...outcome, finishedAt: new Date() }).where(running),
     ])
   }
@@ -495,11 +511,17 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
       ? (await db.select({ currency: financialAccount.currency }).from(financialAccount).where(eq(financialAccount.connectionId, row.id)))
           .map((entry) => entry.currency)
       : undefined
+    // A later sync can rediscover a deleted account. This in-flight response must not recreate it.
+    const before = leaseId
+      ? await db.select({ externalId: financialAccount.externalId }).from(financialAccount).where(eq(financialAccount.connectionId, connectionId))
+      : []
     const result = await provider(credentials, { since, initial, pendingPaymentIds, paymentCurrencies })
+    if (await discardObsoleteDelivery()) return { added: 0, error: null }
     log.set({ sync: { runId, since, fetchMs: Date.now() - started, accounts: result.accounts.length } })
 
     const [settings] = await db.select().from(householdSettings).where(eq(householdSettings.householdId, row.householdId)).limit(1)
     const existingRows = await db.select().from(financialAccount).where(eq(financialAccount.connectionId, row.id))
+    const previousIds = new Set(before.map(account => account.externalId))
     const context: Context = {
       currentDelivery: leaseId ? current : undefined,
       row,
@@ -519,6 +541,7 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
       failures.push({ accountId: context.existing.get(remote.externalId)?.id ?? null, code, detail: `${remote.name}: ${message}`, internal })
     // Each account on its own: one failing never loses what the others brought.
     for (const remote of result.accounts) {
+      if (previousIds.has(remote.externalId) && !context.existing.has(remote.externalId)) continue
       if (remote.error) {
         failed(remote, remote.error, errorCode(remote.error))
         continue
@@ -583,6 +606,7 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
   } catch (error) {
     if (error instanceof SyncLeaseBusy) throw error
     await checkLease()
+    if (await discardObsoleteDelivery()) return { added: 0, error: null }
     // The provider's words (and failed accounts' names) for the run, which only the owner reads; the stable code's copy
     // for the connection, which members who share one of its accounts read (`AccountFailure`).
     const message = errorMessage(error).slice(0, 500)
