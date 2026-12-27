@@ -7,6 +7,7 @@ import { addDays } from "./dates"
 /** How far ahead a low balance alerts, and how far back a large payment does. */
 const LOW_BALANCE_DAYS = 30
 export const LARGE_PAYMENT_DAYS = 14
+export const PAYMENT_KEY_PREFIX = "transaction:"
 
 const RANK: Record<AlertSeverity, number> = { critical: 0, warning: 1, info: 2 }
 
@@ -117,7 +118,7 @@ export function largePaymentAlerts(payments: Payment[], settings: AlertSettings)
       amountMinor: payment.amountMinor,
       currency: payment.currency,
       account: payment.account,
-      key: `transaction:${payment.id}`,
+      key: `${PAYMENT_KEY_PREFIX}${payment.id}`,
       severity: "info",
       date: payment.date,
     }))
