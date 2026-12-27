@@ -5,12 +5,13 @@ import { budget, category, financialAccount, transaction } from "../databases/de
 import { budgetVersion } from "../databases/default/budget-planning"
 import { eraseBudgets } from "./finance-lifecycle"
 import { visibleTransactions, type Scope } from "./access"
-import { baseCurrency, type Converter } from "./accounts"
+import { householdCurrency, type Converter } from "./accounts"
 import { activeBudgetPlan, budgetMonth, suggestionMonths, type MonthlyBudgetPlan } from "./budget-core"
 import { isIsoMonth, monthEnd, monthOf, monthStart, shiftMonth, todayIso } from "./dates"
+import { converterTo } from "./fx"
 import { HTTPError } from "./http-error"
 import type { Member } from "./identity"
-import { monthlyTotals, movedOut, spendingByMonthCategory } from "./transactions"
+import { monthlyTotals, movedOut, readMovedOut, spendingByMonthCategory } from "./transactions"
 
 type BudgetRow = typeof budget.$inferSelect
 type MonthSpending = ReturnType<typeof monthlyTotals>
@@ -104,16 +105,18 @@ export function budgetItems(data: Awaited<ReturnType<typeof readBudgetMonth>>, c
 export async function listBudgets(who: Member, scope: Scope, month = monthOf(todayIso())): Promise<BudgetsResponse> {
   const today = todayIso()
   const beforeMonth = month < monthOf(today) ? month : monthOf(today)
-  const monthData = readBudgetMonth(who, scope, month, shiftMonth(beforeMonth, -3))
-  const base = baseCurrency(who)
-  const [{ currency, convert }, data, movedMinor, sharedHistory, maybePersonalHistory, expenseRows] = await Promise.all([
-    base,
-    monthData,
-    base.then(({ convert }) => movedOut(who, { scope, from: monthStart(month), to: monthEnd(month) }, convert)),
+  const [currency, data, transfers, sharedHistory, maybePersonalHistory, expenseRows] = await Promise.all([
+    householdCurrency(who.householdId),
+    readBudgetMonth(who, scope, month, shiftMonth(beforeMonth, -3)),
+    readMovedOut(who, { scope, from: monthStart(month), to: monthEnd(month) }),
     history(who, scope, beforeMonth),
     scope === "me" ? Promise.resolve(null) : history(who, "me", beforeMonth),
     db.select({ id: category.id }).from(category).where(and(eq(category.householdId, who.householdId), eq(category.kind, "expense"))),
   ])
+  const foreign = (row: { currency: string }) => row.currency !== currency
+  const needsRates = transfers.some(foreign) || data.household.some(foreign) || data.personal?.some(foreign)
+  const convert: Converter = needsRates ? await converterTo(currency) : (minor) => minor
+  const movedMinor = movedOut(transfers, convert)
   const personalHistory = maybePersonalHistory ?? sharedHistory
   const sharedMonths = suggestionMonths(beforeMonth, sharedHistory.firstDate, sharedHistory.activity)
   const personalMonths = suggestionMonths(beforeMonth, personalHistory.firstDate, personalHistory.activity)
