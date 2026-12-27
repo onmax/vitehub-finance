@@ -119,6 +119,7 @@ const { listBudgets } = await import("../server/utils/budgets.ts")
 const { listAlerts } = await import("../server/utils/alerts.ts")
 const { forecast } = await import("../server/utils/forecast.ts")
 const { setupStatus } = await import("../server/utils/setup.ts")
+const { spendingView } = await import("../server/mcp/views.ts")
 aliases.deregister()
 
 const now = Date.now()
@@ -261,6 +262,42 @@ test("transfer pairing uses candidate currencies even when both accounts use ano
   add.run("cad", "other", "cad", 100, "CAD", now)
   assert.deepEqual(await detectTransfers("hh"), { paired: 1, marked: 0 })
   assert.equal(fxReads.filter(base => base === "CAD").length, 1)
+})
+
+test("MCP spending only looks up rates for visible outflows in another currency", async (t) => {
+  sqlite.exec("SAVEPOINT spending")
+  t.after(() => {
+    offline = false
+    sqlite.exec("ROLLBACK TO spending; RELEASE spending")
+  })
+  sqlite.exec(`
+    UPDATE household_settings SET currency = 'NOK';
+    UPDATE "transaction" SET currency = 'NOK';
+    INSERT INTO user (id, name, email, email_verified, created_at, updated_at) VALUES ('partner', 'Bea', 'bea@example.org', 1, 1, 1);
+    INSERT INTO financial_account (id, household_id, owner_id, name, kind, currency, balance_minor, visibility, created_at)
+      VALUES ('shared', 'hh', 'partner', 'Shared', 'checking', 'NOK', 0, 'household', 1),
+             ('private', 'hh', 'partner', 'Private', 'checking', 'USD', 0, 'private', 1);
+    WITH items(id, account) AS (VALUES ('hidden', 'shared'), ('secret', 'private'), ('excluded', 'acc-1'))
+    INSERT INTO "transaction" (id, household_id, account_id, dedupe_key, date, amount_minor, currency, description, status, excluded, hidden, created_at)
+      SELECT id, 'hh', account, id, '2026-02-01', -600, 'USD', id, 'booked', id = 'excluded', id = 'hidden', 1 FROM items;
+  `)
+  const agent = { ...who, via: "agent" }
+  const spending = async (scope, month = "2026-02") => (await spendingView(agent, scope, month)).structuredContent
+  assert.equal((await spending("household", "2026-03")).totalMinor, 0)
+  assert.equal((await spending("household")).totalMinor, 4500)
+  sqlite.exec(`UPDATE "transaction" SET hidden = 0 WHERE id = 'hidden'`)
+  assert.equal((await spending("me")).totalMinor, 4500)
+  assert.ok(!fxReads.includes("NOK"))
+  offline = true
+  assert.equal((await spending("household")).totalMinor, 5100)
+  offline = false
+  const result = await spending("household")
+  assert.equal(result.totalMinor, 4800)
+  assert.deepEqual(result.categories, [
+    { categoryId: "cat-food", name: "Food", icon: "i-lucide-utensils", color: "primary", amountMinor: 4500 },
+    { categoryId: null, name: "Uncategorized", icon: "i-lucide-circle-help", color: "neutral", amountMinor: 300 },
+  ])
+  assert.equal(fxReads.filter(base => base === "NOK").length, 2)
 })
 
 test("bankLogos fetches distinct country caches concurrently", async () => {
