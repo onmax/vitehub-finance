@@ -43,6 +43,7 @@ interface TransactionFilters {
 
 const DEFAULT_LIMIT = 50
 const MAX_LIMIT = 200
+const SMALL_HISTORY = 2048
 
 const columns = {
   row: transaction,
@@ -190,14 +191,14 @@ export async function searchTransactions(
   const source = selection(who, scope, assigned)
   const where = and(...conditions, shown, after)
   const totalsSource = assigned ? source : { account: source.account, visible: visibleTransactionsByAccount(who, scope) }
+  const textSearch = !filters.account && !filters.review && filters.q?.trim()
   const rowsQuery = () => {
-    const textSearch = !filters.review && filters.q?.trim()
     const needsReview = filters.review === "needs-review" && options.totals !== false
     if (filters.account || !(textSearch || needsReview)) return selectVisible(source, where)
     // A small visible history is cheaper to sort than a household scan through private
     // rows. Cap the probe so it never counts a large history just to choose an index.
     const large = db.select({ id: transaction.id }).from(transaction)
-      .innerJoin(financialAccount, source.account).where(totalsSource.visible).limit(1).offset(2048)
+      .innerJoin(financialAccount, source.account).where(totalsSource.visible).limit(1).offset(SMALL_HISTORY)
     // With every account in scope, text search can stop at the first page in
     // household order. Check account visibility before probing any transaction rows.
     const outsideScope = db.select({ id: financialAccount.id }).from(financialAccount)
@@ -206,9 +207,9 @@ export async function searchTransactions(
     // scanning a partner's private history. Bound the number of pages to merge.
     const many = db.select({ id: financialAccount.id }).from(financialAccount)
       .where(visibleAccounts(who, scope)).limit(1).offset(8)
-    const useHousehold = textSearch
-      ? or(notExists(outsideScope), exists(large))
-      : and(exists(large), or(notExists(outsideScope), exists(many)))
+    const useHousehold = needsReview
+      ? and(exists(large), or(notExists(outsideScope), exists(many)))
+      : !cursor?.manyMatches ? or(notExists(outsideScope), exists(large)) : undefined
     // Keep a single account on its date index even with a long history.
     const household = db.select({ id: financialAccount.householdId }).from(financialAccount)
       .where(and(visibleAccounts(who, scope), useHousehold)).limit(1).offset(1)
@@ -233,7 +234,10 @@ export async function searchTransactions(
   const [rows, totals] = await Promise.all([rowsPromise, totalsPromise])
   const page = rows.slice(0, limit)
   const last = page.at(-1)
-  const nextCursor = rows.length > limit && last ? encodeCursor({ date: last.row.date, id: last.row.id }) : null
+  // A large match count already proves the visible history is large. Carry only
+  // a plan hint across pages without totals. Both plans recheck visibility.
+  const manyMatches = !!textSearch && (options.totals === false ? cursor?.manyMatches : totals.count > SMALL_HISTORY)
+  const nextCursor = rows.length > limit && last ? encodeCursor({ date: last.row.date, id: last.row.id, manyMatches }) : null
 
   const [partner, linked] = await Promise.all([transferPartners(who, page), visibleReimbursements(who, page)])
   return { items: page.map((row) => toTransaction(row, who, partner(row), linked.get(row.row.id) ?? null)), nextCursor, totals }

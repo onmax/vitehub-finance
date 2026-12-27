@@ -230,6 +230,32 @@ test("text search keeps household order across fully visible accounts and scopes
   }
 })
 
+test("large text searches skip the size check on later pages and recheck access", async () => {
+  sqlite.exec("SAVEPOINT paging")
+  try {
+    insAccount.run("other", "u2", "Other", "household", now)
+    sqlite.exec(`WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n < 2100)
+      INSERT INTO "transaction" (id, household_id, account_id, dedupe_key, date, amount_minor, currency, description, status, excluded, hidden, created_at)
+      SELECT 'match-'||n, 'hh', 'other', 'match-'||n, '2026-03-05', 100, 'EUR', 'Shop', 'booked', 0, 0, 1 FROM seq`)
+    const filters = { q: "shop", limit: 5 }
+    const first = await searchTransactions(u1, filters)
+    const legacy = await searchTransactions(u1, filters, { totals: false })
+    const expected = await searchTransactions(u1, { ...filters, cursor: legacy.nextCursor }, { totals: false })
+    queries.length = 0
+    const second = await searchTransactions(u1, { ...filters, cursor: first.nextCursor }, { totals: false })
+    assert.deepEqual(second.items, expected.items)
+    sqlite.exec("UPDATE financial_account SET visibility = 'private' WHERE id = 'other'")
+    const third = await searchTransactions(u1, { ...filters, cursor: second.nextCursor })
+    assert.deepEqual(third.items.map(row => row.id), expectedIds(u1).slice(0, 5))
+    assert.equal(third.totals.count, expectedIds(u1).length)
+    const pages = queries.filter(({ sql }) => sql.includes('order by "transaction"."date"'))
+    assert.equal(pages.length, 2)
+    for (const { bound } of pages) assert.ok(!bound.includes(2048))
+  } finally {
+    sqlite.exec("ROLLBACK TO paging; RELEASE paging")
+  }
+})
+
 test("totals seek by visible account without binding each account or counting private and hidden rows", async () => {
   sqlite.exec("SAVEPOINT totals")
   try {
