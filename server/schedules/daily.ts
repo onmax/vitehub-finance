@@ -6,12 +6,12 @@ import { dispatchSync } from "#dispatch"
 import { isLocale, FORMAT_LOCALES } from "../../shared/locale"
 import { translator } from "../utils/translate"
 import { sendEmail } from "../utils/mail"
-import { connection, householdSettings, user as users } from "../databases/default"
+import { connection, user as users } from "../databases/default"
 import { isDemo } from "../demo/mode"
 import { seedDemo } from "../demo/seed"
 import { errorMessage, knownOrigin } from "../utils/connections"
 import { revalueManualHoldings } from "../utils/holdings"
-import { detectTransfers } from "../utils/transfers"
+import { detectTransfers, transferHouseholds } from "../utils/transfers"
 import { DEMO_DOMAIN } from "../../shared/demo"
 
 const DAY = 24 * 60 * 60 * 1000
@@ -104,7 +104,7 @@ async function daily(scheduledAt: Date, log: RequestLogger) {
   )
 
   // Pairs moves between accounts again, so rows imported or recategorized since yesterday can still pair.
-  for (const { householdId } of await db.select({ householdId: householdSettings.householdId }).from(householdSettings))
+  for (const { householdId } of await transferHouseholds())
     await step(() => detectTransfers(householdId))
 
   // Silver and other assets typed into a manual account follow today's price.

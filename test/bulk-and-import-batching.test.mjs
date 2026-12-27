@@ -104,7 +104,7 @@ const aliases = registerHooks({
 
 const { bulkUpdateTransactions, undoTransactionBulk } = await import("../server/utils/transactions.ts")
 const { insertTransactions } = await import("../server/utils/sync.ts")
-const { detectTransfers } = await import("../server/utils/transfers.ts")
+const { detectTransfers, transferHouseholds } = await import("../server/utils/transfers.ts")
 const { detectRecurring } = await import("../server/utils/recurring.ts")
 const { overview } = await import("../server/utils/overview.ts")
 const { stakingView, stakingOverview } = await import("../server/utils/staking.ts")
@@ -201,6 +201,37 @@ const addAccount = (id) =>
   sqlite.prepare("INSERT INTO financial_account (id, household_id, owner_id, name, institution, kind, currency, balance_minor, visibility, household_permission, include_in_net_worth, archived, created_at) VALUES (?, 'hh', 'u1', ?, 'ING', 'checking', 'EUR', 0, 'household', 'edit', 1, 0, ?)").run(id, id, now)
 const addTx = (id, accountId, date, amountMinor, description) =>
   sqlite.prepare("INSERT INTO \"transaction\" (id, household_id, account_id, dedupe_key, date, amount_minor, currency, description, status, excluded, hidden, created_at) VALUES (?, 'hh', ?, ?, ?, ?, 'EUR', ?, 'booked', 0, 0, ?)").run(id, accountId, `dk-${id}`, date, amountMinor, description, now)
+
+test("the nightly sweep selects eligible households and restores missing transfer categories", async () => {
+  sqlite.exec("SAVEPOINT sweep")
+  try {
+    sqlite.exec(`
+      INSERT INTO organization (id, name, slug, created_at) VALUES ('empty', 'Empty', 'empty', 1);
+      INSERT INTO household_settings (household_id) VALUES ('empty');
+      INSERT INTO category (id, household_id, name, kind, icon, color) VALUES ('tr', 'hh', 'Traslados', 'transfer', 'i', 'p');
+      UPDATE "transaction" SET excluded = 1;
+    `)
+    addTx("old", "acc-1", dayAgo(401), -100, "Shop")
+    addTx("locked", "acc-1", dayAgo(1), -100, "Shop")
+    addTx("paired", "acc-1", dayAgo(1), -100, "Shop")
+    sqlite.exec(`
+      UPDATE "transaction" SET category_locked = 1 WHERE id = 'locked';
+      UPDATE "transaction" SET transfer_id = 'pair' WHERE id = 'paired';
+    `)
+    resetCounts()
+    assert.deepEqual(await transferHouseholds(), [{ householdId: "empty" }])
+    assert.equal(d1Calls, 1)
+    await detectTransfers("empty")
+    assert.deepEqual(await transferHouseholds(), [])
+
+    addTx("boundary", "acc-1", dayAgo(400), -100, "Exchanged to USD")
+    sqlite.exec(`UPDATE "transaction" SET hidden = 1 WHERE id = 'boundary'`)
+    assert.deepEqual(await transferHouseholds(), [{ householdId: "hh" }])
+    assert.deepEqual(await detectTransfers("hh"), { paired: 0, marked: 1 })
+  } finally {
+    sqlite.exec("ROLLBACK TO sweep; RELEASE sweep")
+  }
+})
 
 test("detectTransfers writes its pairs and marked rows in batches of at most 100 statements", async () => {
   addAccount("acc-t1")
