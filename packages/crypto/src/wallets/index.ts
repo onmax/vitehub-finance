@@ -2,7 +2,7 @@
 // signing.
 import { CryptoError, type CryptoErrorCode } from "../errors.ts"
 import { fromBaseUnits } from "../holdings.ts"
-import { describeBody, jsonRpc, readBody, requester, rpcBody, rpcResponse, type ClientOptions, type Request } from "../http.ts"
+import { describeBody, readBody, requester, rpcBody, rpcResponse, type ClientOptions, type Request } from "../http.ts"
 import type { ChainId, CryptoProvider, CryptoTransaction, CryptoTransactionKind, Holding } from "../model.ts"
 import { parseAddress } from "./address.ts"
 import { CHAINS, type ChainInfo } from "./chains.ts"
@@ -333,6 +333,7 @@ const READERS: Record<ChainId, Reader> = {
   bitcoin: {
     async balance(context) {
       const body = await okJson(context, `${context.rpcUrl ?? "https://mempool.space/api"}/address/${encodeURIComponent(context.address)}`, "mempool.space")
+      if (!body.chain_stats) throw context.fail("unavailable", "mempool.space sent an incomplete answer. Try again later.")
       const sats = (stats: any) => BigInt(stats?.funded_txo_sum ?? 0) - BigInt(stats?.spent_txo_sum ?? 0)
       return liquid(sats(body.chain_stats) + sats(body.mempool_stats))
     },
@@ -343,6 +344,7 @@ const READERS: Record<ChainId, Reader> = {
       let last: string | null = null
       for (let page = 0; page < MAX_PAGES; page++) {
         const list: any[] = await okJson(context, last ? `${base}/${last}` : base, "mempool.space")
+        if (!Array.isArray(list)) throw context.fail("unavailable", "mempool.space sent an incomplete answer. Try again later.")
         for (const tx of list) {
           if (since && tx.status?.block_time && day(tx.status.block_time * 1000) < since) return out
           const parsed = bitcoinTransaction(context, tx)
@@ -364,7 +366,8 @@ const READERS: Record<ChainId, Reader> = {
       if (!response.ok) throw fail("unavailable", `The Solana server returned HTTP ${response.status}. Try again later.`)
       const body = await rpcBody(response)
       if (body.error) throw fail("invalid_address", `The Solana server rejected the address. Check it and connect again. Details: ${describeBody(body.error, "invalid address")}`)
-      return liquid(BigInt(body.result?.value ?? 0))
+      if (body.result?.value === undefined) throw fail("unavailable", "The Solana server sent an incomplete answer. Try again later.")
+      return liquid(BigInt(body.result.value))
     },
   },
   xrpl: {
@@ -417,12 +420,11 @@ const READERS: Record<ChainId, Reader> = {
     },
     // Newest first; the next page starts after the hash it names.
     async transactions(context, since) {
+      const url = context.rpcUrl ?? "https://rpc.nimiqwatch.com"
       const out: CryptoTransaction[] = []
       let startAt: string | null = null
       for (let page = 0; page < MAX_PAGES; page++) {
-        const body = await nimiqCall(context, "getTransactionsByAddress", [context.address, PAGE_SIZE, startAt])
-        if (body.error) throw context.fail("unavailable", `The Nimiq server returned an error. Try again later. Details: ${describeBody(body.error, "unknown error")}`)
-        const list: any[] = body.result?.data ?? []
+        const list: any[] = await nimiqRpc(context.request, url, "getTransactionsByAddress", [context.address, PAGE_SIZE, startAt])
         for (const tx of list) {
           if (since && day(nimiqTime(tx)) < since) return out
           const parsed = nimiqTransaction(context, tx)
@@ -434,13 +436,6 @@ const READERS: Record<ChainId, Reader> = {
       return out
     },
   },
-}
-
-async function nimiqCall(context: Context, method: string, params: unknown[]) {
-  const { response, body } = await jsonRpc(context.request, context.rpcUrl ?? "https://rpc.nimiqwatch.com", method, params)
-  if (response.status === 429) throw context.fail("rate_limited", "The Nimiq server is busy. Try again in a few minutes.")
-  if (!response.ok) throw context.fail("unavailable", `The Nimiq server returned HTTP ${response.status}. Try again later.`)
-  return body
 }
 
 /** A wallet that reads an address's balance. Throws `invalid_address` right away when the address isn't the chain's. */

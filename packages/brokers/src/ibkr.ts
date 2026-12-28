@@ -346,10 +346,11 @@ export function ibkr(credentials: IbkrCredentials, options: IbkrOptions = {}): B
   /** IBKR answers its errors with 200 and XML; a status other than 200 is its edge or the network. */
   async function get(path: string, params: Record<string, string>) {
     const response = await request(`${base}/${path}?${new URLSearchParams({ ...params, v: VERSION })}`)
-    const text = await response.text().catch(() => "")
     if (response.status === 429) throw new BrokerError("rate_limited", `${LABEL} is limiting requests. Try again in a few minutes.`, "ibkr")
     if (!response.ok) throw new BrokerError("unavailable", `${LABEL} returned HTTP ${response.status}. Try again later.`, "ibkr")
-    return text
+    return response.text().catch(() => {
+      throw new BrokerError("unavailable", `${LABEL} sent an incomplete answer. Try again later.`, "ibkr")
+    })
   }
 
   return {

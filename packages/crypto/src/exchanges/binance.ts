@@ -34,8 +34,9 @@ export function binance(credentials: ExchangeCredentials, options: ClientOptions
         if (response.status === 451) throw fail("unavailable", "Binance blocks requests from the region this server runs in.")
         throw fail("unavailable", `Binance returned an error. Try again later. Details: ${message}`)
       }
+      if (!body.balances) throw fail("unavailable", "Binance sent an incomplete answer. Try again later.")
       return mergeHoldings(
-        (body.balances ?? []).map((balance) => ({
+        body.balances.map((balance) => ({
           symbol: normalizeBinanceAsset(balance.asset),
           quantity: Number(balance.free) + Number(balance.locked),
           staked: balance.asset.toUpperCase().startsWith("LD") && balance.asset.length >= 5,

@@ -1,0 +1,228 @@
+import assert from "node:assert/strict"
+import { generateKeyPairSync } from "node:crypto"
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs"
+import { registerHooks, stripTypeScriptTypes } from "node:module"
+import { DatabaseSync } from "node:sqlite"
+import test, { after } from "node:test"
+import { fileURLToPath, pathToFileURL } from "node:url"
+import { createSqlLeaseStore } from "vite-hub/runtime"
+
+// The real Queue handler, sync, provider adapters, and packages. Only fetch, the platform, and the sealing are stand-ins.
+const root = fileURLToPath(new URL("..", import.meta.url))
+const { drizzle } = await import(pathToFileURL(realpathSync(`${root}/node_modules/drizzle-orm/d1.js`)).href)
+const sqlite = new DatabaseSync(":memory:")
+for (const entry of readdirSync(`${root}/server/databases/default/migrations`).sort()) {
+  const path = `${root}/server/databases/default/migrations/${entry}/migration.sql`
+  if (existsSync(path)) sqlite.exec(readFileSync(path, "utf8").replaceAll("--> statement-breakpoint", ""))
+}
+const all = (sql, bound) => ({ results: sqlite.prepare(sql).all(...bound), success: true, meta: {} })
+const statement = (sql, bound = []) => ({
+  bind: (...params) => statement(sql, params),
+  raw: async () => {
+    const prepared = sqlite.prepare(sql)
+    prepared.setReturnArrays(true)
+    return prepared.all(...bound)
+  },
+  all: async () => all(sql, bound),
+  run: async () => all(sql, bound),
+})
+const pem = (type, options) => generateKeyPairSync(type, { ...options, privateKeyEncoding: { type: "pkcs8", format: "pem" } }).privateKey
+const world = (globalThis.__TRUNCATED_READS__ = {
+  db: drizzle({ prepare: (sql) => statement(sql), batch: (statements) => Promise.all(statements.map((entry) => entry.all())) }),
+  leases: createSqlLeaseStore({ dialect: "sqlite", query: async (sql, params) => sqlite.prepare(sql).all(...params) }),
+  bankKey: pem("rsa", { modulusLength: 2048 }),
+})
+const mocks = {
+  "nitro/runtime-config": "export const useRuntimeConfig = () => ({ public: { demo: false } })",
+  "./ai-gateway": "export const routeFor = async () => null",
+  "./translate": "export const translator = async () => code => code",
+  "vite-hub/database": "const w = globalThis.__TRUNCATED_READS__; export const db = w.db; export const defineDatabase = x => x; export const useLeases = () => w.leases",
+  "vite-hub/queue": "export const defineQueue = x => x",
+  "vite-hub/kv": "export const kv = { get: async () => [null, undefined], set: async () => [null] }",
+  "vite-hub/cache": "export const defineCachedFunction = () => async base => ({ at: Date.now(), rates: { [base]: 1 } })",
+  "vite-hub/env": "export const useServerEnv = () => ({ finance: {}, coingecko: {}, enableBanking: { appId: 'app', privateKey: { unseal: () => globalThis.__TRUNCATED_READS__.bankKey } } })",
+  "evlog": "export const log = { set() {}, emit() {}, warn() {}, info() {}, error() {} }; export const createLogger = () => log",
+}
+const sealing = "export const unseal = async () => globalThis.__TRUNCATED_READS__.credentials; export const seal = async () => 'sealed'"
+const hooks = registerHooks({
+  resolve(specifier, context, next) {
+    const mock = specifier === "./crypto" && context.parentURL.includes("/server/utils/") ? sealing : mocks[specifier]
+    if (mock) return { url: `data:text/javascript;base64,${Buffer.from(mock).toString("base64")}`, shortCircuit: true }
+    if (specifier.startsWith("#shared/")) return next(new URL(`../shared/${specifier.slice(8)}.ts`, import.meta.url).href, context)
+    if (specifier.startsWith(".") && !/\.\w+$/.test(specifier))
+      for (const path of [`${specifier}.ts`, `${specifier}/index.ts`]) {
+        const file = new URL(path, context.parentURL)
+        if (existsSync(file)) return next(file.href, context)
+      }
+    return next(specifier, context)
+  },
+  // Node can't strip this file's parameter properties.
+  load(url, context, next) {
+    if (!url.endsWith("/server/providers/types.ts")) return next(url, context)
+    return { format: "module", shortCircuit: true, source: stripTypeScriptTypes(readFileSync(fileURLToPath(url), "utf8"), { mode: "transform" }) }
+  },
+})
+const { default: queue } = await import("../server/queues/sync.ts")
+hooks.deregister()
+
+sqlite.exec(`
+  INSERT INTO organization (id, name, slug, created_at) VALUES ('hh', 'Home', 'home', 0);
+  INSERT INTO user (id, name, email, email_verified, created_at, updated_at) VALUES ('u1', 'Ada', 'ada@example.com', 1, 0, 0);
+  INSERT INTO household_settings (household_id, currency) VALUES ('hh', 'EUR');
+`)
+
+/** Headers and the first half of a body, then the connection drops. */
+function truncated(text) {
+  let sent = false
+  return new Response(new ReadableStream({
+    pull(controller) {
+      if (sent) return controller.error(new TypeError("terminated"))
+      sent = true
+      controller.enqueue(new TextEncoder().encode(text.slice(0, text.length >> 1)))
+    },
+  }))
+}
+
+const { fetch: realFetch } = globalThis
+const { warn } = console
+let answer, requests, cut
+globalThis.fetch = async (input, init) => {
+  const url = new URL(input)
+  // Every coin costs 1 EUR, today and in the past.
+  if (url.host === "api.coingecko.com")
+    return Response.json(url.pathname.endsWith("/market_chart") ? { prices: [[Date.now(), 1]] } : Object.fromEntries(url.searchParams.get("symbols").split(",").map((symbol) => [symbol, { eur: 1 }])))
+  const body = answer(url, init.body)
+  const text = typeof body === "string" ? body : JSON.stringify(body)
+  return requests++ === cut ? truncated(text) : new Response(text)
+}
+console.warn = () => {}
+after(() => {
+  globalThis.fetch = realFetch
+  console.warn = warn
+})
+
+const DAY = 86_400_000
+const now = Date.now()
+const date = (daysAgo) => new Date(now - daysAgo * DAY).toISOString().slice(0, 10)
+const nimiq = "NQ07 0000 0000 0000 0000 0000 0000 0000 0000"
+const validator = "NQ81 C01N BASE 0000 0000 0000 0000 0000 0000"
+const btc = "1" + "a".repeat(30)
+const nimiqHistory = Array.from({ length: 250 }, (_, i) => ({ hash: `n${i}`, blockNumber: 9_000_000, timestamp: now - (i + 1) * DAY, from: validator, to: nimiq, value: 1000, fee: 0, executionResult: true }))
+const btcHistory = Array.from({ length: 30 }, (_, i) => ({
+  txid: `b${i}`, status: { confirmed: true, block_time: Math.floor((now - (i + 1) * 5 * DAY) / 1000) }, fee: 0,
+  vin: [], vout: [{ scriptpubkey_address: btc, value: 100_000_000 }],
+}))
+const page = (list, key, last, size) => {
+  const start = last ? list.findIndex((entry) => entry[key] === last) + 1 : 0
+  return list.slice(start, start + size)
+}
+const nimiqAnswers = (account, staker) => (url, body) => {
+  if (!body) return url.pathname.includes("restake") ? { from: url.searchParams.get("from"), to: url.searchParams.get("to"), groups: [] } : [{ address: validator }]
+  const { method, params } = JSON.parse(body)
+  if (method === "getAccountByAddress") return { result: { data: account } }
+  if (method === "getStakerByAddress") return staker
+  if (method === "getValidatorByAddress") return { result: { data: { rewardAddress: validator } } }
+  return { result: { data: page(nimiqHistory, "hash", params[2], params[1]) } }
+}
+const bitcoinAnswers = (funded) => (url) =>
+  url.pathname.includes("/txs/") ? page(btcHistory, "txid", url.pathname.split("/chain/")[1], 25) : { chain_stats: { funded_txo_sum: funded, spent_txo_sum: 0 }, mempool_stats: { funded_txo_sum: 0, spent_txo_sum: 0 } }
+
+const providers = {
+  nimiq: [{ address: nimiq }, nimiqAnswers({ balance: 500_000 }, { result: { data: { balance: 900_000, inactiveBalance: 0, retiredBalance: 0, delegation: validator } } })],
+  bitcoin: [{ address: btc }, bitcoinAnswers(700_000_000)],
+  solana: [{ address: "1".repeat(32) }, () => ({ result: { value: 4e9 } })],
+  binance: [{ key: "k", secret: "s" }, () => ({ balances: [{ asset: "BTC", free: "2", locked: "0" }] })],
+  coinbase: [{ key: "k", secret: pem("ec", { namedCurve: "P-256" }) }, (url) =>
+    url.searchParams.has("page")
+      ? { data: [{ currency: "ETH", balance: { amount: "3", currency: "ETH" } }], pagination: {} }
+      : { data: [{ currency: "BTC", balance: { amount: "2", currency: "BTC" } }], pagination: { next_uri: "/v2/accounts?page=2" } }],
+  enable_banking: [{ sessionId: "s", accounts: ["acc"] }, (url) => {
+    if (url.pathname.endsWith("/balances")) return { balances: [{ balance_type: "CLBD", balance_amount: { amount: "12.50", currency: "EUR" } }] }
+    const next = url.searchParams.get("continuation_key")
+    return {
+      transactions: [{ transaction_id: next ?? "a", booking_date: date(next ? 200 : 2), transaction_amount: { amount: "1.00", currency: "EUR" }, credit_debit_indicator: "CRDT" }],
+      // The older page is only there for a sync that asks that far back.
+      continuation_key: next || url.searchParams.get("date_from") > date(200) ? null : "b",
+    }
+  }],
+  ibkr: [{ token: "t", queryId: "1" }, (url) =>
+    url.pathname.endsWith("/SendRequest")
+      ? "<FlexStatementResponse><Status>Success</Status><ReferenceCode>1</ReferenceCode></FlexStatementResponse>"
+      : `<FlexQueryResponse><FlexStatements><FlexStatement accountId="U1"><CashReport><CashReportCurrency currency="EUR" endingCash="5"/></CashReport></FlexStatement></FlexStatements></FlexQueryResponse>`],
+}
+
+function connect(provider, credentials) {
+  world.credentials = credentials
+  sqlite.exec(`DELETE FROM financial_account; DELETE FROM connection;
+    INSERT INTO connection (id, household_id, owner_id, provider, name, status, credentials) VALUES ('c1', 'hh', 'u1', '${provider}', 'Mine', 'active', 'sealed')`)
+}
+/** One delivery, with the response at `truncate` cut off. False when the Queue would try again. */
+async function sync(truncate = -1) {
+  requests = 0
+  cut = truncate
+  return queue.handler({ payload: { connectionId: "c1", trigger: "schedule" } }).then(() => true, () => false)
+}
+const rows = (sql) => sqlite.prepare(sql).all().map((row) => ({ ...row }))
+const saved = () => ({
+  accounts: rows("SELECT balance_minor FROM financial_account"),
+  holdings: rows("SELECT symbol, quantity FROM holding ORDER BY symbol"),
+  staking: rows("SELECT liquid, active, validator FROM staking_position"),
+  today: rows(`SELECT balance_minor FROM balance_snapshot WHERE date = '${date(0)}'`),
+  transactions: rows('SELECT count(*) n FROM "transaction"'),
+})
+
+for (const [provider, [credentials, answers]] of Object.entries(providers)) {
+  test(`${provider}: a response cut off midway changes nothing saved, and a retry completes a first sync`, async () => {
+    answer = answers
+    connect(provider, credentials)
+    assert.equal(await sync(), true)
+    const complete = saved()
+    const firstReads = requests
+    assert.ok(complete.accounts[0].balance_minor > 0)
+
+    assert.equal(await sync(), true)
+    const laterReads = requests
+    for (let index = 0; index < laterReads; index++) {
+      await sync(index)
+      assert.deepEqual(saved(), complete, `request ${index} of a later sync`)
+    }
+
+    for (let index = 0; index < firstReads; index++) {
+      connect(provider, credentials)
+      await sync(index)
+      const partial = saved()
+      // Nothing yet, or the true balance: never a smaller one.
+      if (partial.accounts.length) assert.deepEqual(partial.accounts, complete.accounts, `request ${index} of a first sync`)
+      assert.equal(await sync(), true)
+      assert.deepEqual(saved(), complete, `the sync after request ${index} of a first sync`)
+    }
+  })
+}
+
+test("a cut-off balance is retried, and the stored staking position waits for a complete read", async () => {
+  const [credentials, answers] = providers.nimiq
+  answer = answers
+  connect("nimiq", credentials)
+  await sync()
+  for (const [index, retried] of [[0, true], [1, true], [3, false], [4, false]]) assert.equal(await sync(index), !retried, `request ${index}`)
+})
+
+for (const [name, provider, answers, holdings] of [
+  ["an emptied Nimiq wallet that no longer stakes", "nimiq", nimiqAnswers({ balance: 0 }, { error: { code: -32603, message: "Internal error", data: `No staker with address: ${nimiq}` } }), [{ symbol: "NIM", quantity: 0 }]],
+  ["an emptied Bitcoin wallet", "bitcoin", bitcoinAnswers(0), [{ symbol: "BTC", quantity: 0 }]],
+  ["an emptied Solana wallet", "solana", () => ({ result: { value: 0 } }), [{ symbol: "SOL", quantity: 0 }]],
+  ["an empty Binance account", "binance", () => ({ balances: [] }), []],
+  ["an empty Coinbase account", "coinbase", () => ({ data: [], pagination: {} }), []],
+]) {
+  test(`${name} still syncs to zero`, async () => {
+    const [credentials, before] = providers[provider]
+    answer = before
+    connect(provider, credentials)
+    await sync()
+    answer = answers
+    assert.equal(await sync(), true)
+    const { accounts, staking, ...rest } = saved()
+    assert.deepEqual({ accounts, holdings: rest.holdings }, { accounts: [{ balance_minor: 0 }], holdings })
+    if (provider === "nimiq") assert.deepEqual(staking, [{ liquid: "0", active: "0", validator: null }])
+  })
+}
