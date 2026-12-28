@@ -63,7 +63,12 @@ export function enableBanking(config: EnableBankingConfig) {
     const accounts = credentials.accounts.map(
       (uid): BankAccount => credentials.details?.[uid] ?? { uid, name: "Bank account", iban: null, currency: "EUR", kind: "checking" },
     )
-    const reads = await readAccounts(bankClient(config), credentials.sessionId, accounts, { since: options.since }).catch((error) => {
+    const client = bankClient(config)
+    const bank: typeof client = {
+      ...client,
+      transactions: (consentId, uid) => client.transactions(consentId, uid, { since: options.accountSince?.(uid) ?? options.since }),
+    }
+    const reads = await readAccounts(bank, credentials.sessionId, accounts).catch((error) => {
       throw asProviderError(error)
     })
     const result: ProviderAccount[] = []
