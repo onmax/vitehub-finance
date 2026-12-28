@@ -82,7 +82,7 @@ const aliases = registerHooks({
   },
 })
 
-const { bulkUpdateTransactions, refundCandidates, updateTransaction } = await import("../server/utils/transactions.ts")
+const { bulkUpdateTransactions, refundCandidates, searchTransactions, updateTransaction } = await import("../server/utils/transactions.ts")
 aliases.deregister()
 
 const now = Date.now()
@@ -152,4 +152,23 @@ test("refund candidates use only the household's expense categories and respect 
   const { sql, bound } = selects.at(-1)
   const plan = sqlite.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...bound)
   assert.ok(plan.some(row => row.detail.includes("category_household_idx")))
+})
+
+test("marking an expense reviewed skips refund validation and updates the next Needs review page", async () => {
+  for (const id of ["secret", "hotel-refund-elsewhere", "partner-hidden"])
+    assert.equal(await code(updateTransaction(u1, id, { reviewed: true })), "errorNoSuchTransaction")
+  assert.equal(await code(updateTransaction(u1, "flight", { reviewed: true, categoryId: "cat-work" })), "transactionUnlinkRefundFirst")
+  const filters = { review: "needs-review", hideExcluded: true }
+  const before = await searchTransactions(u1, filters)
+  selects.length = 0
+  const saved = await updateTransaction(u1, "flight", { reviewed: true })
+  assert.equal(saved.review.reviewedBy, u1.userId)
+  assert.ok(!selects.some(({ sql }) => /from "transaction_review" where "transaction_review"."reimbursement_of"/.test(sql)))
+
+  const after = await searchTransactions(u1, filters)
+  assert.deepEqual(after.items.map(row => row.id), before.items.filter(row => row.id !== "flight").map(row => row.id))
+  assert.deepEqual(after.totals, { ...before.totals, count: before.totals.count - 1, outMinor: before.totals.outMinor - 5000 })
+  assert.equal(after.items.find(row => row.id === "flight-refund").review.reimbursementOf, "flight")
+  await updateTransaction(u1, "flight", { reviewed: false })
+  assert.deepEqual((await searchTransactions(u1, filters)).totals, before.totals)
 })

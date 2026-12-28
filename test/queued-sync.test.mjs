@@ -817,6 +817,52 @@ test("a stalled retry resumes its own row after two failures and never repeats s
   assert.equal(runs().at(-1).id, id)
 })
 
+for (const trigger of ["manual", "schedule"]) {
+  test(`late cleanup cannot erase a redelivered ${trigger} sync between account writes`, async (t) => {
+    await dispatchSync("c1", trigger)
+    const [message] = world.messages
+    const [, other] = await world.leases.acquire("sync:c1", { owner: "other", ttl: 900 })
+    const account = { externalId: "a", name: "Cash", kind: "checking", currency: "EUR", balanceMinor: 100 }
+    let calls = 0
+    world.bank = async () => {
+      calls++
+      return { accounts: [account, { ...account, externalId: "b", name: "Private", error: "Bank detail" },
+        { ...account, externalId: "c", balanceMinor: 300 }] }
+    }
+    const written = Promise.withResolvers()
+    const resume = Promise.withResolvers()
+    world.afterSnapshot = () => {
+      world.afterSnapshot = undefined
+      written.resolve()
+      return resume.promise
+    }
+    // The lookup observed another request, but its response arrives after that holder
+    // released and a second copy of this message started saving the accounts.
+    let active
+    const get = world.leases.get.bind(world.leases)
+    const lookup = t.mock.method(world.leases, "get", async (key) => {
+      const holder = await get(key)
+      lookup.mock.restore()
+      await other.release()
+      active = deliveryAction(message, 2)
+      await written.promise
+      return holder
+    })
+    const cleanup = await deliveryAction(message, 1)
+    const during = runs()
+    resume.resolve()
+    const finished = await active
+    const repeat = await deliveryAction(message, 3)
+    const balances = sqlite.prepare("SELECT balance_minor FROM financial_account WHERE connection_id = 'c1' ORDER BY external_id").all()
+    const warning = sqlite.prepare("SELECT last_error FROM connection").get().last_error
+    assert.deepEqual({ calls, cleanup, finished, repeat, balances: balances.map(row => row.balance_minor), warning },
+      { calls: 1, cleanup: ["ack"], finished: ["ack"], repeat: ["ack"], balances: [100, 300], warning: "providerPartial" })
+    assert.deepEqual(during, [{ id: message.runId, status: "running" }])
+    assert.deepEqual(runs(), [{ id: message.runId, status: "succeeded" }])
+    assert.match(sqlite.prepare("SELECT error FROM sync_run").get().error, /Private: Bank detail/)
+  })
+}
+
 test("a click discarded during another sync stays discarded on redelivery", async () => {
   await dispatchSync("c1", "manual")
   const [message] = world.messages
