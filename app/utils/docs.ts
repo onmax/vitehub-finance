@@ -27,7 +27,7 @@ export const useDocsNavigation = () =>
         items.map((item) => ({ ...item, exact: true, ...(item.children ? { children: exact(item.children) } : {}) }))
       return exact(tree.length === 1 && tree[0]!.path === "/docs" && tree[0]!.children ? tree[0]!.children : tree)
     },
-    { default: (): DocsNavigationItem[] => [] },
+    { default: (): DocsNavigationItem[] => [], getCachedData: cachedUnlessRefreshed, dedupe: "defer" },
   )
 
 /** Where a provider's guide is, from its catalog id (app/utils/connect-catalog.ts). */
