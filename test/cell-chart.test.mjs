@@ -85,3 +85,16 @@ test("split and merge restart animation and remove departing cells", (t) => {
     assert.equal(frames.size, 0)
   }
 })
+
+test("a large layout measures only cells near each other and keeps its shape", (t) => {
+  const { chart, circles } = mount(t)
+  const many = Array.from({ length: 100 }, (_, i) => ({ id: String(i), name: "Food", value: 100 + i % 7 * 120 }))
+  const { hypot } = Math
+  let distances = 0
+  t.after(() => { Math.hypot = hypot })
+  Math.hypot = (x, y) => { distances++; return hypot(x, y) }
+  chart.set(many)
+  assert.ok(distances < 1_000_000, `${distances} distances`)
+  assert.deepEqual([0, 50, 99].map(i => [circles[i * 2].attrs.cx, circles[i * 2].attrs.cy].map(v => Number(v).toFixed(1))), [["339.0", "191.4"], ["483.8", "261.1"], ["446.1", "-12.5"]])
+  chart.destroy()
+})
