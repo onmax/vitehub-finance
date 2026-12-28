@@ -93,7 +93,7 @@ globalThis.fetch = async (input, init) => {
     return Response.json(url.pathname.endsWith("/market_chart") ? { prices: [[Date.now(), 1]] } : Object.fromEntries(url.searchParams.get("symbols").split(",").map((symbol) => [symbol, { eur: 1 }])))
   const body = answer(url, init.body)
   const text = typeof body === "string" ? body : JSON.stringify(body)
-  return requests++ === cut ? truncated(text) : new Response(text)
+  return requests++ === cut ? truncated(text) : new Response(text, { status: body.status ?? 200 })
 }
 console.warn = () => {}
 after(() => {
@@ -287,4 +287,45 @@ for (const mode of ["inline", "queued"]) {
     assert.deepEqual(bank.windows, [["a", date(10)], ["b", date(10)]])
     assert.deepEqual([returned.transactions, returned.chart], [1, date(0)])
   })
+
+  for (const days of [5, 30, 400])
+    for (const failure of ["cut-off", "rate-limited"])
+      for (const balances of [true, false])
+        test(`a saved bank account ${failure} for ${days} days gets what it missed by ${mode} sync${balances ? "" : ", without a balance from the bank"}`, async () => {
+          let windows, failing, elapsed = 0
+          answer = (url) => {
+            const [, , account, read] = url.pathname.split("/")
+            if (failing && account === "b") {
+              if (failure === "rate-limited") return { status: 429 }
+              cut = requests
+            }
+            if (read === "balances") return { balances: balances ? [{ balance_type: "CLBD", balance_amount: { amount: "12.50", currency: "EUR" } }] : [] }
+            const from = url.searchParams.get("date_from")
+            windows[account] = from
+            // One transaction every five days, as far back as asked and up to the day of this sync.
+            const made = Array.from({ length: 90 }, (_, i) => i * 5 + 1).filter((ago) => ago >= days - elapsed && date(ago) >= from)
+            return { transactions: made.map((ago) => ({ transaction_id: `${account}-${ago}`, booking_date: date(ago), transaction_amount: { amount: "1.00", currency: "EUR" }, credit_debit_indicator: "CRDT" })), continuation_key: null }
+          }
+          const next = async () => {
+            windows = {}
+            assert.equal(await sync(-1, mode === "queued" ? crypto.randomUUID() : undefined), true)
+            return windows
+          }
+          connect("enable_banking", { sessionId: "s", accounts: ["a", "b"] })
+          await next()
+          // The first sync was `days` ago. Every one since then failed for b.
+          sqlite.exec(`UPDATE connection SET last_synced_at = last_synced_at - ${days * DAY};
+            UPDATE financial_account SET balance_updated_at = balance_updated_at - ${days * DAY};
+            UPDATE balance_snapshot SET date = 'moved ' || date(date, '-${days} days');
+            UPDATE balance_snapshot SET date = substr(date, 7)`)
+          elapsed = days
+          failing = true
+          await next()
+          failing = false
+          const recovery = await next()
+          const reach = Math.min(days, 365)
+          const [{ missed }] = rows(`SELECT count(*) missed FROM "transaction" WHERE external_id LIKE 'b-%' AND date > '${date(reach)}'`)
+          assert.deepEqual({ missed, ...recovery }, { missed: Math.ceil((reach - 1) / 5), a: date(10), b: date(Math.min(days + 10, 365)) })
+          assert.deepEqual(await next(), { a: date(10), b: date(10) })
+        })
 }

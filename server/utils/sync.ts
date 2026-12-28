@@ -16,6 +16,7 @@ import { bankConfig, englishError, errorMessage } from "./connections"
 import { errorCode } from "./error-codes"
 import { seal, unseal } from "./crypto"
 import { guardedRows } from "./batch"
+import { addDays } from "./dates"
 import { replaceHoldings } from "./holdings"
 import { saveStaking } from "./staking"
 import { valueCoinTransactions, valueHoldings } from "./prices"
@@ -530,15 +531,28 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
       ? (await db.select({ currency: financialAccount.currency }).from(financialAccount).where(eq(financialAccount.connectionId, row.id)))
           .map((entry) => entry.currency)
       : undefined
-    // A bank account whose first read failed was never saved, while the ones beside it moved the connection's date on.
-    // The error stays until every account is saved, so without one a missing account is one its owner deleted.
+    // A bank account that fails keeps its own date while the ones beside it move the connection's on: the day of its last
+    // snapshot, which every good read writes, or none when it was never saved. The error stays until every account is
+    // read, so without one a missing account is one its owner deleted.
     const bankRetry = row.provider === "enable_banking" && !initial && row.lastError !== null
     const before = leaseId || bankRetry
-      ? await db.select({ externalId: financialAccount.externalId }).from(financialAccount).where(eq(financialAccount.connectionId, connectionId))
+      ? await db.select({
+          externalId: financialAccount.externalId,
+          lastRead: bankRetry
+            ? sql<string | null>`(select max(${balanceSnapshot.date}) from ${balanceSnapshot} where ${balanceSnapshot.accountId} = ${financialAccount.id})`
+            : sql<null>`null`,
+        }).from(financialAccount).where(eq(financialAccount.connectionId, connectionId))
       : []
     const previousIds = new Set(before.map(account => account.externalId))
     const neverRead = (externalId: string) => bankRetry && !previousIds.has(externalId)
-    const accountSince = (externalId: string) => (neverRead(externalId) ? firstSince : since)
+    const lastReads = new Map(before.map((account) => [account.externalId, account.lastRead]))
+    const accountSince = (externalId: string) => {
+      if (neverRead(externalId)) return firstSince
+      const lastRead = lastReads.get(externalId)
+      if (!since || !lastRead) return since
+      const missed = addDays(lastRead, -10)
+      return missed > since ? since : missed < firstSince ? firstSince : missed
+    }
     const result = await provider(credentials, { since, accountSince, initial, pendingPaymentIds, paymentCurrencies })
     if (await discardObsoleteDelivery()) return { added: 0, error: null }
     log.set({ sync: { runId, since, fetchMs: Date.now() - started, accounts: result.accounts.length } })
