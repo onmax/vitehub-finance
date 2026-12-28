@@ -1,5 +1,5 @@
 import { HTTPError } from "./http-error"
-import { and, desc, eq, exists, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, not, notExists, or, sql, type SQL, type SQLWrapper } from "drizzle-orm"
+import { and, desc, eq, exists, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, not, notExists, or, sql, type SQL, type SQLWrapper, type WithSubquery } from "drizzle-orm"
 
 import { db } from "vite-hub/database"
 import { kv } from "vite-hub/kv"
@@ -45,7 +45,6 @@ const DEFAULT_LIMIT = 50
 const MAX_LIMIT = 200
 const SMALL_HISTORY = 2048
 const SMALL_CATEGORY_PAGE = 256
-const LONG_HISTORY = 8192
 const MAX_SPLIT_SCAN = 4096
 
 const columns = {
@@ -64,8 +63,9 @@ function selection(who: Pick<Member, "userId" | "householdId">, scope: Scope, id
     : { account: eq(financialAccount.id, transaction.accountId), visible: visibleTransactions(who, scope) }
 }
 
-function selectVisible({ account, visible }: ReturnType<typeof selection>, where?: SQL) {
+function selectVisible({ account, visible }: ReturnType<typeof selection>, where?: SQL, ...ctes: WithSubquery[]) {
   return db
+    .with(...ctes)
     .select(columns)
     .from(transaction)
     .innerJoin(financialAccount, account)
@@ -165,20 +165,23 @@ async function filterConditions(who: Member, filters: TransactionFilters) {
 
 /**
  * Transactions that may match a category in a long history: their own category, or one of their splits mentions it.
- * `small` is whether at most `limit` rows have it, so reading them beats scanning the household; `ids` selects nothing
- * otherwise. Callers still check the exact category and access.
+ * `small.ok` is whether at most `limit` rows have it, so reading them beats scanning the household; `ids` selects nothing
+ * otherwise. Queries using `ids` need `small` in their `with`, and still check the exact category and access.
  */
 function categoryCandidates(who: Pick<Member, "householdId">, category: string, limit: number) {
   const household = sql`${transaction} where ${transaction.householdId} = ${who.householdId}`
   const own = category === "none" ? sql`${household} and ${transaction.categoryId} is null` : sql`${transaction} where ${transaction.categoryId} = ${category}`
   // Split reviews have no household, so stop once everyone's splits would cost more than scanning this one.
   const splits = sql`${transactionReview} where ${transactionReview.splits} is not null`
-  const small = sql`(exists (select 1 from ${household} limit 1 offset ${LONG_HISTORY})
-    and not exists (select 1 from ${own} limit 1 offset ${limit})
-    and not exists (select 1 from ${splits} limit 1 offset ${MAX_SPLIT_SCAN}))`
-  // SQLite would check `small` once per row it reads. Joining from it first reads nothing when it's false.
-  const ids = sql`select ${transaction.id} from (select 1 where ${small}) cross join ${own}
-    union all select ${transactionReview.transactionId} from (select 1 where ${small}) cross join ${splits}
+  // D1 bills every row read: check once per query, and stop at the first answer. A big category answers soonest.
+  const small = db.$with("small", { ok: sql<number>`ok`.as("ok") }).as(sql`select case
+    when exists (select 1 from ${own} limit 1 offset ${limit}) then 0
+    when not exists (select 1 from ${household} limit 1 offset ${SMALL_HISTORY}) then 0
+    when exists (select 1 from ${splits} limit 1 offset ${MAX_SPLIT_SCAN}) then 0
+    else 1 end as ok`)
+  // SQLite would check `ok` once per row it reads. Joining from it first reads nothing when it's false.
+  const ids = sql`select ${transaction.id} from small cross join ${own} and small.ok
+    union all select ${transactionReview.transactionId} from small cross join ${splits} and small.ok
       and instr(${transactionReview.splits}, ${category === "none" ? "null" : category}) > 0`
   return { ids, small }
 }
@@ -219,11 +222,11 @@ export async function searchTransactions(
   const rowsQuery = () => {
     if (category) {
       const { ids, small } = categoryCandidates(who, category, SMALL_CATEGORY_PAGE)
-      const household = sql`(select ${who.householdId} where not ${small})`
+      const household = sql`(select ${who.householdId} from small where not ok)`
       const newest = db.select({ id: transaction.id }).from(transaction).innerJoin(financialAccount, source.account)
         .where(and(eq(transaction.householdId, household), totalsSource.visible, where))
         .orderBy(desc(transaction.date), desc(transaction.id)).limit(limit + 1)
-      return selectVisible(selection(who, scope, sql`(${ids} union all select id from ${newest})`), where)
+      return selectVisible(selection(who, scope, sql`(${ids} union all select id from ${newest})`), where, small)
     }
     if (filters.account || !(textSearch || (needsReview && options.totals !== false))) return selectVisible(source, where)
     // A small visible history is cheaper to sort than a household scan through private
@@ -259,8 +262,8 @@ export async function searchTransactions(
   const totalsQuery = () => {
     if (!category) return sumMatchRows(totalsSource, accountMatches, needsReview)
     const { ids, small } = categoryCandidates(who, category, SMALL_HISTORY)
-    return sumMatchRows(selection(who, scope, sql`(${ids})`), accountMatches, false)
-      .unionAll(sumMatchRows(totalsSource, and(sql`not ${small}`, accountMatches), false))
+    return sumMatchRows(selection(who, scope, sql`(${ids})`), accountMatches, false, small)
+      .unionAll(sumMatchRows(totalsSource, and(sql`not (select ok from small)`, accountMatches), false))
   }
   const totalsPromise =
     options.totals !== false
@@ -288,8 +291,9 @@ export async function searchTransactions(
  * In and out (positive) over the matches, without excluded rows; `count` counts every match the caller may see, and
  * `excluded` the excluded ones among them.
  */
-function sumMatchRows({ account, visible }: ReturnType<typeof selection>, where: SQL | undefined, needsReview: boolean) {
+function sumMatchRows({ account, visible }: ReturnType<typeof selection>, where: SQL | undefined, needsReview: boolean, ...ctes: WithSubquery[]) {
   const sums = db
+    .with(...ctes)
     .select({
       currency: transaction.currency,
       inMinor: sql<number>`coalesce(sum(case when ${transaction.excluded} = 0 and ${transaction.amountMinor} > 0 then ${transaction.amountMinor} else 0 end), 0)`.as("in_minor"),
