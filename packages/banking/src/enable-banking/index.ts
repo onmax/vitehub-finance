@@ -83,7 +83,11 @@ export function enableBanking(options: EnableBankingOptions): EnableBankingClien
       body: body === undefined ? undefined : JSON.stringify(body),
     })
     const parsed = await readBody(response)
-    if (response.ok) return parsed as T
+    if (response.ok) {
+      // Text is a JSON body cut off on the way: read as an empty page, the rest of the history would never be asked for.
+      if (typeof parsed === "string") throw fail("unavailable", "Enable Banking sent an incomplete answer. Try again later.")
+      return parsed as T
+    }
     const message = describeBody(parsed, `HTTP ${response.status}`)
     const text = typeof parsed === "string" ? parsed : JSON.stringify(parsed)
     if (response.status === 401 || response.status === 403 || /EXPIRED_SESSION|SESSION_EXPIRED|CLOSED_SESSION/i.test(text)) {

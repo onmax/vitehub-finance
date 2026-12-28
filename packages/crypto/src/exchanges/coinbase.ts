@@ -55,7 +55,8 @@ export function coinbase(credentials: ExchangeCredentials, options: ClientOption
           if (response.status === 429) throw fail("rate_limited", "Coinbase is limiting requests. Try again in a few minutes.")
           throw fail("unavailable", `Coinbase returned an error. Try again later. Details: ${message}`)
         }
-        for (const account of body.data ?? []) {
+        if (!body.data) throw fail("unavailable", "Coinbase sent an incomplete answer. Try again later.")
+        for (const account of body.data) {
           const code = typeof account.currency === "string" ? account.currency : account.currency?.code
           const name = typeof account.currency === "string" ? null : account.currency?.name
           entries.push({ symbol: (account.balance?.currency || code || "").toUpperCase(), name, quantity: Number(account.balance?.amount ?? 0) })

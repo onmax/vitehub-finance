@@ -64,7 +64,9 @@ export async function nimiqRpc(request: Request, url: string, method: string, pa
     if (absent && detail.startsWith(absent)) return null
     throw fail("unavailable", `The Nimiq server couldn't answer ${method}. Try again later. Details: ${describeBody(body.error, "unknown error")}`)
   }
-  return body.result?.data ?? null
+  // A body cut off on the way has no result. Read as "nothing here", it would zero the balance or the stake.
+  if (body.result?.data === undefined) throw fail("unavailable", `The Nimiq server sent an incomplete answer to ${method}. Try again later.`)
+  return body.result.data
 }
 
 async function getJson(request: Request, url: string, label: string) {
