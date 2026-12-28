@@ -209,9 +209,12 @@ export function createCellChart(svg: SVGSVGElement, options: CellChartOptions) {
     const live = [...nodes.values()].filter((n) => !n.mergeTo && n.r > 0.3)
     for (let it = 0; it < 3; it++) for (let i = 0; i < live.length; i++) for (let j = i + 1; j < live.length; j++) {
       const a = live[i]!, b = live[j]!
-      let dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy)
-      if (d < 0.01) { dx = 0.01 * (i - j); dy = 0.01; d = Math.hypot(dx, dy) }
+      let dx = b.x - a.x, dy = b.y - a.y
       const min = (a.r + b.r) * (1 - o.squish) + o.gap
+      // Most pairs are far apart, and `Math.hypot` is slow. The margin leaves close calls to the exact check below.
+      if (dx * dx + dy * dy > min * min * 1.001) continue
+      let d = Math.hypot(dx, dy)
+      if (d < 0.01) { dx = 0.01 * (i - j); dy = 0.01; d = Math.hypot(dx, dy) }
       if (d >= min) continue
       const overlap = (min - d) * 0.6, wa = (b.r * b.r) / (a.r * a.r + b.r * b.r + 1e-6)
       a.x -= (dx / d) * overlap * wa; a.y -= (dy / d) * overlap * wa
