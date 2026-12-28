@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from "node:url"
 
 const root = fileURLToPath(new URL("..", import.meta.url))
 const { drizzle } = await import(pathToFileURL(realpathSync(`${root}/node_modules/drizzle-orm/d1.js`)).href)
+const { sql } = await import(pathToFileURL(realpathSync(`${root}/node_modules/drizzle-orm/index.js`)).href)
 
 const sqlite = new DatabaseSync(":memory:")
 const migrationsDir = `${root}/server/databases/default/migrations`
@@ -155,13 +156,54 @@ test("saveStaking preserves previous position and events when an event chunk ins
 
   let inserts = 0
   failOnSql = (sqlStr) => sqlStr.includes('insert into "staking_event"') && ++inserts === 2
-  await assert.rejects(() => saveStaking("acc-1", makeLedger("val-new", 16)), isSimulatedFailure)
+  await assert.rejects(() => saveStaking("acc-1", makeLedger("val-new", 1001)), isSimulatedFailure)
   failOnSql = null
 
   const [pos] = sqlite.prepare("SELECT validator FROM staking_position WHERE account_id = 'acc-1'").all()
   const evs = sqlite.prepare("SELECT id FROM staking_event WHERE account_id = 'acc-1' ORDER BY id").all()
   assert.equal(pos?.validator, "val-old")
   assert.deepEqual(evs.map((r) => r.id), ["ev-val-old-0", "ev-val-old-1"])
+})
+
+test("saveStaking writes only the events that changed since the last read", async () => {
+  sqlite.exec("DELETE FROM staking_event; DELETE FROM staking_position")
+  const event = (i, over = {}) => ({
+    id: `hash-${i}:value`, at: "2026-01-02T00:00:00.000Z", kind: "unclassified", atoms: 9007199254740993n + BigInt(i),
+    counterparty: i === 1 ? null : "NQ07 \"sender\"", evidence: "Transaction on chain", ...over,
+  })
+  const ledger = (events) => ({
+    asset: { chain: "nimiq", symbol: "NIM", decimals: 5 }, validatorListed: null, notes: [], from: "2026-01-01", to: "2026-02-01",
+    position: { validator: null, liquid: 0n, active: 0n, inactive: 0n, retired: 0n, observedAt: "2026-02-01T00:00:00.000Z" },
+    events,
+  })
+  const stored = () => sqlite.prepare("SELECT id, at, kind, atoms, counterparty, evidence FROM staking_event WHERE account_id = 'acc-1' ORDER BY id").all().map((row) => ({ ...row }))
+  const expected = (events) => events.map((row) => ({ ...row, atoms: String(row.atoms) })).sort((a, b) => (a.id < b.id ? -1 : 1))
+  const save = async (events, guard) => {
+    const before = sqlite.prepare("SELECT total_changes() AS n").get().n
+    await saveStaking("acc-1", ledger(events), guard)
+    return sqlite.prepare("SELECT total_changes() AS n").get().n - before
+  }
+
+  // Three chunks, so a delete that knew only its own chunk's ids would drop the others.
+  const first = Array.from({ length: 2001 }, (_, i) => event(i))
+  assert.equal(await save(first), 2002)
+  assert.deepEqual(stored(), expected(first))
+  assert.equal(await save(first), 1, "only the position")
+
+  sqlite.exec("INSERT INTO financial_account (id, household_id, owner_id, name, kind, currency, balance_minor, created_at) VALUES ('acc-2', 'hh', 'u1', 'Other', 'crypto', 'EUR', 0, 1)")
+  sqlite.exec("INSERT INTO staking_event (account_id, id, at, kind, atoms, evidence) VALUES ('acc-2', 'gone', '2026-01-02', 'fee', '1', 'tx')")
+  // One gone, one new, a sender that became a known validator, and a counterparty that was null.
+  const next = [...first.slice(1), event(2001)]
+  next[0] = event(1, { counterparty: "NQ08" })
+  next[1500] = event(1501, { kind: "reward_paid", evidence: "Payment on chain from a known validator address" })
+  assert.equal(await save(next, sql`1 = 0`), 0, "a delivery that lost its turn")
+  assert.deepEqual(stored(), expected(first))
+  assert.equal(await save(next, sql`1 = 1`), 5)
+  assert.deepEqual(stored(), expected(next))
+
+  await save([])
+  assert.deepEqual(stored(), [])
+  assert.equal(sqlite.prepare("SELECT count(*) AS n FROM staking_event WHERE account_id = 'acc-2'").get().n, 1)
 })
 
 test("daily revaluation retries shared quotes once and saves only fully priced accounts", async (t) => {
