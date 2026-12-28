@@ -18,14 +18,7 @@ const { find } = useCategories()
 const { data: accounts } = useAccounts()
 
 const read = (key: string) => (typeof route.query[key] === "string" ? (route.query[key] as string) : "")
-function setQuery(patch: Record<string, string>) {
-  const query = { ...route.query }
-  for (const [key, value] of Object.entries(patch)) {
-    if (value) query[key] = value
-    else delete query[key]
-  }
-  void router.replace({ query })
-}
+const setQuery = queryPatcher(route, router)
 const param = (key: string) => computed({ get: () => read(key), set: (value: string) => setQuery({ [key]: value }) })
 const view = computed<View>({
   get: () => (["mine", "in", "out", "needs-review", "assigned-to-me"].includes(read("view")) ? (read("view") as View) : "all"),
