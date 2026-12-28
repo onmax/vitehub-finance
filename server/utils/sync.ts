@@ -530,10 +530,15 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
       ? (await db.select({ currency: financialAccount.currency }).from(financialAccount).where(eq(financialAccount.connectionId, row.id)))
           .map((entry) => entry.currency)
       : undefined
-    const before = await db.select({ externalId: financialAccount.externalId }).from(financialAccount).where(eq(financialAccount.connectionId, connectionId))
+    // A bank account whose first read failed was never saved, while the ones beside it moved the connection's date on.
+    // The error stays until every account is saved, so without one a missing account is one its owner deleted.
+    const bankRetry = row.provider === "enable_banking" && !initial && row.lastError !== null
+    const before = leaseId || bankRetry
+      ? await db.select({ externalId: financialAccount.externalId }).from(financialAccount).where(eq(financialAccount.connectionId, connectionId))
+      : []
     const previousIds = new Set(before.map(account => account.externalId))
-    // An account whose first read failed was never saved, while the ones beside it moved the connection's date on.
-    const accountSince = (externalId: string) => (previousIds.has(externalId) ? since : firstSince)
+    const neverRead = (externalId: string) => bankRetry && !previousIds.has(externalId)
+    const accountSince = (externalId: string) => (neverRead(externalId) ? firstSince : since)
     const result = await provider(credentials, { since, accountSince, initial, pendingPaymentIds, paymentCurrencies })
     if (await discardObsoleteDelivery()) return { added: 0, error: null }
     log.set({ sync: { runId, since, fetchMs: Date.now() - started, accounts: result.accounts.length } })
@@ -565,12 +570,11 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
         failed(remote, remote.error, errorCode(remote.error))
         continue
       }
-      const firstRead = initial || !context.existing.has(remote.externalId)
       try {
         const outcome = await applyAccount(context, remote, checkLease)
         added += outcome.added
         touched.push(outcome.accountId)
-        if (firstRead && !outcome.hasHoldings) backfill.push(outcome.accountId)
+        if ((initial || neverRead(remote.externalId)) && !outcome.hasHoldings) backfill.push(outcome.accountId)
         if (outcome.history) histories.push({ accountId: outcome.accountId, history: outcome.history })
       } catch (error) {
         if (error instanceof SyncLeaseBusy) throw error

@@ -507,7 +507,7 @@ test("category filters match splits, privacy, totals and pages through the index
     // A short history is cheap to scan.
     await check()
     assert.deepEqual(await lookedUp("food"), [false, false])
-    fill(1, 8200, "'bulk'", "2025-01-01")
+    fill(1, 2100, "'bulk'", "2025-01-01")
     await check()
     assert.deepEqual(await lookedUp("food"), [true, true])
     assert.deepEqual(await lookedUp("none"), [true, true])
