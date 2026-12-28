@@ -900,6 +900,7 @@
   "upcomingCharges": "Próximos encargos",
   "upcomingIncome": "Próximos rendimentos",
   "confirmAll": "Confirmar tudo ({value1})",
+  "couldnTConfirmPayments": "Não foi possível confirmar {count} pagamento | Não foi possível confirmar {count} pagamentos",
   "chargesOrIncome": "Encargos ou rendimentos",
   "charges": "Encargos",
   "noRecurringChargesRightNow": "Não há encargos recorrentes de momento.",

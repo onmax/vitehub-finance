@@ -900,6 +900,7 @@
   "upcomingCharges": "Nächste Abbuchungen",
   "upcomingIncome": "Nächste Einnahmen",
   "confirmAll": "Alle {value1} bestätigen",
+  "couldnTConfirmPayments": "{count} Zahlung konnte nicht bestätigt werden | {count} Zahlungen konnten nicht bestätigt werden",
   "chargesOrIncome": "Abbuchungen oder Einnahmen",
   "charges": "Abbuchungen",
   "noRecurringChargesRightNow": "Derzeit keine wiederkehrenden Abbuchungen.",

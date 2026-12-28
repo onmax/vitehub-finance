@@ -900,6 +900,7 @@
   "upcomingCharges": "Prochains prélèvements",
   "upcomingIncome": "Prochains revenus",
   "confirmAll": "Tout confirmer ({value1})",
+  "couldnTConfirmPayments": "Impossible de confirmer {count} paiement | Impossible de confirmer {count} paiements",
   "chargesOrIncome": "Prélèvements ou revenus",
   "charges": "Prélèvements",
   "noRecurringChargesRightNow": "Aucun prélèvement récurrent pour le moment.",
