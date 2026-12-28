@@ -156,11 +156,12 @@ function connect(provider, credentials) {
   sqlite.exec(`DELETE FROM financial_account; DELETE FROM connection;
     INSERT INTO connection (id, household_id, owner_id, provider, name, status, credentials) VALUES ('c1', 'hh', 'u1', '${provider}', 'Mine', 'active', 'sealed')`)
 }
-/** One delivery, with the response at `truncate` cut off. False when the Queue would try again. */
-async function sync(truncate = -1) {
+/** One delivery, with the response at `truncate` cut off. False when the Queue would try again. `runId` is a run its dispatch saved. */
+async function sync(truncate = -1, runId) {
   requests = 0
   cut = truncate
-  return queue.handler({ payload: { connectionId: "c1", trigger: "schedule" } }).then(() => true, () => false)
+  if (runId) sqlite.prepare("INSERT INTO sync_run (id, connection_id, trigger, status) VALUES (?, 'c1', 'schedule', 'running')").run(runId)
+  return queue.handler({ payload: { connectionId: "c1", trigger: "schedule", runId } }).then(() => true, () => false)
 }
 const rows = (sql) => sqlite.prepare(sql).all().map((row) => ({ ...row }))
 const saved = () => ({
@@ -227,40 +228,63 @@ for (const [name, provider, answers, holdings] of [
   })
 }
 
-for (const [name, failing] of [["balance", "/accounts/b/balances"], ["first page", "/accounts/b/transactions"], ["older page", "/accounts/b/transactions?older"]]) {
-  test(`a bank account whose ${name} is cut off on the first sync gets its whole history later, and the other isn't read again`, async () => {
-    let dropped, windows
-    answer = (url) => {
-      const older = url.searchParams.has("continuation_key")
-      if (failing === `${url.pathname}${older ? "?older" : ""}`) dropped = requests
-      if (dropped === requests && cut === "failing") cut = requests
-      const [, , account, read] = url.pathname.split("/")
-      if (read === "balances") return { balances: [{ balance_type: "CLBD", balance_amount: { amount: "12.50", currency: "EUR" } }] }
-      const from = url.searchParams.get("date_from")
-      windows.push([account, from])
-      return {
-        transactions: [{ transaction_id: `${account}-${older ? "old" : "new"}`, booking_date: date(older ? 200 : 2), transaction_amount: { amount: "1.00", currency: "EUR" }, credit_debit_indicator: "CRDT" }],
-        continuation_key: older || from > date(200) ? null : "older",
-      }
+/** Two accounts with a recent and an older transaction each, one account's response at `failing` cut off when asked. */
+function twoAccounts(mode, failing) {
+  const bank = { windows: [] }
+  answer = (url) => {
+    const older = url.searchParams.has("continuation_key")
+    if (cut === "failing" && failing === `${url.pathname}${older ? "?older" : ""}`) cut = requests
+    const [, , account, read] = url.pathname.split("/")
+    if (read === "balances") return { balances: [{ balance_type: "CLBD", balance_amount: { amount: "12.50", currency: "EUR" } }] }
+    const from = url.searchParams.get("date_from")
+    bank.windows.push([account, from])
+    return {
+      transactions: [{ transaction_id: `${account}-${older ? "old" : "new"}`, booking_date: date(older ? 200 : 2), transaction_amount: { amount: "1.00", currency: "EUR" }, credit_debit_indicator: "CRDT" }],
+      continuation_key: older || from > date(200) ? null : "older",
     }
-    const history = () => rows(`SELECT external_id account, (SELECT count(*) FROM "transaction" t WHERE t.account_id = a.id) transactions,
+  }
+  bank.run = async (truncate) => {
+    bank.windows = []
+    assert.equal(await sync(truncate, mode === "queued" ? crypto.randomUUID() : undefined), true)
+    return rows(`SELECT external_id account, (SELECT count(*) FROM "transaction" t WHERE t.account_id = a.id) transactions,
       (SELECT min(date) FROM "transaction" t WHERE t.account_id = a.id) oldest, (SELECT min(date) FROM balance_snapshot s WHERE s.account_id = a.id) chart
       FROM financial_account a ORDER BY external_id`)
-    const run = async (truncate) => {
-      windows = []
-      assert.equal(await sync(truncate), true)
-      return history()
-    }
-    const credentials = { sessionId: "s", accounts: ["a", "b"] }
-    connect("enable_banking", credentials)
-    const complete = await run()
-    assert.deepEqual(complete.map(({ transactions, oldest }) => [transactions, oldest]), [[2, date(200)], [2, date(200)]])
+  }
+  connect("enable_banking", { sessionId: "s", accounts: ["a", "b"] })
+  return bank
+}
 
-    connect("enable_banking", credentials)
-    assert.deepEqual(await run("failing"), [complete[0]])
-    assert.deepEqual(await run(), complete)
-    assert.deepEqual(windows, [["a", date(10)], ["b", date(365)], ["b", date(365)]])
-    await run()
-    assert.deepEqual(windows, [["a", date(10)], ["b", date(10)]])
+for (const mode of ["inline", "queued"]) {
+  for (const [name, failing] of [["balance", "/accounts/b/balances"], ["first page", "/accounts/b/transactions"], ["older page", "/accounts/b/transactions?older"]]) {
+    test(`a bank account whose ${name} is cut off on the first ${mode} sync gets its whole history later, and the other isn't read again`, async () => {
+      const complete = await twoAccounts(mode).run()
+      assert.deepEqual(complete.map(({ transactions, oldest }) => [transactions, oldest]), [[2, date(200)], [2, date(200)]])
+
+      const bank = twoAccounts(mode, failing)
+      assert.deepEqual(await bank.run("failing"), [complete[0]])
+      assert.deepEqual(await bank.run(), complete)
+      assert.deepEqual(bank.windows, [["a", date(10)], ["b", date(365)], ["b", date(365)]])
+      await bank.run()
+      assert.deepEqual(bank.windows, [["a", date(10)], ["b", date(10)]])
+    })
+  }
+
+  test(`a bank outage after a cut-off first ${mode} sync still leaves the missing account its whole history`, async () => {
+    const bank = twoAccounts(mode, "/accounts/b/balances")
+    await bank.run("failing")
+    const working = answer
+    answer = () => { throw new TypeError("fetch failed") }
+    assert.equal(await sync(-1, mode === "queued" ? crypto.randomUUID() : undefined), false)
+    answer = working
+    assert.deepEqual((await bank.run()).map(({ transactions }) => transactions), [2, 2])
+  })
+
+  test(`a deleted bank account the bank sends again on a later ${mode} sync isn't read back a year`, async () => {
+    const bank = twoAccounts(mode)
+    await bank.run()
+    sqlite.exec("DELETE FROM financial_account WHERE external_id = 'b'")
+    const [, returned] = await bank.run()
+    assert.deepEqual(bank.windows, [["a", date(10)], ["b", date(10)]])
+    assert.deepEqual([returned.transactions, returned.chart], [1, date(0)])
   })
 }
