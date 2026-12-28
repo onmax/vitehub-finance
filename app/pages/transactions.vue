@@ -30,15 +30,7 @@ const from = param("from")
 const to = param("to")
 const showExcluded = computed({ get: () => read("excluded") === "show", set: (value: boolean) => setQuery({ excluded: value ? "show" : "" }) })
 
-// The box updates at once; the URL and the request follow a pause in typing.
-const search = ref(read("q"))
-watchDebounced(search, (value) => setQuery({ q: value.trim() }), { debounce: 300 })
-watch(
-  () => route.query.q,
-  (value) => {
-    if ((value ?? "") !== search.value.trim()) search.value = typeof value === "string" ? value : ""
-  },
-)
+const { search, clearFilters } = useTransactionSearch(read, setQuery)
 
 const filters = computed(() => ({
   q: read("q"),
@@ -241,6 +233,7 @@ const totals = computed(() => page.value?.totals ?? empty().totals)
             v-model:from="from"
             v-model:to="to"
             :accounts="accounts"
+            @clear="clearFilters"
           />
         </template>
       </UDashboardToolbar>

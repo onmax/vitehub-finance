@@ -5,6 +5,7 @@ import type { AccountSummary } from "#shared/api"
 type TransactionsView = "all" | "mine" | "in" | "out" | "needs-review" | "assigned-to-me"
 
 const props = defineProps<{ accounts: AccountSummary[] }>()
+const emit = defineEmits<{ clear: [] }>()
 const view = defineModel<TransactionsView>("view", { required: true })
 const search = defineModel<string>("search", { required: true })
 const account = defineModel<string>("account", { required: true })
@@ -40,14 +41,6 @@ const chosenCategory = computed(() => categoryItems.value.find((item) => item.id
 const searchInput = useTemplateRef("searchInput")
 defineShortcuts({ "/": () => searchInput.value?.inputRef?.focus() })
 const filtered = computed(() => Boolean(search.value || account.value || category.value || from.value || to.value || view.value !== "all"))
-function clear() {
-  view.value = "all"
-  search.value = ""
-  account.value = ""
-  category.value = ""
-  from.value = ""
-  to.value = ""
-}
 </script>
 
 <template>
@@ -130,6 +123,6 @@ function clear() {
     </USelectMenu>
     <TransactionsDateRange v-model:from="from" v-model:to="to" />
     </div>
-    <UButton v-if="filtered" color="neutral" variant="ghost" :label="$t('clearFilters')" @click="clear" />
+    <UButton v-if="filtered" color="neutral" variant="ghost" :label="$t('clearFilters')" @click="emit('clear')" />
   </div>
 </template>
