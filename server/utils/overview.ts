@@ -127,14 +127,13 @@ async function netWorthHistory(
     to,
   )
   const dates = eachDay(from, to)
-  const values = accounts.map((account) => {
-    const days = new Map((history.get(account.id) ?? []).map((day) => [day.date, day.value]))
-    // Today is the live balance, whether or not today's snapshot exists yet.
-    return dates.map((date) => {
-      const value = date === to ? account.balanceMinor : (days.get(date) ?? null)
+  const values = accounts.map((account) =>
+    history.get(account.id)!.map((day) => {
+      // Today is the live balance, whether or not today's snapshot exists yet.
+      const value = day.date === to ? account.balanceMinor : day.value
       return value === null ? null : convert(value, account.currency)
-    })
-  })
+    }),
+  )
   const firstKnown = dates.findIndex((_, day) => values.some((account) => account[day] !== null))
   return firstKnown === -1 ? [] : netWorthSeries(dates, values).slice(firstKnown)
 }

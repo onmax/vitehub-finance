@@ -4,7 +4,7 @@ import type { AccountDetail, AccountSummary } from "#shared/api"
 import { canEdit, canManage } from "#shared/access"
 import { ACCOUNT_KINDS, balanceSnapshot, connection, financialAccount, holding, householdSettings, user as users } from "../databases/default"
 import { visibleAccounts, type Scope } from "./access"
-import { addDays, todayIso } from "./dates"
+import { addDays, eachDay, todayIso } from "./dates"
 import { bankLogos } from "./bank-logos"
 import { converterTo } from "./fx"
 import type { Member } from "./identity"
@@ -123,6 +123,7 @@ export async function accountSummary(who: Pick<Member, "userId" | "householdId">
 /** Daily balances per account from `from` to `to`, carrying the last value over days without a snapshot. */
 export async function balanceHistory(accountIds: string[], from: string, to = todayIso()) {
   const series = new Map<string, Array<{ date: string; value: number | null }>>()
+  const dates = eachDay(from, to)
   const chunks: string[][] = []
   for (let index = 0; index < accountIds.length; index += 50) chunks.push(accountIds.slice(index, index + 50))
   const loaded = await Promise.all(
@@ -156,7 +157,7 @@ export async function balanceHistory(accountIds: string[], from: string, to = to
       else byAccount.set(row.accountId, [row])
     }
     const initial = new Map(before.map((row) => [row.accountId, row.balanceMinor]))
-    for (const id of ids) series.set(id, carryForward(byAccount.get(id) ?? [], from, to, initial.get(id) ?? null))
+    for (const id of ids) series.set(id, carryForward(byAccount.get(id) ?? [], dates, initial.get(id) ?? null))
   }
   return series
 }
