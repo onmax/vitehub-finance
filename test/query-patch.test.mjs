@@ -1,5 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
+import { effectScope } from "vue"
+import { useTransactionSearch } from "../app/composables/useTransactionSearch.ts"
 import { createMemoryHistory, createRouter } from "vue-router"
 import { queryPatcher } from "../app/utils/query.ts"
 
@@ -11,16 +13,38 @@ async function open(path) {
 }
 const settled = () => new Promise((resolve) => setTimeout(resolve, 10))
 
-test("clearing several filters at once removes all of them from the URL", async () => {
-  const { router, setQuery } = await open("/transactions?account=499&category=test&q=tea&excluded=show")
-  // What "Clear filters" does: one update per filter, in the same tick.
-  for (const key of ["view", "account", "category", "from", "to"]) setQuery({ [key]: "" })
+test("clear filters drops pending text and all filters in a single navigation", async (t) => {
+  const { router, setQuery } = await open("/transactions?view=in&account=499&category=test&q=tea&from=2026-01-01&to=2026-02-01&excluded=show")
+  const scope = effectScope()
+  t.after(() => scope.stop())
+  const changes = []
+  router.afterEach((to) => changes.push(to.query))
+  const { search, clearFilters } = scope.run(() => useTransactionSearch((key) => router.currentRoute.value.query[key] ?? "", setQuery))
+  search.value = "coffee"
+  clearFilters()
+  assert.equal(search.value, "")
   await settled()
-  assert.deepEqual(router.currentRoute.value.query, { q: "tea", excluded: "show" })
-  // The search box follows after its pause.
-  setQuery({ q: "" })
-  await settled()
-  assert.deepEqual(router.currentRoute.value.query, { excluded: "show" })
+  assert.deepEqual(changes, [{ excluded: "show" }])
+  await new Promise((resolve) => setTimeout(resolve, 350))
+  assert.equal(changes.length, 1)
+})
+
+test("typing debounces trimmed text and leaving cancels pending searches", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const scope = effectScope()
+  const patches = []
+  const { search } = scope.run(() => useTransactionSearch(() => "", (patch) => patches.push(patch)))
+  search.value = "te"
+  t.mock.timers.tick(200)
+  search.value = " tea "
+  t.mock.timers.tick(299)
+  assert.deepEqual(patches, [])
+  t.mock.timers.tick(1)
+  assert.deepEqual(patches, [{ q: "tea" }])
+  search.value = "coffee"
+  scope.stop()
+  t.mock.timers.tick(300)
+  assert.deepEqual(patches, [{ q: "tea" }])
 })
 
 test("a date preset sets both ends of the range", async () => {
