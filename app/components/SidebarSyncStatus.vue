@@ -3,12 +3,31 @@ import type { SyncStatus } from "#shared/api"
 
 // The sidebar's line about syncing (`/api/sync/status`): what's syncing now, else the connection that needs someone
 // (failed, expired, or reconnect soon), else when everything last synced. It asks again every 3 s while something
-// syncs and every minute otherwise, not while the tab is hidden, and as soon as it's back. When a sync finishes, the
-// pages that show synced data refresh, so the dashboard never waits on a stale answer. Others refresh it by its key
-// ("sync-status") after starting a sync.
+// syncs (less often while requests fail) and every minute otherwise, not while the tab is hidden, and as soon as it's
+// back. When a sync finishes, the pages that show synced data refresh, so the dashboard never waits on a stale answer.
+// Others refresh it by its key ("sync-status") after starting a sync.
 defineProps<{ collapsed?: boolean }>()
 const scope = useScope()
-const { data: status, refresh, clear } = useFetch<SyncStatus | null>("/api/sync/status", { key: "sync-status", query: { scope }, default: () => null, lazy: true })
+const failures = ref(0)
+const { data: status, refresh, clear } = useFetch<SyncStatus | null>("/api/sync/status", {
+  key: "sync-status",
+  query: { scope },
+  default: () => null,
+  lazy: true,
+  // Nuxt empties the data when a request fails, which would read as "the sync finished" and reload every view over the
+  // same broken connection. Keep the last answer until the next one, unless the person lost access.
+  middleware: [async (next): Promise<SyncStatus | null> => {
+    try {
+      const answer = await next()
+      failures.value = 0
+      return answer
+    } catch (error) {
+      failures.value++
+      if (status.value && ![401, 403].includes(errorStatus(error) ?? 0)) return status.value
+      throw error
+    }
+  }],
+})
 
 // The poll uses one key across scopes. Drop the previous view's names and badges before fetching the next.
 watch(scope, () => clear(), { flush: "sync" })
@@ -17,7 +36,7 @@ const syncing = computed(() => status.value?.syncing ?? [])
 const attention = computed(() => status.value?.attention ?? [])
 
 const sidebar = getCurrentScope()
-const { start, stop } = useTimeoutFn(poll, () => (syncing.value.length ? 3000 : 60_000), {
+const { start, stop } = useTimeoutFn(poll, () => Math.min(60_000, (syncing.value.length ? 3000 : 60_000) * 2 ** failures.value), {
   immediate: document.visibilityState === "visible",
 })
 

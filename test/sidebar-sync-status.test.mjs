@@ -100,3 +100,53 @@ test("hidden tabs cancel the timer even when a pending refresh changes the polli
   t.mock.timers.tick(3000)
   assert.equal(refresh.mock.callCount(), 3)
 })
+
+test("a dropped poll keeps the last status and slows down instead of reloading every view", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  let respond
+  let options
+  const data = vue.ref(null)
+  // Like Nuxt: a failed request puts the default back in `data`.
+  const refresh = t.mock.fn(async () => {
+    data.value = await options.middleware[0](async () => respond()).catch(options.default)
+  })
+  globalThis.useFetch = (_url, given) => {
+    options = given
+    return { data, refresh }
+  }
+  globalThis.errorStatus = error => error.status
+  globalThis.refreshStems = t.mock.fn()
+  const scope = vue.effectScope()
+  scope.run(() => Sidebar.setup({}, { expose() {} }))
+  t.after(() => scope.stop())
+  const pollAfter = async ms => {
+    const before = refresh.mock.callCount()
+    t.mock.timers.tick(ms - 1)
+    assert.equal(refresh.mock.callCount(), before)
+    t.mock.timers.tick(1)
+    assert.equal(refresh.mock.callCount(), before + 1)
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  const running = { syncing: [{}], attention: [] }
+  respond = () => running
+  await pollAfter(60_000)
+
+  for (const [wait, status] of [[3000, undefined], [6000, 502], [12_000, 429], [24_000, undefined], [48_000, 503], [60_000, undefined]]) {
+    respond = () => { throw Object.assign(new Error("dropped"), { status }) }
+    await pollAfter(wait)
+    assert.deepEqual(data.value, running)
+  }
+  assert.equal(refreshStems.mock.callCount(), 0)
+
+  // The sync ended during the outage: the views refresh once, on the first answer.
+  respond = () => ({ syncing: [], attention: [] })
+  await pollAfter(60_000)
+  assert.equal(refreshStems.mock.callCount(), 1)
+
+  for (const status of [401, 403]) {
+    respond = () => { throw Object.assign(new Error("refused"), { status }) }
+    await refresh()
+    assert.equal(data.value, null)
+    data.value = running
+  }
+})
