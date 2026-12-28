@@ -91,6 +91,8 @@ export interface FetchOptions {
   paymentCurrencies?: string[]
   /** `YYYY-MM-DD`: fetch transactions from this day on. Null fetches whatever the provider gives by default: for a wallet, its whole history. */
   since: string | null
+  /** `since` for one account of several: further back for one this connection hasn't saved yet. */
+  accountSince?: (externalId: string) => string | null
   /** The first sync after linking. */
   initial: boolean
 }

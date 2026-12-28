@@ -511,11 +511,12 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
     const initial = trigger === "link" || !row.lastSyncedAt
     // A wallet reads its whole history (up to the crypto package's page caps) until it has it; then the last few days.
     const wallet = (WALLET_PROVIDERS as readonly string[]).includes(row.provider)
+    const firstSince = dayString(started - 365 * DAY)
     const since =
-      wallet && (await walletHistoryMissing(row.id, dayString(started - 365 * DAY)))
+      wallet && (await walletHistoryMissing(row.id, firstSince))
         ? null
         : initial
-          ? dayString(started - 365 * DAY)
+          ? firstSince
           : dayString(row.lastSyncedAt!.getTime() - 10 * DAY)
     const provider = providerFor(row.provider, { enableBanking: bankConfig() })
     const pendingPaymentIds = row.provider === "stripe"
@@ -529,17 +530,16 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
       ? (await db.select({ currency: financialAccount.currency }).from(financialAccount).where(eq(financialAccount.connectionId, row.id)))
           .map((entry) => entry.currency)
       : undefined
-    // A later sync can rediscover a deleted account. This in-flight response must not recreate it.
-    const before = leaseId
-      ? await db.select({ externalId: financialAccount.externalId }).from(financialAccount).where(eq(financialAccount.connectionId, connectionId))
-      : []
-    const result = await provider(credentials, { since, initial, pendingPaymentIds, paymentCurrencies })
+    const before = await db.select({ externalId: financialAccount.externalId }).from(financialAccount).where(eq(financialAccount.connectionId, connectionId))
+    const previousIds = new Set(before.map(account => account.externalId))
+    // An account whose first read failed was never saved, while the ones beside it moved the connection's date on.
+    const accountSince = (externalId: string) => (previousIds.has(externalId) ? since : firstSince)
+    const result = await provider(credentials, { since, accountSince, initial, pendingPaymentIds, paymentCurrencies })
     if (await discardObsoleteDelivery()) return { added: 0, error: null }
     log.set({ sync: { runId, since, fetchMs: Date.now() - started, accounts: result.accounts.length } })
 
     const [settings] = await db.select().from(householdSettings).where(eq(householdSettings.householdId, row.householdId)).limit(1)
     const existingRows = await db.select().from(financialAccount).where(eq(financialAccount.connectionId, row.id))
-    const previousIds = new Set(before.map(account => account.externalId))
     const context: Context = {
       currentDelivery: current,
       row,
@@ -559,16 +559,18 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
       failures.push({ accountId: context.existing.get(remote.externalId)?.id ?? null, code, detail: `${remote.name}: ${message}`, internal })
     // Each account on its own: one failing never loses what the others brought.
     for (const remote of result.accounts) {
-      if (previousIds.has(remote.externalId) && !context.existing.has(remote.externalId)) continue
+      // A later sync can rediscover a deleted account. This in-flight response must not recreate it.
+      if (leaseId && previousIds.has(remote.externalId) && !context.existing.has(remote.externalId)) continue
       if (remote.error) {
         failed(remote, remote.error, errorCode(remote.error))
         continue
       }
+      const firstRead = initial || !context.existing.has(remote.externalId)
       try {
         const outcome = await applyAccount(context, remote, checkLease)
         added += outcome.added
         touched.push(outcome.accountId)
-        if (!outcome.hasHoldings) backfill.push(outcome.accountId)
+        if (firstRead && !outcome.hasHoldings) backfill.push(outcome.accountId)
         if (outcome.history) histories.push({ accountId: outcome.accountId, history: outcome.history })
       } catch (error) {
         if (error instanceof SyncLeaseBusy) throw error
@@ -594,8 +596,8 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
         delivery: { current, checkLease },
       }))
     if (touched.length) await step("Recurring detection", () => detectRecurring(row.householdId, touched, context.currentDelivery))
-    // The first sync brings a year of history: give its accounts a balance chart from it.
-    if (initial) for (const accountId of backfill) await step("Snapshot backfill", () => backfillSnapshots(accountId, undefined, context.currentDelivery))
+    // An account's first read brings a year of history: give it a balance chart from it.
+    for (const accountId of backfill) await step("Snapshot backfill", () => backfillSnapshots(accountId, undefined, context.currentDelivery))
     // A wallet's past value from what it held each day; it fills only days without a snapshot, so it runs every time.
     for (const { accountId, history } of histories)
       await step("Holdings history", async () => {

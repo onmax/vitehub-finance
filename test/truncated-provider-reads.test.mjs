@@ -226,3 +226,41 @@ for (const [name, provider, answers, holdings] of [
     if (provider === "nimiq") assert.deepEqual(staking, [{ liquid: "0", active: "0", validator: null }])
   })
 }
+
+for (const [name, failing] of [["balance", "/accounts/b/balances"], ["first page", "/accounts/b/transactions"], ["older page", "/accounts/b/transactions?older"]]) {
+  test(`a bank account whose ${name} is cut off on the first sync gets its whole history later, and the other isn't read again`, async () => {
+    let dropped, windows
+    answer = (url) => {
+      const older = url.searchParams.has("continuation_key")
+      if (failing === `${url.pathname}${older ? "?older" : ""}`) dropped = requests
+      if (dropped === requests && cut === "failing") cut = requests
+      const [, , account, read] = url.pathname.split("/")
+      if (read === "balances") return { balances: [{ balance_type: "CLBD", balance_amount: { amount: "12.50", currency: "EUR" } }] }
+      const from = url.searchParams.get("date_from")
+      windows.push([account, from])
+      return {
+        transactions: [{ transaction_id: `${account}-${older ? "old" : "new"}`, booking_date: date(older ? 200 : 2), transaction_amount: { amount: "1.00", currency: "EUR" }, credit_debit_indicator: "CRDT" }],
+        continuation_key: older || from > date(200) ? null : "older",
+      }
+    }
+    const history = () => rows(`SELECT external_id account, (SELECT count(*) FROM "transaction" t WHERE t.account_id = a.id) transactions,
+      (SELECT min(date) FROM "transaction" t WHERE t.account_id = a.id) oldest, (SELECT min(date) FROM balance_snapshot s WHERE s.account_id = a.id) chart
+      FROM financial_account a ORDER BY external_id`)
+    const run = async (truncate) => {
+      windows = []
+      assert.equal(await sync(truncate), true)
+      return history()
+    }
+    const credentials = { sessionId: "s", accounts: ["a", "b"] }
+    connect("enable_banking", credentials)
+    const complete = await run()
+    assert.deepEqual(complete.map(({ transactions, oldest }) => [transactions, oldest]), [[2, date(200)], [2, date(200)]])
+
+    connect("enable_banking", credentials)
+    assert.deepEqual(await run("failing"), [complete[0]])
+    assert.deepEqual(await run(), complete)
+    assert.deepEqual(windows, [["a", date(10)], ["b", date(365)], ["b", date(365)]])
+    await run()
+    assert.deepEqual(windows, [["a", date(10)], ["b", date(10)]])
+  })
+}
