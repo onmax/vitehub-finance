@@ -22,5 +22,6 @@
   "20261226020311_delete_lookup_indexes": "0020_delete_lookup_indexes.sql",
   "20261226173703_transaction_review_split_idx": "0021_transaction_review_split_idx.sql",
   "20261228083838_transaction_uncategorized_idx": "0022_transaction_uncategorized_idx.sql",
-  "20261228165022_agent_last_seen_idx": "0023_agent_last_seen_idx.sql"
+  "20261228165022_agent_last_seen_idx": "0023_agent_last_seen_idx.sql",
+  "20261228201713_transaction_review_split_account": "0024_transaction_review_split_account.sql"
 }

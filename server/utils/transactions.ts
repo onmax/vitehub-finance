@@ -168,11 +168,13 @@ async function filterConditions(who: Member, filters: TransactionFilters) {
  * `small.ok` is whether at most `limit` rows have it, so reading them beats scanning the household; `ids` selects nothing
  * otherwise. Queries using `ids` need `small` in their `with`, and still check the exact category and access.
  */
-function categoryCandidates(who: Pick<Member, "householdId">, category: string, limit: number) {
+function categoryCandidates(who: Pick<Member, "userId" | "householdId">, scope: Scope, category: string, limit: number) {
   const household = sql`${transaction} where ${transaction.householdId} = ${who.householdId}`
   const own = category === "none" ? sql`${household} and ${transaction.categoryId} is null` : sql`${transaction} where ${transaction.categoryId} = ${category}`
-  // Split reviews have no household, so stop once everyone's splits would cost more than scanning this one.
-  const splits = sql`${transactionReview} where ${transactionReview.splits} is not null`
+  // Reviews saved without their account may be anyone's: read them too. Stop once splits cost more than a scan.
+  const accounts = db.select({ id: financialAccount.id }).from(financialAccount).where(visibleAccounts(who, scope))
+  const splits = sql`${transactionReview} where ${transactionReview.splits} is not null
+    and ${transactionReview.accountId} in (select '' union all select id from ${accounts})`
   // D1 bills every row read: check once per query, and stop at the first answer. A big category answers soonest.
   const small = db.$with("small", { ok: sql<number>`ok`.as("ok") }).as(sql`select case
     when exists (select 1 from ${own} limit 1 offset ${limit}) then 0
@@ -221,7 +223,7 @@ export async function searchTransactions(
   const category = filters.account || filters.review || filters.q?.trim() || dates ? undefined : filters.category
   const rowsQuery = () => {
     if (category) {
-      const { ids, small } = categoryCandidates(who, category, SMALL_CATEGORY_PAGE)
+      const { ids, small } = categoryCandidates(who, scope, category, SMALL_CATEGORY_PAGE)
       const household = sql`(select ${who.householdId} from small where not ok)`
       const newest = db.select({ id: transaction.id }).from(transaction).innerJoin(financialAccount, source.account)
         .where(and(eq(transaction.householdId, household), totalsSource.visible, where))
@@ -261,7 +263,7 @@ export async function searchTransactions(
   const rowsPromise = rowsQuery().orderBy(sql`"transaction"."date" desc, "transaction"."id" desc`).limit(limit + 1)
   const totalsQuery = () => {
     if (!category) return sumMatchRows(totalsSource, accountMatches, needsReview)
-    const { ids, small } = categoryCandidates(who, category, SMALL_HISTORY)
+    const { ids, small } = categoryCandidates(who, scope, category, SMALL_HISTORY)
     return sumMatchRows(selection(who, scope, sql`(${ids})`), accountMatches, false, small)
       .unionAll(sumMatchRows(totalsSource, and(sql`not (select ok from small)`, accountMatches), false))
   }
@@ -380,7 +382,7 @@ export async function updateTransaction(who: Member, id: string, change: Transac
   // A person's call either way: rules stop excluding (or showing) it.
   if (change.excluded !== undefined) Object.assign(set, { excluded: change.excluded, excludeSource: "manual" })
   if (change.hidden !== undefined) set.hidden = change.hidden
-  const nextReview = reviewValues(who, row.id, review, change)
+  const nextReview = reviewValues(who, row, review, change)
   const reviewWrite = db.insert(transactionReview).values(nextReview).onConflictDoUpdate({ target: transactionReview.transactionId, set: nextReview })
   const writes = [reviewWrite, activityWrite(who, id, "edited", agent)]
   const originals = new Set<string>()
@@ -753,9 +755,10 @@ async function validateReviewChange(
     throw new HTTPError({ status: 400, statusText: "Edit or remove the split before changing the category.", data: { code: "transactionEditSplitFirst" } })
 }
 
-function reviewValues(who: Member, id: string, review: ReviewRow | undefined, change: TransactionChange): typeof transactionReview.$inferInsert {
+function reviewValues(who: Member, row: Pick<typeof transaction.$inferSelect, "id" | "accountId">, review: ReviewRow | undefined, change: TransactionChange): typeof transactionReview.$inferInsert {
   return {
-    transactionId: id,
+    transactionId: row.id,
+    accountId: row.accountId,
     reviewedAt: change.reviewed === undefined ? review?.reviewedAt ?? null : change.reviewed ? new Date() : null,
     reviewedBy: change.reviewed === undefined ? review?.reviewedBy ?? null : change.reviewed ? who.userId : null,
     assignedTo: change.assignedTo === undefined ? (change.hidden ? null : review?.assignedTo ?? null) : change.assignedTo,
@@ -889,7 +892,7 @@ export async function bulkUpdateTransactions(who: Member, input: v.InferOutput<t
       throw new HTTPError({ status: 400, statusText: "Edit or remove the split before changing the category.", data: { code: "transactionEditSplitFirst" } })
     if (input.change.categoryId !== undefined && entry.row.transferId)
       throw new HTTPError({ status: 400, statusText: "Change detected transfers individually.", data: { code: "transactionBulkTransfer" } })
-    const next = reviewValues(who, id, entry.review ?? undefined, input.change)
+    const next = reviewValues(who, entry.row, entry.review ?? undefined, input.change)
     const after = input.change.categoryId === undefined ? entry.row : { ...entry.row, categoryId: input.change.categoryId, categoryLocked: true, categorySource: input.change.categoryId ? "manual" : null, aiGuessId: null } satisfies typeof transaction.$inferSelect
     snapshots.push({ after: transactionState(after), id, categoryId: entry.row.categoryId, categoryLocked: entry.row.categoryLocked, categorySource: entry.row.categorySource, aiGuessId: entry.row.aiGuessId, review: entry.review ? { ...entry.review, reviewedAt: entry.review.reviewedAt?.toISOString() ?? null } : null, revision: next.revision })
     if (input.change.categoryId !== undefined) writes.push(db.update(transaction).set({ categoryId: input.change.categoryId, categoryLocked: true, categorySource: input.change.categoryId ? "manual" : null, aiGuessId: null }).where(eq(transaction.id, id)))
@@ -946,7 +949,7 @@ export async function undoTransactionBulk(who: Member, token: string) {
     }
     writes.push(db.update(transaction).set({ categoryId: snapshot.categoryId, categoryLocked: snapshot.categoryLocked, categorySource: snapshot.categorySource, aiGuessId: snapshot.aiGuessId }).where(eq(transaction.id, snapshot.id)))
     const previous = snapshot.review
-    const restored = { transactionId: snapshot.id, reviewedAt: previous?.reviewedAt ? new Date(previous.reviewedAt) : null, reviewedBy: previous?.reviewedBy ?? null, assignedTo: previous?.assignedTo ?? null, splits: previous?.splits ?? null, reimbursementOf: previous?.reimbursementOf ?? null, revision: crypto.randomUUID() }
+    const restored = { transactionId: snapshot.id, accountId: entry.row.accountId, reviewedAt: previous?.reviewedAt ? new Date(previous.reviewedAt) : null, reviewedBy: previous?.reviewedBy ?? null, assignedTo: previous?.assignedTo ?? null, splits: previous?.splits ?? null, reimbursementOf: previous?.reimbursementOf ?? null, revision: crypto.randomUUID() }
     writes.push(activityWrite(who, snapshot.id, "undone"))
     writes.push(db.insert(transactionReview).values(restored).onConflictDoUpdate({ target: transactionReview.transactionId, set: restored }))
   }
