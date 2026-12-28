@@ -349,12 +349,13 @@ export async function syncConnection(connectionId: string, trigger: SyncTrigger,
     if (lease === null) {
       log.set({ sync: { skipped: "syncing" } })
       if (queuedRunId) {
-        // Only a different request has a waiting row to discard. The holder is still writing its own.
+        // Observe the waiting row first. Another copy can resume it while the holder lookup is in flight.
+        const waiting = await currentAttempt(queuedRunId)
         const [error, holder] = await useLeases().get(syncLeaseKey(connectionId))
         if (error) throw error
         // A crashed Worker leaves its lease behind. Acknowledging here would lose its only retry.
         if (!holder || holder.owner === queuedRunId) throw new SyncLeaseBusy()
-        await dropQueuedRun(queuedRunId)
+        await dropQueuedRun(waiting)
       }
       return { added: 0, error: null }
     }
@@ -386,17 +387,16 @@ export const syncLeaseKey = (connectionId: string) => `sync:${connectionId}`
 /** The Queue keeps the original id across retries. A failed attempt stays in history. */
 async function currentAttempt(id: string) {
   while (true) {
-    const [run] = await db.select({ status: syncRun.status }).from(syncRun).where(eq(syncRun.id, id))
-    if (run?.status !== "failed") return { id, status: run?.status }
+    const [run] = await db.select({ status: syncRun.status, startedAt: syncRun.startedAt }).from(syncRun).where(eq(syncRun.id, id))
+    if (run?.status !== "failed") return { id, status: run?.status, startedAt: run?.startedAt }
     id += ":retry"
   }
 }
 
 /** A sync that turns out to have nothing to do leaves no unfinished run behind. */
-async function dropQueuedRun(queuedId: string | undefined) {
-  if (!queuedId) return
-  const { id, status } = await currentAttempt(queuedId)
-  if (status === "running") await db.delete(syncRun).where(and(eq(syncRun.id, id), eq(syncRun.status, "running")))
+async function dropQueuedRun({ id, status, startedAt }: Awaited<ReturnType<typeof currentAttempt>>) {
+  if (status !== "running" || !startedAt) return
+  await db.delete(syncRun).where(and(eq(syncRun.id, id), eq(syncRun.status, "running"), eq(syncRun.startedAt, startedAt)))
 }
 
 async function resumeRun(id: string) {
@@ -449,7 +449,7 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
   // Deleted meanwhile, still waiting for its bank, or removed: nothing to do.
   if (!row || row.provider === "manual" || row.status === "pending" || row.status === "revoked") {
     log.set({ sync: { skipped: row ? row.status : "missing" } })
-    await dropQueuedRun(queuedRunId)
+    if (queuedRunId) await dropQueuedRun(await currentAttempt(queuedRunId))
     return { added: 0, error: null }
   }
   log.set({ householdId: row.householdId, sync: { provider: row.provider, initial: trigger === "link" || !row.lastSyncedAt } })

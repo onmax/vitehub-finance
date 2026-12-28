@@ -708,8 +708,10 @@ async function validateReviewChange(
   change: TransactionChange,
 ) {
   const current: Joined = { row, review: review ?? null, accountName: account.name, ownerId: account.ownerId, ownerName: "", visibility: account.visibility, householdPermission: account.householdPermission }
-  const dependents = await linkedRefunds(who, current)
-  const [linkedOriginal] = review?.reimbursementOf ? await selectVisible(selection(who, "household", [review.reimbursementOf])).limit(1) : []
+  const changingCategory = change.categoryId !== undefined && change.categoryId !== row.categoryId
+  const checkLinks = change.splits || changingCategory
+  const dependents = checkLinks ? await linkedRefunds(who, current) : []
+  const [linkedOriginal] = checkLinks && review?.reimbursementOf ? await selectVisible(selection(who, "household", [review.reimbursementOf])).limit(1) : []
   const hasRefundLink = linkedOriginal !== undefined && activeRefund(linkedOriginal, current)
   if (change.assignedTo) {
     const [person] = await db.select({ id: member.userId }).from(member)
@@ -743,7 +745,7 @@ async function validateReviewChange(
     if (paired.reduce((sum, item) => sum + item.row.amountMinor, row.amountMinor) > -original.row.amountMinor)
       throw new HTTPError({ status: 400, statusText: "Refunds cannot exceed the original expense.", data: { code: "transactionRefundTooLarge" } })
   }
-  if (change.categoryId !== undefined && change.categoryId !== row.categoryId) {
+  if (changingCategory) {
     if (dependents.length || (hasRefundLink && change.reimbursementOf !== null))
       throw new HTTPError({ status: 400, statusText: "Unlink refunds before changing the category.", data: { code: "transactionUnlinkRefundFirst" } })
   }
