@@ -1,8 +1,12 @@
 <script setup lang="ts">
 import type { TransactionActivity } from "#shared/review"
 
-const props = defineProps<{ id: string }>()
-const { data, error, status, refresh } = useFetch<TransactionActivity[]>(`/api/transactions/${encodeURIComponent(props.id)}/activity`, { default: () => [] })
+const props = defineProps<{ id: string; revision?: string }>()
+const { data, error, status, refresh } = useFetch<TransactionActivity[]>(`/api/transactions/${encodeURIComponent(props.id)}/activity`, {
+  default: () => [],
+  // Each save adds an entry. Reloading in place keeps the list, and the drawer's scroll position, until it arrives.
+  watch: [() => props.revision],
+})
 const labels = { imported: "transactionImported", edited: "transactionEdited", undone: "transactionUndone" } as const
 </script>
 
