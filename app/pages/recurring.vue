@@ -154,8 +154,11 @@ async function show(ids: string[]) {
               />
             </div>
           </div>
-          <RecurringList v-if="active.length" :items="active" :highlighted="highlighted" :shared="shared" :pending="pending" @status="setStatus" />
-          <p v-else class="rounded-lg bg-muted p-6 text-center text-sm text-muted">
+          <!-- Building the rows is slow, so switching back to charges or income reuses that list. -->
+          <KeepAlive>
+            <RecurringList v-if="active.length" :key="kind" :items="active" :highlighted="highlighted" :shared="shared" :pending="pending" @status="setStatus" />
+          </KeepAlive>
+          <p v-if="!active.length" class="rounded-lg bg-muted p-6 text-center text-sm text-muted">
             {{ kind === "out" ? $t('noRecurringChargesRightNow') : $t('noRegularIncomeFoundYet') }}
           </p>
         </section>

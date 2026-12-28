@@ -4,13 +4,19 @@ import type { ConnectionSummary, SyncRun } from "#shared/api"
 // A connection's last syncs, newest first: when, why, how many transactions came in, and what failed.
 const props = defineProps<{ connection: ConnectionSummary }>()
 const open = defineModel<boolean>("open", { default: false })
-const { data: runs, status, error, refresh } = useScopedFetch<SyncRun[]>(() => `/api/connections/${props.connection.id}/runs`, {
+const { data, status, error, refresh } = useScopedFetch<SyncRun[]>(() => `/api/connections/${props.connection.id}/runs`, {
   key: "connection-runs",
   unscoped: true,
   default: () => [],
   immediate: false,
 })
 watch(open, (value) => value && refresh(), { immediate: true })
+
+// Nuxt empties the data when a request fails. Keep the syncs already loaded under the error, unless the person lost access.
+const runs = shallowRef<SyncRun[]>([])
+watch([data, error], () => {
+  if (!error.value || [401, 403, 404].includes(errorStatus(error.value) ?? 0)) runs.value = data.value
+}, { immediate: true })
 
 const TRIGGERS: Record<SyncRun["trigger"], string> = { schedule: translate('dailySync'), manual: translate('syncedByHand'), link: translate('firstSync') }
 function duration(run: SyncRun) {
@@ -23,12 +29,8 @@ function duration(run: SyncRun) {
 <template>
   <USlideover v-model:open="open" :title="$t('syncHistory2', { value1: connection.name })" :description="$t('theLast20SyncsNewestFirst')">
     <template #body>
-      <PageError v-if="error" :error="error" @retry="refresh()" />
-      <div v-else-if="status === 'pending' && runs.length === 0" class="flex flex-col gap-3">
-        <USkeleton v-for="row in 5" :key="row" class="h-14 w-full rounded-lg" />
-      </div>
-      <p v-else-if="runs.length === 0" class="text-sm text-muted">{{ $t('noSyncsYet') }}</p>
-      <ol v-else class="flex flex-col divide-y divide-default">
+      <PageError v-if="error" :error="error" :class="runs.length > 0 && 'mb-3'" @retry="refresh()" />
+      <ol v-if="runs.length > 0" class="flex flex-col divide-y divide-default">
         <li v-for="run in runs" :key="run.id" class="flex gap-3 py-3">
           <UIcon
             :name="run.status === 'succeeded' ? 'i-lucide-circle-check' : run.status === 'failed' ? 'i-lucide-circle-x' : 'i-lucide-loader-circle'"
@@ -51,6 +53,10 @@ function duration(run: SyncRun) {
           </div>
         </li>
       </ol>
+      <div v-else-if="!error && status === 'pending'" class="flex flex-col gap-3">
+        <USkeleton v-for="row in 5" :key="row" class="h-14 w-full rounded-lg" />
+      </div>
+      <p v-else-if="!error" class="text-sm text-muted">{{ $t('noSyncsYet') }}</p>
     </template>
   </USlideover>
 </template>
