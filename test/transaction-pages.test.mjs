@@ -442,3 +442,106 @@ test("Needs review preserves pages and totals past 2048 rows with two and nine v
     sqlite.exec("ROLLBACK TO history; RELEASE history")
   }
 })
+
+test("category filters match splits, privacy, totals and pages through the index and through the household scan", async () => {
+  sqlite.exec("SAVEPOINT categories")
+  try {
+    sqlite.exec("INSERT INTO organization (id, name, slug, created_at) VALUES ('away', 'Away', 'away', 1)")
+    for (const id of ["food", "rent", "unused", "bulk"]) sqlite.prepare("INSERT INTO category (id, household_id, name, created_at) VALUES (?, 'hh', ?, 1)").run(id, id)
+    sqlite.exec(`DELETE FROM transaction_review;
+      UPDATE "transaction" SET category_id = 'rent';
+      UPDATE "transaction" SET category_id = 'food' WHERE id IN ('t000', 't007', 't014', 't021', 't028');
+      UPDATE "transaction" SET category_id = NULL WHERE id IN ('t001', 't002', 't003', 't004', 't005', 't006');
+      UPDATE "transaction" SET excluded = 1 WHERE id IN ('t006', 't028')`)
+    const split = sqlite.prepare("INSERT INTO transaction_review (transaction_id, splits, revision) VALUES (?, ?, 'r')")
+    const parts = (...ids) => JSON.stringify(ids.map(categoryId => ({ categoryId, amountMinor: -1 })))
+    split.run("t007", parts("rent", "rent")) // its own category no longer counts
+    split.run("t008", parts("food", "food")) // listed once
+    split.run("t009", parts("rent", null))
+    split.run("t010", parts("food", null))
+    split.run("t001", parts("food", "rent"))
+    split.run("t014", null)
+    insTx.run("elsewhere", "shared", "elsewhere", "2026-03-04", -100, "Shop", 0, now)
+    split.run("elsewhere", parts("food", null))
+    sqlite.exec(`UPDATE "transaction" SET household_id = 'away' WHERE id = 'elsewhere'`)
+
+    const check = async () => {
+      const all = sqlite.prepare('SELECT t.id, t.account_id, t.amount_minor, t.excluded, t.category_id, r.splits FROM "transaction" t LEFT JOIN transaction_review r ON r.transaction_id = t.id WHERE t.household_id = \'hh\' ORDER BY t.date DESC, t.id DESC').all()
+        .map(row => ({ ...row, categories: row.splits ? JSON.parse(row.splits).map(part => part.categoryId) : [row.category_id] }))
+      const visible = new Map([u1, u2].map(who => [who, new Set(expectedIds(who))]))
+      for (const who of [u1, u2]) for (const category of ["food", "rent", "unused", "none"]) {
+        const rows = all.filter(row => visible.get(who).has(row.id) && row.categories.includes(category === "none" ? null : category))
+        const kept = rows.filter(row => !row.excluded)
+        const label = `${who.userId} ${category}`
+        const limit = rows.length > 100 ? 200 : 2
+        const page = await searchTransactions(who, { category, limit })
+        assert.deepEqual(page.totals, {
+          count: rows.length,
+          excluded: 0,
+          inMinor: kept.reduce((sum, row) => sum + Math.max(0, row.amount_minor), 0),
+          outMinor: kept.reduce((sum, row) => sum + Math.max(0, -row.amount_minor), 0),
+        }, label)
+        assert.deepEqual((await walk(who, { category, limit })).ids, rows.map(row => row.id), label)
+        assert.deepEqual((await walk(who, { category, limit, hideExcluded: true }, { totals: false })).ids, kept.map(row => row.id), label)
+        const mine = (await walk(who, { category, limit, scope: "me" })).ids
+        assert.deepEqual(mine, rows.filter(row => row.account_id === (who === u1 ? "shared" : "private-u2")).map(row => row.id), label)
+      }
+    }
+    // Counts the split reviews the category lookup reads: none when it leaves the work to the household scan.
+    let lookups = 0
+    sqlite.function("track_instr", (text, part) => { lookups++; return text.includes(part) ? 1 : 0 })
+    const lookedUp = async (category) => {
+      queries.length = 0
+      await searchTransactions(u1, { category })
+      return queries.filter(({ sql }) => sql.includes("instr(")).map(({ sql, bound }) => {
+        assert.ok(bound.length <= 100)
+        lookups = 0
+        sqlite.prepare(sql.replaceAll("instr(", "track_instr(")).all(...bound)
+        return lookups > 0
+      })
+    }
+    const fill = (from, to, category, date) => sqlite.exec(`WITH RECURSIVE seq(n) AS (VALUES(${from}) UNION ALL SELECT n+1 FROM seq WHERE n < ${to})
+      INSERT INTO "transaction" (id, household_id, account_id, dedupe_key, date, amount_minor, currency, description, category_id, status, excluded, hidden, created_at)
+      SELECT 'many-'||n, 'hh', 'shared', 'many-'||n, '${date}', -100, 'EUR', 'Shop', ${category}, 'booked', 0, 0, 1 FROM seq`)
+
+    // A short history is cheap to scan.
+    await check()
+    assert.deepEqual(await lookedUp("food"), [false, false])
+    fill(1, 8200, "'bulk'", "2025-01-01")
+    await check()
+    assert.deepEqual(await lookedUp("food"), [true, true])
+    assert.deepEqual(await lookedUp("none"), [true, true])
+    for (const [category, index] of [["food", "transaction_category_idx"], ["none", "transaction_uncategorized_idx"]]) {
+      queries.length = 0
+      await searchTransactions(u1, { category })
+      for (const { sql, bound } of queries.filter(({ sql }) => sql.includes("instr("))) {
+        const plan = sqlite.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...bound).map(row => row.detail).join("\n")
+        assert.match(plan, new RegExp(`SEARCH transaction USING (COVERING )?INDEX ${index}`))
+        assert.match(plan, /SEARCH transaction USING INDEX sqlite_autoindex_transaction_1 \(id=\?\)/)
+      }
+    }
+
+    // Past 256 matches pages scan by date, and past 2048 totals scan too.
+    const either = "CASE n % 2 WHEN 0 THEN 'food' END"
+    fill(8201, 8800, either, "2026-02-01")
+    await check()
+    assert.deepEqual((await lookedUp("food")).sort(), [false, true])
+    fill(8801, 12900, either, "2026-02-01")
+    await check()
+    assert.deepEqual(await lookedUp("food"), [false, false])
+    assert.deepEqual(await lookedUp("none"), [false, false])
+
+    // Past 4096 split reviews, whoever's they are, both scan the household.
+    sqlite.exec(`DELETE FROM "transaction" WHERE date = '2026-02-01'`)
+    assert.deepEqual(await lookedUp("food"), [true, true])
+    insAccount.run("far", "u2", "Far", "private", now)
+    fill(8201, 12400, "NULL", "2026-02-01")
+    sqlite.exec(`UPDATE "transaction" SET household_id = 'away', account_id = 'far' WHERE date = '2026-02-01';
+      UPDATE financial_account SET household_id = 'away' WHERE id = 'far';
+      INSERT INTO transaction_review (transaction_id, splits, revision) SELECT id, '${parts("food", null)}', 'r' FROM "transaction" WHERE date = '2026-02-01'`)
+    await check()
+    assert.deepEqual(await lookedUp("food"), [false, false])
+  } finally {
+    sqlite.exec("ROLLBACK TO categories; RELEASE categories")
+  }
+})
