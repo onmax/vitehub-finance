@@ -46,10 +46,13 @@ async function setStatus(item: Recurring, status: Recurring["status"]) {
 
 // How many payments "Confirm all" still has to save or show.
 const confirming = ref(0)
+// Batches whose save got no answer, so they may or may not have gone through.
+let unanswered: Recurring[][] = []
 
 async function confirmAll() {
   const items = active.value.filter((entry) => entry.status === "detected")
   confirming.value = items.length
+  unanswered = []
   let viewOnly = 0
   let gone = 0
   let unsent = 0
@@ -62,28 +65,60 @@ async function confirmAll() {
       const saved = await $fetch<Recurring[]>("/api/recurring/confirm", { method: "POST", body: { ids: batch.map((item) => item.id) }, retry: 2, retryDelay: 500 })
       viewOnly += saved.filter((item) => item.status === "detected").length
       gone += batch.length - saved.length
-      // Drawing many rows at once freezes a slow phone, so the page gets a turn after every ten.
-      for (let shown = 0; shown < saved.length; shown += 10) {
-        const rows = saved.slice(shown, shown + 10)
-        for (const item of rows) {
-          // A row someone dismissed during the save stays dismissed, unless that dismissal fails.
-          if (pending.value.includes(item.id)) await until(pending).toMatch((ids) => !ids.includes(item.id))
-          if ((edits.value.get(item.id)?.status ?? "detected") === "detected") edits.value.set(item.id, item)
-        }
-        confirming.value -= rows.length
-        await new Promise((resolve) => setTimeout(resolve))
-      }
-      confirming.value -= batch.length - saved.length
+      await showSaved(batch, saved)
     } catch (error) {
-      unsent += batch.length
+      unanswered.push(batch)
       cause = error
-      confirming.value -= batch.length
     }
   }
+  for (const { batch, saved } of await checkUnanswered()) {
+    const left = saved.filter((item) => item.status === "detected").length
+    // A batch is saved whole, so what it left out is on accounts the caller can only view.
+    if (saved.some((item) => item.status === "confirmed")) viewOnly += left
+    else unsent += left
+    gone += batch.length - saved.length
+  }
+  unsent += unanswered.flat().length
+  confirming.value = 0
   if (unsent < items.length) void refreshStems("overview", "forecast")
   const refused: Array<[number, unknown]> = [[unsent, cause], [viewOnly, translate('errorYouCanViewThisAccountButNotEditIt')], [gone, translate('errorNoSuchRecurringPayment')]]
   for (const [count, reason] of refused) if (count) notify.error(reason, translate('couldnTConfirmPayments', { count }, count))
 }
+
+async function showSaved(batch: Recurring[], saved: Recurring[]) {
+  // Drawing many rows at once freezes a slow phone, so the page gets a turn after every ten.
+  for (let shown = 0; shown < saved.length; shown += 10) {
+    const rows = saved.slice(shown, shown + 10)
+    for (const item of rows) {
+      // A row someone dismissed during the save stays dismissed, unless that dismissal fails.
+      if (pending.value.includes(item.id)) await until(pending).toMatch((ids) => !ids.includes(item.id))
+      if ((edits.value.get(item.id)?.status ?? "detected") === "detected") edits.value.set(item.id, item)
+    }
+    confirming.value -= rows.length
+    await new Promise((resolve) => setTimeout(resolve))
+  }
+  confirming.value -= batch.length - saved.length
+}
+
+/** Reads, without saving again, what became of the unanswered batches. They stay unanswered if the read fails too. */
+async function checkUnanswered() {
+  if (!unanswered.length) return []
+  const answer = await $fetch<RecurringResponse>("/api/recurring", { query: { scope: "household" }, retry: 2, retryDelay: 500 }).catch(() => null)
+  if (!answer) return []
+  const current = new Map(answer.items.map((item) => [item.id, item]))
+  const checked = unanswered.map((batch) => ({ batch, saved: batch.flatMap((item) => current.get(item.id) ?? []) }))
+  unanswered = []
+  for (const { batch, saved } of checked) await showSaved(batch, saved)
+  return checked
+}
+
+useEventListener("online", async () => {
+  if (confirming.value || !unanswered.length) return
+  confirming.value = unanswered.flat().length
+  const checked = await checkUnanswered()
+  confirming.value = 0
+  if (checked.length) void refreshStems("overview", "forecast")
+})
 
 // "Show" on an insight: briefly marks its payments and scrolls to the first.
 const highlighted = refAutoReset<string[]>([], 2400)
