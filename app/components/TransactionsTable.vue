@@ -194,11 +194,20 @@ function onKeydown(event: KeyboardEvent) {
         <h3 v-if="typeof item === 'string'" class="border-b border-default bg-muted px-4 py-1.5 text-xs font-medium text-muted">
           {{ formatDay(item) }}
         </h3>
-        <div v-else class="flex items-center ps-4" :class="typeof items[index - 1] !== 'string' && index > 0 && 'border-t border-default'">
-          <UCheckbox :model-value="selectedIds.has(item.id)" :aria-label="$t('transactionSelectOne', { name: title(item) })" :disabled="!item.canEdit" @update:model-value="(value) => toggle(item.id, value === true)" />
+        <div v-else class="flex items-center" :class="typeof items[index - 1] !== 'string' && index > 0 && 'border-t border-default'">
+          <label class="grid h-11 w-12 shrink-0 place-items-center">
+            <input
+              type="checkbox"
+              class="size-4 accent-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+              :checked="selectedIds.has(item.id)"
+              :aria-label="$t('transactionSelectOne', { name: title(item) })"
+              :disabled="!item.canEdit"
+              @change="toggle(item.id, ($event.target as HTMLInputElement).checked)"
+            />
+          </label>
           <button
             type="button"
-            class="flex min-h-14 w-full cursor-pointer items-center gap-3 px-4 py-2 text-left transition-colors duration-150 active:bg-elevated"
+            class="flex min-h-14 min-w-0 flex-1 cursor-pointer items-center gap-3 pe-4 py-2 text-left transition-colors duration-150 active:bg-elevated"
             :class="item.excluded && 'opacity-60'"
             @click="emit('open', item)"
           >
