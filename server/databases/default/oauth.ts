@@ -117,7 +117,8 @@ export const oauthRefreshToken = sqliteTable(
   (table) => [
     index("oauth_refresh_token_client_id_idx").on(table.clientId),
     index("oauth_refresh_token_session_id_idx").on(table.sessionId),
-    index("oauth_refresh_token_user_id_idx").on(table.userId),
+    // Every renewal adds a row, so an agent's newest one is a lookup here instead of a read of all of them.
+    index("oauth_refresh_token_user_client_created_idx").on(table.userId, table.clientId, table.createdAt),
     index("oauth_refresh_token_authorization_code_id_idx").on(table.authorizationCodeId),
     uniqueIndex("oauth_refresh_token_token_unique").on(table.token),
   ],

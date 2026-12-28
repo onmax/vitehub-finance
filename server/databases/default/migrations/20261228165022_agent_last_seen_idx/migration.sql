@@ -1,0 +1,2 @@
+DROP INDEX IF EXISTS `oauth_refresh_token_user_id_idx`;--> statement-breakpoint
+CREATE INDEX `oauth_refresh_token_user_client_created_idx` ON `oauth_refresh_token` (`user_id`,`client_id`,`created_at`);
