@@ -742,3 +742,42 @@ test("balanceHistory keeps opening balances separate across batches of visible a
   assert.deepEqual(values(50), [null, 5, 5])
   assert.deepEqual(values(100), [-200, -200, -200])
 })
+
+test("net worth history handles sparse, dense and new accounts, and builds its calendar once for all of them", async (t) => {
+  sqlite.exec("SAVEPOINT history")
+  t.after(() => sqlite.exec("ROLLBACK TO history; RELEASE history"))
+  sqlite.exec(`
+    DELETE FROM balance_snapshot;
+    UPDATE household_settings SET currency = 'EUR';
+    UPDATE financial_account SET include_in_net_worth = 0;
+  `)
+  const day = (ago) => new Date(Date.now() - ago * 86_400_000).toISOString().slice(0, 10)
+  const snapshot = sqlite.prepare("INSERT INTO balance_snapshot (account_id, date, balance_minor) VALUES (?, ?, ?)")
+  const add = (id, currency = "EUR", visibility = "household", owner = "u1") =>
+    sqlite.prepare("INSERT INTO financial_account (id, household_id, owner_id, name, kind, currency, balance_minor, visibility, created_at) VALUES (?, 'hh', ?, 'Cash', 'checking', ?, 1000, ?, ?)").run(id, owner, currency, visibility, now)
+  add("sparse")
+  snapshot.run("sparse", day(200), 100)
+  snapshot.run("sparse", day(10), 300)
+  add("dense", "USD")
+  for (let ago = 95; ago >= 0; ago--) snapshot.run("dense", day(ago), ago * 2)
+  add("new")
+  snapshot.run("new", day(5), 7)
+
+  const original = Date.prototype.toISOString
+  let formatted = 0
+  t.mock.method(Date.prototype, "toISOString", function () { formatted++; return original.call(this) })
+  const { netWorthSeries } = await overview(who, "household")
+  const calls = formatted
+  assert.equal(netWorthSeries.length, 90)
+  assert.deepEqual(netWorthSeries, Array.from({ length: 90 }, (_, index) => {
+    const ago = 89 - index
+    return { date: day(ago), valueMinor: ago === 0 ? 2500 : (ago > 10 ? 100 : 300) + ago + 7 }
+  }))
+
+  for (let index = 0; index < 60; index++) add(`empty-${index}`)
+  formatted = 0
+  const larger = await overview(who, "household")
+  assert.equal(formatted, calls, "more accounts don't format more dates")
+  assert.deepEqual(larger.netWorthSeries.slice(0, -1).map((point) => point.valueMinor),
+    netWorthSeries.slice(0, -1).map((point) => point.valueMinor + 60_000))
+})
