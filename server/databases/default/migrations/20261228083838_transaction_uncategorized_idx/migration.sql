@@ -1,0 +1,1 @@
+CREATE INDEX `transaction_uncategorized_idx` ON `transaction` (`household_id`,`date`) WHERE "transaction"."category_id" is null;

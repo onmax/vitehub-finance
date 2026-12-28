@@ -259,6 +259,8 @@ export const transaction = sqliteTable(
     // SQLite looks for the rows that point at a deleted category, once per column. Without these it reads every
     // household's transactions each time.
     index("transaction_category_idx").on(table.categoryId).where(sql`${table.categoryId} is not null`),
+    // Finds the few transactions left to categorize without reading the household's whole history.
+    index("transaction_uncategorized_idx").on(table.householdId, table.date).where(sql`${table.categoryId} is null`),
     index("transaction_ai_guess_idx").on(table.aiGuessId).where(sql`${table.aiGuessId} is not null`),
   ],
 )
