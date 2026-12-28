@@ -908,6 +908,7 @@
   "upcomingCharges": "Upcoming charges",
   "upcomingIncome": "Upcoming income",
   "confirmAll": "Confirm all {value1}",
+  "couldnTConfirmPayments": "Couldn’t confirm {count} payment | Couldn’t confirm {count} payments",
   "chargesOrIncome": "Charges or income",
   "charges": "Charges",
   "noRecurringChargesRightNow": "No recurring charges right now.",

@@ -44,8 +44,45 @@ async function setStatus(item: Recurring, status: Recurring["status"]) {
   }
 }
 
+// How many payments "Confirm all" still has to save or show.
+const confirming = ref(0)
+
 async function confirmAll() {
-  for (const item of active.value.filter((entry) => entry.status === "detected")) await setStatus(item, "confirmed")
+  const items = active.value.filter((entry) => entry.status === "detected")
+  confirming.value = items.length
+  let viewOnly = 0
+  let gone = 0
+  let unsent = 0
+  let cause: unknown
+  // The most ids the server takes at once.
+  for (let index = 0; index < items.length; index += 100) {
+    const batch = items.slice(index, index + 100)
+    try {
+      // The server only confirms what is still detected, so a save whose answer got lost can go again.
+      const saved = await $fetch<Recurring[]>("/api/recurring/confirm", { method: "POST", body: { ids: batch.map((item) => item.id) }, retry: 2, retryDelay: 500 })
+      viewOnly += saved.filter((item) => item.status === "detected").length
+      gone += batch.length - saved.length
+      // Drawing many rows at once freezes a slow phone, so the page gets a turn after every ten.
+      for (let shown = 0; shown < saved.length; shown += 10) {
+        const rows = saved.slice(shown, shown + 10)
+        for (const item of rows) {
+          // A row someone dismissed during the save stays dismissed, unless that dismissal fails.
+          if (pending.value.includes(item.id)) await until(pending).toMatch((ids) => !ids.includes(item.id))
+          if ((edits.value.get(item.id)?.status ?? "detected") === "detected") edits.value.set(item.id, item)
+        }
+        confirming.value -= rows.length
+        await new Promise((resolve) => setTimeout(resolve))
+      }
+      confirming.value -= batch.length - saved.length
+    } catch (error) {
+      unsent += batch.length
+      cause = error
+      confirming.value -= batch.length
+    }
+  }
+  if (unsent < items.length) void refreshStems("overview", "forecast")
+  const refused: Array<[number, unknown]> = [[unsent, cause], [viewOnly, translate('errorYouCanViewThisAccountButNotEditIt')], [gone, translate('errorNoSuchRecurringPayment')]]
+  for (const [count, reason] of refused) if (count) notify.error(reason, translate('couldnTConfirmPayments', { count }, count))
 }
 
 // "Show" on an insight: briefly marks its payments and scrolls to the first.
@@ -134,12 +171,13 @@ async function show(ids: string[]) {
             </h2>
             <div class="flex items-center gap-2">
               <UButton
-                v-if="detectedCount > 1"
+                v-if="confirming || detectedCount > 1"
                 color="neutral"
                 variant="ghost"
                 size="sm"
                 icon="i-lucide-check-check"
-                :label="$t('confirmAll', { value1: detectedCount })"
+                :label="$t('confirmAll', { value1: confirming || detectedCount })"
+                :loading="confirming > 0"
                 @click="confirmAll"
               />
               <SegmentedControl

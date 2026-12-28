@@ -9,6 +9,7 @@ import { formatMoney } from "#shared/money"
 import { category, financialAccount, recurring, transaction, user as users } from "../databases/default"
 import { requireAccount, visibleAccounts, type Scope } from "./access"
 import { baseCurrency, householdCurrency, type Converter } from "./accounts"
+import { editableAccounts } from "./categorize"
 import { converterTo } from "./fx"
 import { guardedRows, writeBatches } from "./batch"
 import { addDays, todayIso } from "./dates"
@@ -116,12 +117,15 @@ export interface ListedRecurring extends RecurringItem {
   nextDate: string
 }
 
+/** One bound parameter however many ids: D1 allows 100 a statement. */
+const idIn = (ids: string[]) => sql`${recurring.id} in (select value from json_each(${JSON.stringify(ids)}))`
+
 /** Recurring rows on the caller's visible accounts, non-dismissed first, the most expensive first. */
-export async function listRecurringRows(who: Member, scope: Scope, convert: Converter, id?: string): Promise<ListedRecurring[]> {
-  return recurringItems(await readRecurring(who, scope, id), convert)
+export async function listRecurringRows(who: Member, scope: Scope, convert: Converter, ids?: string[]): Promise<ListedRecurring[]> {
+  return recurringItems(await readRecurring(who, scope, ids), convert)
 }
 
-export async function readRecurring(who: Member, scope: Scope, id?: string) {
+export async function readRecurring(who: Member, scope: Scope, ids?: string[]) {
   return db
     .select({
       row: recurring,
@@ -133,7 +137,7 @@ export async function readRecurring(who: Member, scope: Scope, id?: string) {
     .from(recurring)
     .innerJoin(financialAccount, eq(financialAccount.id, recurring.accountId))
     .innerJoin(users, eq(users.id, financialAccount.ownerId))
-    .where(and(visibleAccounts(who, scope), eq(recurring.householdId, who.householdId), id ? eq(recurring.id, id) : undefined))
+    .where(and(visibleAccounts(who, scope), eq(recurring.householdId, who.householdId), ids && idIn(ids)))
     .orderBy(desc(recurring.lastDate))
 }
 
@@ -221,6 +225,21 @@ export async function updateRecurringStatus(who: Member, id: string, status: Rec
   if (!canEdit(account, who.userId)) throw new HTTPError({ status: 403, statusText: "You can view this account but not edit it." })
   await db.update(recurring).set({ status }).where(eq(recurring.id, id))
   const { convert } = await baseCurrency(who)
-  const [listed] = await listRecurringRows(who, "household", convert, id)
+  const [listed] = await listRecurringRows(who, "household", convert, [id])
   return listed!.item
+}
+
+/**
+ * Confirms the detected series among `ids` that are on accounts the caller may edit, and answers with every one they
+ * can see as it is now. One that comes back `detected` is on an account they can only view; a missing one is gone or
+ * private. A series someone dismissed meanwhile stays dismissed, so sending the same ids again is safe.
+ */
+export async function confirmRecurring(who: Member, ids: string[]): Promise<Recurring[]> {
+  const editable = db.select({ id: financialAccount.id }).from(financialAccount).where(editableAccounts(who))
+  await db
+    .update(recurring)
+    .set({ status: "confirmed" })
+    .where(and(idIn(ids), eq(recurring.status, "detected"), eq(recurring.householdId, who.householdId), inArray(recurring.accountId, editable)))
+  const { convert } = await baseCurrency(who)
+  return (await listRecurringRows(who, "household", convert, ids)).map((row) => row.item)
 }

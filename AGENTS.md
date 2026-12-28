@@ -339,6 +339,7 @@ Every route requires a member (`requireMember`) unless noted. `scope` is `me` | 
 | `GET/POST /api/goals`, `PATCH/DELETE /api/goals/:id` | `{ name, icon, targetMinor, savedMinor?, targetDate?, accountId?, personal? }` | `Goal[]` / `Goal` |
 | `GET /api/recurring` | `scope` | `RecurringResponse` |
 | `PATCH /api/recurring/:id` | `{ status }` | `Recurring` |
+| `POST /api/recurring/confirm` | `{ ids }` (up to 100) | `Recurring[]` — each visible one as it is now; `detected` means the caller can only view its account |
 | `GET /api/forecast` | `scope, months (1-24)` | `Forecast` |
 | `GET /api/setup/check` | | `SetupCheck` — what the setup guide checks: Enable Banking's answer about the app (key accepted, environment, active, this origin's callback registered), whether the caller connected a bank, email, AI route, sign-up, link origin; states only, never a value |
 | `GET /api/connect/providers` | | `ProviderInfo[]` — `available`, and `reason` (`setup`, `public`) when not |
