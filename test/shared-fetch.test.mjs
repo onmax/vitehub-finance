@@ -98,3 +98,9 @@ test("rows share category choices within a tree and follow refreshes and languag
   assert.equal(rows[0].find("a"), undefined)
   assert.equal(rows[0].items.value.length, 1)
 })
+
+test("a docs page that loaded is kept, and one that failed loads again", () => {
+  const nuxtApp = { payload: { data: { "docs:/docs/read": { nodes: [] }, "docs:/docs/failed": null } }, static: { data: {} } }
+  assert.deepEqual(cachedUnlessRefreshed("docs:/docs/read", nuxtApp, { cause: "initial" }), { nodes: [] })
+  assert.equal(cachedUnlessRefreshed("docs:/docs/failed", nuxtApp, { cause: "initial" }), undefined)
+})

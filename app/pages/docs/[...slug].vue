@@ -17,6 +17,8 @@ const { data: navigation } = useDocsNavigation()
 const { data: page, status } = useAsyncData(
   () => `docs:${path.value}`,
   () => docsClient().get(path.value).catch(() => null),
+  // The docs only change with a deployment, so a page someone goes back to is already here. One that failed is null: it loads again.
+  { getCachedData: cachedUnlessRefreshed },
 )
 useHead({ title: () => (page.value?.data.title ? `${page.value.data.title} · ${translate('docs')}` : translate('docs')) })
 
