@@ -12,11 +12,14 @@ export const transactionReview = sqliteTable("transaction_review", {
   splits: text("splits", { mode: "json" }).$type<TransactionSplit[]>(),
   reimbursementOf: text("reimbursement_of").references(() => transaction.id, { onDelete: "set null" }),
   revision: text("revision").notNull(),
+  // The transaction's account, which never changes, so a split can be found by account. Empty when the writer didn't
+  // set it (a Worker from before this column): readers of the index must include those rows too.
+  accountId: text("account_id").notNull().default(""),
 }, (table) => [
   index("transaction_review_assigned_idx").on(table.assignedTo),
   index("transaction_review_reimbursement_idx").on(table.reimbursementOf),
   index("transaction_review_reviewer_idx").on(table.reviewedBy),
-  index("transaction_review_split_idx").on(table.transactionId).where(sql`${table.splits} is not null`),
+  index("transaction_review_split_account_idx").on(table.accountId).where(sql`${table.splits} is not null`),
 ])
 
 export const transactionActivity = sqliteTable("transaction_activity", {
