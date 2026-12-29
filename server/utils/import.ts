@@ -44,7 +44,8 @@ export async function importRows(account: AccountRow, rows: Array<v.InferOutput<
   const step = (name: string, run: () => Promise<unknown>) =>
     run().catch((error) => log.warn(`${name} failed`, { import: { failedStep: name, stepError: errorMessage(error) } }))
   if (added) {
-    await step("Transfer detection", () => detectTransfers(account.householdId))
+    const dates = rows.map((row) => row.date).sort()
+    await step("Transfer detection", () => detectTransfers(account.householdId, undefined, { from: dates[0]!, to: dates.at(-1)! }))
     await step("AI categories", () => categorizeWithAi(account.householdId, { accounts: eq(financialAccount.id, account.id) }, { limit: SYNC_LIMIT, log }))
     await step("Recurring detection", () => detectRecurring(account.householdId, [account.id]))
     await step("Snapshot backfill", () => backfillSnapshots(account.id))

@@ -1,21 +1,22 @@
-import { and, eq, exists, gte, inArray, isNull, notExists, or, type SQL } from "drizzle-orm"
+import { and, eq, exists, gte, inArray, isNull, lte, notExists, or, type SQL } from "drizzle-orm"
 import { db } from "vite-hub/database"
 import { category, financialAccount, householdSettings, transaction, user as users } from "../databases/default"
 import { householdCurrency } from "./accounts"
 import { writeBatches } from "./batch"
 import { addDays, todayIso } from "./dates"
 import { converterTo } from "./fx"
-import { looksLikeTransfer, pairTransfers } from "./transfers-core"
+import { looksLikeTransfer, PAIR_DAYS, pairTransfers } from "./transfers-core"
 
 /** Far enough back to cover a first sync's year of history. */
 const WINDOW_DAYS = 400
+const windowStart = () => addDays(todayIso(), -WINDOW_DAYS)
 
-function transferEligible() {
+function transferEligible(since = windowStart()) {
   return and(
     eq(transaction.excluded, false),
     eq(transaction.categoryLocked, false),
     isNull(transaction.transferId),
-    gte(transaction.date, addDays(todayIso(), -WINDOW_DAYS)),
+    gte(transaction.date, since),
   )
 }
 
@@ -49,9 +50,17 @@ export async function transferCategory(householdId: string) {
  * forecast: an outflow and the inflow it became on another account share a `transferId`, and rows that say they are
  * such a move (a currency exchange, a top-up, a broker deposit) get the transfer category on their own. Rows someone
  * categorized by hand are never touched. Runs after every sync and import; safe to run again.
+ *
+ * `added` is the first and last date of rows just imported: only those can form new pairs, so rows too far from them to
+ * pair are not read. The nightly run still covers the whole window.
  */
-export async function detectTransfers(householdId: string, currentDelivery?: SQL) {
-  const eligible = transferEligible()
+export async function detectTransfers(householdId: string, currentDelivery?: SQL, added?: { from: string; to: string }) {
+  const start = windowStart()
+  const near = added && addDays(added.from, -PAIR_DAYS)
+  const eligible = and(
+    transferEligible(near && near > start ? near : start),
+    added && added.to < todayIso() ? lte(transaction.date, addDays(added.to, PAIR_DAYS)) : undefined,
+  )
   const transfers = await transferCategory(householdId)
   const rows = await db
     .select({

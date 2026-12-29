@@ -20,7 +20,7 @@ interface TransferCandidate {
 
 const DAY_MS = 86_400_000
 /** The same move booked on two accounts can land a few days apart (weekends, card settlement). */
-const PAIR_DAYS = 4
+export const PAIR_DAYS = 4
 /** Across currencies the bank's rate differs from today's ECB rate: 5% covers card spreads and months of drift. */
 const FX_TOLERANCE = 0.05
 
