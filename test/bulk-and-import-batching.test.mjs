@@ -703,6 +703,7 @@ test("categorizeWithAi saves a round in one batch and keeps what people changed 
       first = false
       sqlite.prepare("DELETE FROM category WHERE id = 'ai-c7'").run()
       sqlite.prepare("UPDATE \"transaction\" SET category_id = 'ai-c1', category_source = 'manual', category_locked = 1 WHERE id = 'ai-0'").run()
+      sqlite.prepare("UPDATE \"transaction\" SET category_locked = 1 WHERE id = 'ai-102'").run()
     }
     return [null, Object.fromEntries(state.transactions.flatMap(({ description }, index) => {
       const i = Number(description.slice(5))
@@ -719,6 +720,8 @@ test("categorizeWithAi saves a round in one batch and keeps what people changed 
   assert.ok(d1Calls <= 8, `expected <=8 D1 calls for a round, got ${d1Calls}`)
   assert.deepEqual(saved("ai-0"), { category: "ai-c1", source: "manual", guess: null, checked: 0 })
   assert.deepEqual(saved("ai-1"), { category: "ai-c1", source: "ai", guess: null, checked: 1 })
+  // Left without a category by hand, so no guess comes back.
+  assert.deepEqual(saved("ai-102"), { category: null, source: null, guess: null, checked: 0 })
   assert.deepEqual(saved("ai-101"), { category: null, source: null, guess: "ai-c1", checked: 1 })
   for (const id of ["ai-7", "ai-107"]) assert.deepEqual(saved(id), { category: null, source: null, guess: null, checked: 0 })
 })
@@ -814,7 +817,7 @@ test("a gateway outage frees the household for the next press", async () => {
   assert.equal((await categorizeWithAi("ai-down", { caller }, { limit: 200 })).categorized, 40)
 })
 
-test("a round whose server died holds the household for two minutes, and a slow one renews", async (t) => {
+test("a round whose server died makes the next one give up after a minute", async (t) => {
   aiHousehold("ai-dead")
   const caller = { userId: "u1", householdId: "ai-dead" }
   const key = "ai-categorize:ai-dead"
@@ -831,19 +834,108 @@ test("a round whose server died holds the household for two minutes, and a slow 
   ahead = 61_000
   await blocked
   assert.equal(asked.length, 0)
+})
 
-  // The lease's end is the database's clock.
-  sqlite.prepare("UPDATE vitehub_leases SET expires_at = 0 WHERE key = ?").run(key)
-  ahead = 0
-  aiAccount("ai-dead", "ai-dead-more", "household", 60)
-  let ends
+test("a round slower than its lease keeps it, so another round can't start", async (t) => {
+  aiHousehold("ai-slow")
+  t.mock.timers.enable({ apis: ["setInterval"] })
+  const { leases } = globalThis.__BULK_BATCH_MOCK__
+  const key = "ai-categorize:ai-slow"
+  const asked = []
+  let others = 0
   slowGateway(asked, async () => {
-    ends ??= (await leases.get(key))[1].expiresAt.getTime()
-    ahead = 61_000
+    // Three minutes pass while AI answers: the lease runs down by 30 seconds, then its timer ticks.
+    for (let i = 0; i < 6; i++) {
+      sqlite.prepare("UPDATE vitehub_leases SET expires_at = expires_at - 30000 WHERE key = ?").run(key)
+      t.mock.timers.tick(30_000)
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    const [, other] = await leases.acquire(key, { ttl: 120 })
+    if (other) others++
   })
-  let last
-  const answer = globalThis.__BULK_BATCH_MOCK__.ask
-  globalThis.__BULK_BATCH_MOCK__.ask = async (...args) => { last = (await leases.get(key))[1].expiresAt.getTime(); return answer(...args) }
-  assert.equal((await categorizeWithAi("ai-dead", { caller }, { limit: 200 })).asked, 100)
-  assert.ok(last > ends, "a round past half its lease renews it")
+  assert.equal((await categorizeWithAi("ai-slow", { caller: { userId: "u1", householdId: "ai-slow" } }, { limit: 200 })).categorized, 40)
+  assert.equal(others, 0)
+  assert.equal(asked.length, 40)
+})
+
+test("a round that lost its lease stops asking, changes nothing the next one saved, and leaves its lease alone", async (t) => {
+  aiHousehold("ai-stale")
+  aiAccount("ai-stale", "ai-stale-more", "household", 60)
+  const { leases } = globalThis.__BULK_BATCH_MOCK__
+  const key = "ai-categorize:ai-stale"
+  const caller = { userId: "u1", householdId: "ai-stale" }
+  const acquire = leases.acquire
+  let stale
+  t.mock.method(leases, "acquire", async (...args) => {
+    const result = await acquire(...args)
+    stale ??= result[1]
+    return result
+  })
+  const asked = { old: [], next: [] }
+  const answers = (state, choice, confidence) => [null, Object.fromEntries(state.transactions.flatMap((_, i) => [[`category_${i}`, { choice, confidence }], [`fits_${i}`, { chance: 0.9 }]]))]
+  let thaw
+  const frozen = new Promise((resolve) => { thaw = resolve })
+  let old = 0
+  // The old round is sure of its first request and guesses the others.
+  globalThis.__BULK_BATCH_MOCK__.ask = async (state) => {
+    asked.old.push(...state.transactions.map((row) => row.description))
+    const sure = old++ === 0
+    await frozen
+    return answers(state, "Fun", sure ? 0.9 : 0.4)
+  }
+  const first = categorizeWithAi("ai-stale", { caller }, { limit: 200 })
+  while (old < 3) await new Promise((resolve) => setTimeout(resolve, 5))
+
+  // Its server froze past the lease, and the next round takes over: sure of half of each request, guessing the rest.
+  sqlite.prepare("UPDATE vitehub_leases SET expires_at = 0 WHERE key = ?").run(key)
+  stale.expiresAt = new Date(0)
+  const ask = globalThis.__BULK_BATCH_MOCK__.ask
+  globalThis.__BULK_BATCH_MOCK__.ask = async (state) => {
+    if (thawed) return ask(state)
+    asked.next.push(...state.transactions.map((row) => row.description))
+    const [, sure] = answers(state, "Food", 0.9)
+    const [, unsure] = answers(state, "Food", 0.4)
+    return [null, Object.fromEntries(Object.keys(sure).map((name) => [name, (Number(name.split("_")[1]) % 2 ? sure : unsure)[name]]))]
+  }
+  let thawed = false
+  assert.equal((await categorizeWithAi("ai-stale", { caller }, { limit: 200 })).asked, 100)
+  const rows = () => sqlite.prepare("SELECT id, category_id, ai_guess_id FROM \"transaction\" WHERE household_id = 'ai-stale' ORDER BY id").all().map((row) => ({ ...row }))
+  const before = rows()
+  const [, third] = await leases.acquire(key, { ttl: 120 })
+  thawed = true
+  thaw()
+  await first
+  const after = rows()
+  t.diagnostic(`old round asked ${asked.old.length} of 100 rows, ${after.filter((row, i) => row.ai_guess_id !== before[i].ai_guess_id).length} guesses overwritten`)
+  assert.equal(asked.old.length, 60)
+  // What the next round filed stays, and so do its guesses; the old round may only file a row still without a category.
+  assert.deepEqual(after.filter((_, i) => before[i].category_id), before.filter((row) => row.category_id))
+  assert.deepEqual(after.map((row) => row.ai_guess_id), before.map((row) => row.ai_guess_id))
+  assert.equal((await leases.get(key))[1]?.id, third.id)
+})
+
+test("what people change between a failed AI save and its second try stays", async (t) => {
+  aiHousehold("ai-edit")
+  const { db } = globalThis.__BULK_BATCH_MOCK__
+  const caller = { userId: "u1", householdId: "ai-edit", role: "owner", via: "browser" }
+  // Even rows are sure, odd ones a guess.
+  globalThis.__BULK_BATCH_MOCK__.ask = async (state) => [null, Object.fromEntries(state.transactions.flatMap((row, i) => [
+    [`category_${i}`, { choice: "Food", confidence: Number(row.description.split(" ")[1]) % 2 ? 0.4 : 0.9 }], [`fits_${i}`, { chance: 0.9 }],
+  ]))]
+  const batch = db.batch.bind(db)
+  let failed = false
+  t.mock.method(db, "batch", async (writes) => {
+    if (failed) return batch(writes)
+    failed = true
+    await batch([...writes, db.run(sql`insert into missing_table values (1)`)]).catch(() => {})
+    // Filed under Fun by hand, and deliberately left without a category.
+    for (const [ids, category] of [["0,1", "ai-edit-Fun"], ["2,3", null]])
+      for (const id of ids.split(",")) sqlite.prepare("UPDATE \"transaction\" SET category_id = ?, category_source = ?, category_locked = 1, ai_guess_id = NULL WHERE id = ?").run(category, category && "manual", `ai-edit-acc-${id}`)
+    throw new Error("save failed")
+  })
+  assert.deepEqual(await categorizeWithAi("ai-edit", { caller }, { limit: 200 }), { asked: 40, categorized: 18, remaining: 0 })
+  const row = (i) => ({ ...sqlite.prepare("SELECT category_id AS category, category_source AS source, category_locked AS locked, ai_guess_id AS guess FROM \"transaction\" WHERE id = ?").get(`ai-edit-acc-${i}`) })
+  for (const i of [0, 1]) assert.deepEqual(row(i), { category: "ai-edit-Fun", source: "manual", locked: 1, guess: null })
+  for (const i of [2, 3]) assert.deepEqual(row(i), { category: null, source: null, locked: 1, guess: null })
+  assert.equal(row(5).guess, "ai-edit-Food")
 })

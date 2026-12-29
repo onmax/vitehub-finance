@@ -50,7 +50,7 @@ interface Options {
   delivery?: { current: SQL; checkLease: () => Promise<void> }
 }
 
-/** Seconds a round's lease lasts when its server died. A slow round renews it before it asks for more. */
+/** Seconds a round's lease lasts when its server died. A running round keeps renewing it. */
 const LEASE_TTL = 120
 /** Seconds to wait for the household's other round before giving up. */
 const LEASE_WAIT = 60
@@ -109,9 +109,11 @@ export async function categorizeWithAi(householdId: string, rows: AiRows, option
   const route = await routeFor(householdId)
   if (!route) return null
   const lease = await acquireRound(householdId)
+  const renewal = setInterval(() => void lease.renew(), (LEASE_TTL * 1000) / 4)
   try {
     return await round(householdId, rows, route, lease, options)
   } finally {
+    clearInterval(renewal)
     await lease.release()
   }
 }
@@ -156,9 +158,10 @@ async function round(householdId: string, rows: AiRows, route: Route, lease: Lea
     await db.select({ name: users.name }).from(member).innerJoin(users, eq(users.id, member.userId)).where(eq(member.organizationId, householdId))
   ).map((row) => row.name)
 
+  // A round that lost its lease (its server froze) saves the answers it has and leaves the rest to the next one.
   const beforeAsk = async () => {
     await options.delivery?.checkLease()
-    if (lease.expiresAt.getTime() - Date.now() < (LEASE_TTL * 1000) / 2) await lease.renew()
+    return lease.expiresAt.getTime() > Date.now()
   }
   const started = Date.now()
   let result: Awaited<ReturnType<typeof classify>>
@@ -185,13 +188,15 @@ async function round(householdId: string, rows: AiRows, route: Route, lease: Lea
         .returning({ id: transaction.id }),
     ),
   )
-  // Unsure rows keep Jev's guess for the transaction's details, grouped so each guess is one update.
+  // Unsure rows keep Jev's guess for the transaction's details, grouped so each guess is one update. Not on a row someone
+  // filed or left without a category meanwhile, nor over a newer round's guess.
+  const open = and(isNull(transaction.categoryId), eq(transaction.categoryLocked, false), isNull(transaction.aiCheckedAt))
   const byGuess = new Map<string | null, string[]>([[null, [...unsent]]])
   for (const decision of decisions)
     if (!decision.categoryId) byGuess.set(decision.guessId, [...(byGuess.get(decision.guessId) ?? []), decision.id])
   const checked = [...byGuess].flatMap(([aiGuessId, ids]) =>
     chunks(ids).map((part) =>
-      db.update(transaction).set({ aiCheckedAt: now, aiGuessId }).where(and(inArray(transaction.id, part), aiGuessId ? kept(aiGuessId) : undefined, options.delivery?.current)),
+      db.update(transaction).set({ aiCheckedAt: now, aiGuessId }).where(and(inArray(transaction.id, part), open, aiGuessId ? kept(aiGuessId) : undefined, options.delivery?.current)),
     ),
   )
   const writes = [...filed, ...checked]
