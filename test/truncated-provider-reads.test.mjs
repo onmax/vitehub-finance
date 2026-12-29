@@ -93,7 +93,7 @@ globalThis.fetch = async (input, init) => {
     return Response.json(url.pathname.endsWith("/market_chart") ? { prices: [[Date.now(), 1]] } : Object.fromEntries(url.searchParams.get("symbols").split(",").map((symbol) => [symbol, { eur: 1 }])))
   const body = answer(url, init.body)
   const text = typeof body === "string" ? body : JSON.stringify(body)
-  return requests++ === cut ? truncated(text) : new Response(text, { status: body.status ?? 200 })
+  return requests++ === cut ? truncated(text) : new Response(text, { status: body.httpStatus ?? 200 })
 }
 console.warn = () => {}
 after(() => {
@@ -127,7 +127,39 @@ const nimiqAnswers = (account, staker) => (url, body) => {
 const bitcoinAnswers = (funded) => (url) =>
   url.pathname.includes("/txs/") ? page(btcHistory, "txid", url.pathname.split("/chain/")[1], 25) : { chain_stats: { funded_txo_sum: funded, spent_txo_sum: 0 }, mempool_stats: { funded_txo_sum: 0, spent_txo_sum: 0 } }
 
+/** Stripe's ledger, newest first: a second page on the first sync, a busy day of pending payments, and a lone one. */
+const stripePayment = (daysAgo, index, status) => {
+  const created = Math.floor((now - daysAgo * DAY) / 1000)
+  return { id: `txn_${daysAgo}x${index}`, amount: 1100, fee: 100, net: 1000, created, available_on: created, currency: "eur", status, type: "charge", reporting_category: "charge", source: null }
+}
+const stripeAnswers = (older) => {
+  const ledger = [
+    ...Array.from({ length: 29 }, (_, i) => stripePayment(i + 1, 0, "available")),
+    stripePayment(30, 0, older),
+    ...Array.from({ length: 21 }, (_, i) => stripePayment(40, i, older)),
+    ...Array.from({ length: 60 }, (_, i) => stripePayment(i + 50, 0, "available")),
+  ]
+  return (url) => {
+    if (url.pathname === "/v1/balance") return { livemode: true, available: [{ amount: 90_000, currency: "eur" }], pending: [{ amount: 21_000, currency: "eur" }] }
+    const id = url.pathname.split("/")[3]
+    if (id) return ledger.find((row) => row.id === id)
+    const { searchParams } = url
+    const matching = ledger.filter(({ created }) => created >= Number(searchParams.get("created[gte]") ?? 0) && created < Number(searchParams.get("created[lt]") ?? Infinity))
+    const data = page(matching, "id", searchParams.get("starting_after"), 100)
+    return { data, has_more: data.length > 0 && data.at(-1) !== matching.at(-1) }
+  }
+}
+const fund = (id, units) => ({ id, isin: null, name: `Fund ${id}`, currency: "EUR", units })
+const polygonAnswers = (_url, body) => {
+  const { method, params } = JSON.parse(body)
+  if (method === "eth_getBalance") return { result: `0x${(4n * 10n ** 18n).toString(16)}` }
+  return { result: params[0].to.startsWith("0x3c49") ? `0x${(7_000_000).toString(16)}` : "0x0" }
+}
+
 const providers = {
+  stripe: [{ key: "rk_live_a", accountId: "acct_1" }, stripeAnswers("pending")],
+  myinvestor: [{ funds: [fund("F1", 2), fund("F2", 3)] }, (url) => [[now - 2 * DAY, 9], [now - DAY, url.searchParams.get("id").startsWith("F1") ? 10 : 20]]],
+  polygon: [{ address: `0x${"1".repeat(40)}` }, polygonAnswers],
   nimiq: [{ address: nimiq }, nimiqAnswers({ balance: 500_000 }, { result: { data: { balance: 900_000, inactiveBalance: 0, retiredBalance: 0, delegation: validator } } })],
   bitcoin: [{ address: btc }, bitcoinAnswers(700_000_000)],
   solana: [{ address: "1".repeat(32) }, () => ({ result: { value: 4e9 } })],
@@ -157,11 +189,11 @@ function connect(provider, credentials) {
     INSERT INTO connection (id, household_id, owner_id, provider, name, status, credentials) VALUES ('c1', 'hh', 'u1', '${provider}', 'Mine', 'active', 'sealed')`)
 }
 /** One delivery, with the response at `truncate` cut off. False when the Queue would try again. `runId` is a run its dispatch saved. */
-async function sync(truncate = -1, runId) {
+async function sync(truncate = -1, runId, trigger = "schedule") {
   requests = 0
   cut = truncate
-  if (runId) sqlite.prepare("INSERT INTO sync_run (id, connection_id, trigger, status) VALUES (?, 'c1', 'schedule', 'running')").run(runId)
-  return queue.handler({ payload: { connectionId: "c1", trigger: "schedule", runId } }).then(() => true, () => false)
+  if (runId) sqlite.prepare("INSERT INTO sync_run (id, connection_id, trigger, status) VALUES (?, 'c1', ?, 'running')").run(runId, trigger)
+  return queue.handler({ payload: { connectionId: "c1", trigger, runId } }).then(() => true, () => false)
 }
 const rows = (sql) => sqlite.prepare(sql).all().map((row) => ({ ...row }))
 const saved = () => ({
@@ -169,7 +201,7 @@ const saved = () => ({
   holdings: rows("SELECT symbol, quantity FROM holding ORDER BY symbol"),
   staking: rows("SELECT liquid, active, validator FROM staking_position"),
   today: rows(`SELECT balance_minor FROM balance_snapshot WHERE date = '${date(0)}'`),
-  transactions: rows('SELECT count(*) n FROM "transaction"'),
+  transactions: rows('SELECT status, count(*) n FROM "transaction" GROUP BY status ORDER BY status'),
 })
 
 for (const [provider, [credentials, answers]] of Object.entries(providers)) {
@@ -200,6 +232,48 @@ for (const [provider, [credentials, answers]] of Object.entries(providers)) {
   })
 }
 
+test("a Stripe sync cut off while pending payments settle leaves them pending, and a retry settles them all", async () => {
+  const [credentials, pending] = providers.stripe
+  const settled = stripeAnswers("available")
+  let reads = 1
+  for (let index = 0; index < reads; index++) {
+    answer = pending
+    connect("stripe", credentials)
+    await sync()
+    const before = saved()
+    answer = settled
+    assert.equal(await sync(index), false, `request ${index}`)
+    assert.deepEqual(saved(), before, `request ${index}`)
+    assert.equal(await sync(), true)
+    assert.deepEqual(saved().transactions, [{ status: "booked", n: 111 }], `the sync after request ${index}`)
+    reads = requests
+  }
+  assert.equal(reads, 4)
+})
+
+test("a Polygon read cut off by both servers changes nothing saved", async () => {
+  const [credentials] = providers.polygon
+  answer = polygonAnswers
+  connect("polygon", credentials)
+  await sync()
+  const complete = saved()
+  for (let failing = 0; failing < 6; failing++) {
+    let servers = 0
+    answer = (url, body) => {
+      const { method, params } = JSON.parse(body)
+      const read = method === "eth_getBalance" ? 0 : 1 + ["0x3c49", "0x2791", "0xc213", "0x8f3c", "0x7ceb"].indexOf(params[0].to.slice(0, 6).toLowerCase())
+      if (read === failing) {
+        cut = requests
+        servers++
+      }
+      return polygonAnswers(url, body)
+    }
+    assert.equal(await sync(), false, `read ${failing}`)
+    assert.equal(servers, 2)
+    assert.deepEqual(saved(), complete, `read ${failing}`)
+  }
+})
+
 test("a cut-off balance is retried, and the stored staking position waits for a complete read", async () => {
   const [credentials, answers] = providers.nimiq
   answer = answers
@@ -228,6 +302,15 @@ for (const [name, provider, answers, holdings] of [
   })
 }
 
+/** Moves what's saved `days` into the past, as if the last sync had been then. */
+function age(days) {
+  sqlite.exec(`UPDATE connection SET last_synced_at = last_synced_at - ${days * DAY};
+    UPDATE sync_run SET created_at = created_at - ${days * DAY};
+    UPDATE financial_account SET balance_updated_at = balance_updated_at - ${days * DAY};
+    UPDATE balance_snapshot SET date = 'moved ' || date(date, '-${days} days');
+    UPDATE balance_snapshot SET date = substr(date, 7)`)
+}
+
 /** Two accounts with a recent and an older transaction each, one account's response at `failing` cut off when asked. */
 function twoAccounts(mode, failing) {
   const bank = { windows: [] }
@@ -243,9 +326,9 @@ function twoAccounts(mode, failing) {
       continuation_key: older || from > date(200) ? null : "older",
     }
   }
-  bank.run = async (truncate) => {
+  bank.run = async (truncate, trigger) => {
     bank.windows = []
-    assert.equal(await sync(truncate, mode === "queued" ? crypto.randomUUID() : undefined), true)
+    assert.equal(await sync(truncate, mode === "queued" ? crypto.randomUUID() : undefined, trigger), true)
     return rows(`SELECT external_id account, (SELECT count(*) FROM "transaction" t WHERE t.account_id = a.id) transactions,
       (SELECT min(date) FROM "transaction" t WHERE t.account_id = a.id) oldest, (SELECT min(date) FROM balance_snapshot s WHERE s.account_id = a.id) chart
       FROM financial_account a ORDER BY external_id`)
@@ -288,6 +371,27 @@ for (const mode of ["inline", "queued"]) {
     assert.deepEqual([returned.transactions, returned.chart], [1, date(0)])
   })
 
+  test(`a bank account added by a reconnect whose first ${mode} read is cut off gets its whole history later`, async () => {
+    const bank = twoAccounts(mode, "/accounts/c/balances")
+    await bank.run()
+    world.credentials = { sessionId: "s", accounts: ["a", "b", "c"] }
+    await bank.run("failing", "link")
+    const [, , added] = await bank.run()
+    assert.deepEqual([added.transactions, added.oldest], [2, date(200)])
+  })
+
+  for (const [name, error] of [["another account fails", null], ["a reconnect was refused", "bankAccessDenied"]])
+    test(`a deleted bank account the bank sends again on the next ${mode} sync while ${name} isn't read back a year`, async () => {
+      const bank = twoAccounts(mode, "/accounts/a/balances")
+      await bank.run()
+      if (error) sqlite.exec(`UPDATE connection SET last_error = '${error}', last_error_code = '${error}'`)
+      else await bank.run("failing")
+      sqlite.exec("DELETE FROM financial_account WHERE external_id = 'b'")
+      const [, returned] = await bank.run()
+      assert.deepEqual(bank.windows, [["a", date(10)], ["b", date(10)]])
+      assert.deepEqual([returned.transactions, returned.chart], [1, date(0)])
+    })
+
   for (const days of [5, 30, 400])
     for (const failure of ["cut-off", "rate-limited"])
       for (const balances of [true, false])
@@ -296,7 +400,7 @@ for (const mode of ["inline", "queued"]) {
           answer = (url) => {
             const [, , account, read] = url.pathname.split("/")
             if (failing && account === "b") {
-              if (failure === "rate-limited") return { status: 429 }
+              if (failure === "rate-limited") return { httpStatus: 429 }
               cut = requests
             }
             if (read === "balances") return { balances: balances ? [{ balance_type: "CLBD", balance_amount: { amount: "12.50", currency: "EUR" } }] : [] }
@@ -314,10 +418,7 @@ for (const mode of ["inline", "queued"]) {
           connect("enable_banking", { sessionId: "s", accounts: ["a", "b"] })
           await next()
           // The first sync was `days` ago. Every one since then failed for b.
-          sqlite.exec(`UPDATE connection SET last_synced_at = last_synced_at - ${days * DAY};
-            UPDATE financial_account SET balance_updated_at = balance_updated_at - ${days * DAY};
-            UPDATE balance_snapshot SET date = 'moved ' || date(date, '-${days} days');
-            UPDATE balance_snapshot SET date = substr(date, 7)`)
+          age(days)
           elapsed = days
           failing = true
           await next()
@@ -329,3 +430,59 @@ for (const mode of ["inline", "queued"]) {
           assert.deepEqual(await next(), { a: date(10), b: date(10) })
         })
 }
+
+const walletHistory = {
+  bitcoin: [btc, (days) => ({ txid: `b${days}`, status: { confirmed: true, block_time: Math.floor((now - days * DAY) / 1000) }, fee: 0, vin: [], vout: [{ scriptpubkey_address: btc, value: 100_000_000 }] }),
+    (list) => (url) => url.pathname.includes("/txs/") ? page(list(), "txid", url.pathname.split("/chain/")[1], 25) : bitcoinAnswers(700_000_000)(url)],
+  nimiq: [nimiq, (days) => ({ hash: `n${days}`, blockNumber: 9_000_000, timestamp: now - days * DAY, from: btc, to: nimiq, value: 1000, fee: 0, executionResult: true }),
+    (list) => (url, body) => {
+      const call = body && JSON.parse(body)
+      return call?.method === "getTransactionsByAddress" ? { result: { data: page(list(), "hash", call.params[2], call.params[1]) } } : providers.nimiq[1](url, body)
+    }],
+  xrpl: ["rrrrrrrrrrrrrrrrrrrrrhoLvTp", (days) => ({ close_time_iso: new Date(now - days * DAY).toISOString(), validated: true, hash: `x${days}`, tx_json: { TransactionType: "Payment", Account: "rrrrrrrrrrrrrrrrrrrrBZbvji", Destination: "rrrrrrrrrrrrrrrrrrrrrhoLvTp", Fee: "10" }, meta: { TransactionResult: "tesSUCCESS", delivered_amount: "1000000", AffectedNodes: [{ ModifiedNode: { LedgerEntryType: "AccountRoot", FinalFields: { Account: "rrrrrrrrrrrrrrrrrrrrrhoLvTp", Balance: "2000000" }, PreviousFields: { Balance: "1000000" } } }] } }),
+    (list) => (_url, body) => {
+      const { method, params } = JSON.parse(body)
+      if (method === "account_info") return { result: { account_data: { Balance: "9000000" } } }
+      const start = params[0].marker ?? 0
+      return { result: { transactions: list().slice(start, start + 200), ...(list().length > start + 200 && { marker: start + 200 }) } }
+    }],
+}
+for (const [provider, [address, make, answers]] of Object.entries(walletHistory))
+  for (const mode of ["inline", "queued"])
+    for (const days of [5, 30, 400])
+      for (const failure of ["cut-off", "rate-limited"])
+        test(`a ${provider} wallet whose history is ${failure} for ${days} days while its balance arrives gets what it missed by ${mode} sync`, async () => {
+          let failing = false, offline = false, elapsed = days
+          const list = () => Array.from({ length: 160 }, (_, i) => i * 5 + 1).filter((ago) => ago >= days - elapsed).map(make)
+          const respond = answers(list)
+          answer = (url, body) => {
+            if (offline) throw new TypeError("fetch failed")
+            if (failing && (url.pathname.includes("/txs/") || /getTransactionsByAddress|account_tx/.test(body))) {
+              if (failure === "rate-limited") return { httpStatus: 429 }
+              cut = requests
+            }
+            return respond(url, body)
+          }
+          const next = async () => {
+            assert.equal(await sync(-1, mode === "queued" ? crypto.randomUUID() : undefined), !offline)
+            return requests
+          }
+          connect(provider, { address })
+          await next()
+          const healthy = await next()
+          elapsed = 0
+          connect(provider, { address })
+          await next()
+          // The history last answered `days` ago. The balance has arrived every day since.
+          age(days)
+          elapsed = days
+          failing = true
+          await next()
+          offline = true
+          await next()
+          failing = offline = false
+          await next()
+          const [{ missed }] = rows(`SELECT count(*) missed FROM "transaction" WHERE date > '${date(days)}'`)
+          assert.equal(missed, Math.ceil((days - 1) / 5))
+          assert.equal(await next(), healthy)
+        })

@@ -5,7 +5,7 @@ import test from "node:test"
 const mocks = {
   "@vitehub-finance/crypto": "export class CryptoError extends Error {}; export const connect = wallet => wallet",
   "@vitehub-finance/brokers": "export const ibkr = broker => broker",
-  "./types": "export const USER_AGENT = 'test', mapped = run => run()",
+  "./types": "export const USER_AGENT = 'test', mapped = run => run(), asProviderError = error => error",
 }
 const hooks = registerHooks({
   resolve(specifier, context, next) {

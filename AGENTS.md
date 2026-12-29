@@ -183,7 +183,8 @@ server/utils/prices.ts): coins at CoinGecko's price, and a holding with the prov
 that price, converted with fx.ts. A wallet's `coinTransactions` become transactions valued at the coin's price on their
 day (`valueCoinTransactions`, from CoinGecko's keyless year of daily prices). They never set the balance. A wallet reads
 its whole history (`since: null`, up to the crypto package's page caps) until it has transactions and a balance history
-that reaches back to them (`walletHistoryMissing` in sync.ts), then the last ten days. Its `coinHistory` (every change
+that reaches back to them (`walletHistoryMissing` in sync.ts), then the ten days before the last sync that read it
+(`lastCompleteRun`; a failed history read is recorded as the run's error). Its `coinHistory` (every change
 to the holding, fees and dust included) gives it a balance history: `backfillHoldingSnapshots` (server/utils/snapshots.ts)
 walks back from today's quantity day by day (`quantityTimeline`, server/utils/holdings-history.ts) and values each day at
 that day's closing price (`closingPrices`), writing only days without a snapshot, for up to a year. Exchanges and IBKR
