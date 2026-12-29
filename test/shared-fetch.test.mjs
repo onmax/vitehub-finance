@@ -30,7 +30,7 @@ const aliases = registerHooks({
     return next(specifier, context)
   },
 })
-const { useMe, refreshAfterChange, cachedUnlessRefreshed } = await import("../app/composables/useMe.ts")
+const { useMe, useShared, refreshAfterChange, cachedUnlessRefreshed } = await import("../app/composables/useMe.ts")
 Object.assign(globalThis, { useMe, refreshAfterChange, cachedUnlessRefreshed })
 const { useCategories } = await import("../app/composables/useCategories.ts")
 const { useFxRates } = await import("../app/composables/useDisplayCurrency.ts")
@@ -65,6 +65,15 @@ test("components that mount while the first request is in flight share it", (t) 
   mountCategories(t)
   useFxRates({ value: "EUR" })
   for (const url of ["/api/me", "/api/categories", "/api/fx"]) assert.equal(lastRequest(url).options.dedupe, "defer", url)
+})
+
+test("rows read the signed-in person without setting up a request each", (t) => {
+  const me = shallowRef({ members: [{}, {}] })
+  t.after(() => delete globalThis.useNuxtData)
+  globalThis.useNuxtData = (key) => ({ data: key === "me" ? me : shallowRef() })
+  const before = requests.length
+  assert.equal(useShared().value, true)
+  assert.equal(requests.length, before)
 })
 
 test("a refresh after a change starts a new request instead of joining one that began before the change", async (t) => {

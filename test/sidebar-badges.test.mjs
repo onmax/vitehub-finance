@@ -39,8 +39,7 @@ test("sidebar badges follow existing status and alert data without starting requ
       return { data }
     },
     useScope: () => scope,
-    useAccounts: () => ({ data: vue.ref([]) }),
-    useDrawnRows: () => vue.ref(25),
+    useAccounts: () => ({}),
     useDemoPerson: () => false,
     provideAccountMarks() {},
     defineShortcuts() {},
@@ -111,7 +110,6 @@ test("account links survive unrelated navigation and follow the current account 
     useRoute: () => route,
     useNuxtData: () => ({ data: vue.ref(null) }),
     useAccounts: () => ({ data }),
-    useDrawnRows: () => vue.ref(25),
     useDemoPerson: () => false,
     provideAccountMarks() {},
     defineShortcuts() {},

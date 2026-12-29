@@ -14,6 +14,8 @@ const notify = useNotify()
 const toast = useToast()
 const scope = useScope()
 const shared = useShared()
+// Every amount below shares this page's currency and rates.
+useMoney()
 const { find } = useCategories()
 const { data: accounts } = useAccounts()
 

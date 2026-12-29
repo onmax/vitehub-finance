@@ -11,6 +11,8 @@ const router = useRouter()
 const showArchived = ref(false)
 const { data: accounts, status, error, refresh } = useAccounts({ archived: showArchived })
 const overlay = useOverlay()
+// Every amount below shares this page's currency and rates.
+useMoney()
 
 function importCsv() {
   overlay.create(CsvImportModal, { destroyOnClose: true }).open()
