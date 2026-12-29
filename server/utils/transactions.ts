@@ -44,6 +44,7 @@ interface TransactionFilters {
 const DEFAULT_LIMIT = 50
 const MAX_LIMIT = 200
 const SMALL_HISTORY = 2048
+const MAX_REVIEW_SCAN = 16_384
 const SMALL_CATEGORY_PAGE = 256
 const MAX_SPLIT_SCAN = 4096
 
@@ -276,6 +277,36 @@ async function reviewQueue(who: Member, scope: Scope, limit: number, hideExclude
   return pageWithTotals(page, sums, limit, sparse, days, sums, plan)
 }
 
+/**
+ * A later page of Needs review without other filters or totals. Reading the household by date stops early when open
+ * rows are close together, but a short queue would walk a partner's whole private history. So look at the next rows:
+ * when they don't fill the page and the visible accounts have less history left than that walk would likely read,
+ * read those accounts instead.
+ */
+function laterReviewPage(who: Member, scope: Scope, limit: number, date: string, after: SQL | undefined, hideExcluded: boolean) {
+  const account = eq(financialAccount.id, transaction.accountId)
+  const visible = visibleTransactionsByAccount(who, scope)
+  const review = eq(transactionReview.transactionId, transaction.id)
+  // The unary plus keeps SQLite from indexing all the next rows before it reads the first one.
+  const open = and(visible, isNull(transactionReview.reviewedAt), hideExcluded ? sql`+${transaction.excluded} = 0` : undefined)
+  const newestFirst = sql`order by ${transaction.date} desc, ${transaction.id} desc limit ${limit + 1}`
+  const next = sql`(select id, account_id, household_id, hidden, excluded from ${transaction}
+    where ${and(eq(transaction.householdId, who.householdId), after)} order by ${transaction.date} desc limit ${SMALL_HISTORY}) as "transaction"`
+  // The cross joins keep SQLite reading in the written order. Without private accounts there is nothing to skip.
+  const near = db.$with("near", { found: sql<number>`found`.as("found") }).as(sql`select case when ${notExists(historyShape(who, scope).outsideScope)} then ${limit + 1}
+    else (select count(*) from (select 1 from ${next} cross join ${financialAccount} on ${account} left join ${transactionReview} on ${review}
+      where ${open} limit ${limit + 1})) end as found`)
+  // Hidden rows count too: the account index alone answers this.
+  const plan = db.$with("plan", { household: sql<string | null>`household`.as("household") }).as(sql`select case when found > ${limit}
+    or exists (select 1 from ${financialAccount} cross join ${transaction} on ${account} where ${and(visibleAccounts(who, scope), lte(transaction.date, date))}
+      limit 1 offset (select cast(min(${MAX_REVIEW_SCAN}, ${SMALL_HISTORY * (limit + 1)} / max(found, 1)) as integer) from near)) then ${who.householdId} end as household from near`)
+  const ids = sql`(select id from (select ${transaction.id} from ${transaction} cross join ${financialAccount} on ${account} left join ${transactionReview} on ${review}
+      where ${and(sql`${transaction.householdId} = (select household from plan)`, open, after)} ${newestFirst})
+    union all select id from (select ${transaction.id} from plan cross join ${financialAccount} cross join ${transaction} on ${account} left join ${transactionReview} on ${review}
+      where ${and(sql`plan.household is null`, open, after)} ${newestFirst}))`
+  return selectVisible(selection(who, scope, ids), undefined, near, plan)
+}
+
 function totalsCte(query: SQL) {
   return db.$with("sums", { json: sql<string>`json`.as("json") }).as(query)
 }
@@ -343,6 +374,8 @@ export async function searchTransactions(
         .orderBy(desc(transaction.date), desc(transaction.id)).limit(limit + 1)
       return selectVisible(selection(who, scope, sql`(${ids} union all select id from ${newest})`), where, ...ctes)
     }
+    if (needsReview && cursor && options.totals === false && !conditions.length)
+      return laterReviewPage(who, scope, limit, cursor.date, after, !!filters.hideExcluded)
     if (filters.account || !(textSearch || (needsReview && options.totals !== false))) return selectVisible(source, where)
     const { large, outsideScope, many } = historyShape(who, scope, textSearch ? dates : undefined)
     // Check accounts first so SQLite can skip the size probe, which may walk
