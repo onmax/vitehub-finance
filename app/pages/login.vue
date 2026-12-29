@@ -42,7 +42,7 @@ async function signIn() {
     // With Email, a password account opens once its address is confirmed; Better Auth just sent a new link.
     if (failure?.code === "EMAIL_NOT_VERIFIED") throw new Error(translate('confirmYourEmailFirst'))
     if (failure) throw Object.assign(new Error(failure.status === 401 ? translate('thatEmailAndPasswordDonTMatch') : failure.message), { code: failure.code })
-    // With two-factor on, the plugin sends us to ?step=2fa (plugins/auth.ts); keep where we were headed.
+    // With two-factor on, the client sends us to ?step=2fa (auth.client.ts); keep where we were headed.
     if (data && "twoFactorRedirect" in data && data.twoFactorRedirect) {
       await navigateTo({ path: "/login", query: { step: "2fa", redirect: route.query.redirect } })
       return
