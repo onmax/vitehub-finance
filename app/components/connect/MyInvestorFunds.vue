@@ -15,10 +15,18 @@ interface Row extends FundMatch {
 const state = reactive({ funds: [] as Row[] })
 // Connecting again replaces the list, so it starts from the one already connected.
 const formatUnits = (value: number) => new Intl.NumberFormat(currentFormatLocale(), { maximumSignificantDigits: 10, useGrouping: false }).format(value)
-onMounted(async () => {
-  const mine = await $fetch<Array<FundMatch & { units: number }>>("/api/connect/myinvestor").catch(() => [])
-  if (!state.funds.length) state.funds.push(...mine.map((fund) => ({ ...fund, units: formatUnits(fund.units) })))
-})
+const loadError = shallowRef<unknown>()
+async function loadFunds() {
+  loadError.value = undefined
+  try {
+    const mine = await $fetch<Array<FundMatch & { units: number }>>("/api/connect/myinvestor")
+    state.funds = mine.map((fund) => ({ ...fund, units: formatUnits(fund.units) }))
+    flow.ready.value = true
+  } catch (error) {
+    loadError.value = error
+  }
+}
+onMounted(loadFunds)
 
 const term = ref("")
 const query = computed(() => term.value.trim())
@@ -79,7 +87,9 @@ async function submit() {
 
 <template>
   <!-- Checked as you type and on submit, not on blur: an error appearing as focus leaves a field moves the button under the pointer. -->
-  <UForm :id="flow.formId" :state="state" :validate="validate" :validate-on="['input']" :disabled="flow.pending.value" class="flex flex-col gap-4" @submit="submit">
+  <PageError v-if="loadError" :error="loadError" :title="$t('myinvestorLoadFailed')" @retry="loadFunds" />
+  <USkeleton v-else-if="!flow.ready.value" class="h-24 w-full" />
+  <UForm v-else :id="flow.formId" :state="state" :validate="validate" :validate-on="['input']" :disabled="flow.pending.value" class="flex flex-col gap-4" @submit="submit">
     <p class="flex gap-2 text-sm text-pretty text-toned">
       <UIcon name="i-lucide-landmark" class="mt-0.5 size-4 shrink-0 text-muted" />
       <span>

@@ -10,6 +10,7 @@ export interface ConnectFlow {
   entry: CatalogProvider
   formId: string
   pending: Ref<boolean>
+  ready: Ref<boolean>
   error: Ref<string>
   next: () => void
   connect: (request: () => Promise<ConnectionSummary>, fallback: string) => Promise<void>
