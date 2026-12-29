@@ -28,3 +28,12 @@ export const SECONDARY_PAGES = [
   { get label() { return translate('settings') }, icon: "i-lucide-settings", to: "/settings", key: "s" },
   { get label() { return translate('docs') }, icon: "i-lucide-book-open", to: "/docs", key: "d" },
 ] as const
+
+const OPEN = [/^\/invite\//, /^\/oauth\/?$/, /^\/(privacy|terms)\/?$/, /^\/docs(\/|$)/]
+
+/** Pages for everyone, signed in or not. */
+export const isOpenPage = (path: string) => OPEN.some((pattern) => pattern.test(path))
+/** Pages only for signed-out people. */
+export const isSignInPage = (path: string) => path === "/login" || path === "/signup"
+/** Pages that show someone's own data. */
+export const needsSession = (path: string) => !isOpenPage(path) && !isSignInPage(path)
