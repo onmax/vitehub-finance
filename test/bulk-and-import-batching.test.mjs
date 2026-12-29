@@ -817,6 +817,33 @@ test("a gateway outage frees the household for the next press", async () => {
   assert.equal((await categorizeWithAi("ai-down", { caller }, { limit: 200 })).categorized, 40)
 })
 
+test("a press while AI hangs waits until every cancelled request ended, then asks", async (t) => {
+  aiHousehold("ai-hang")
+  const caller = { userId: "u1", householdId: "ai-hang" }
+  const timeout = AbortSignal.timeout
+  t.mock.method(AbortSignal, "timeout", () => timeout.call(AbortSignal, 100))
+  let open = 0
+  let cancelled = 0
+  globalThis.__BULK_BATCH_MOCK__.ask = async (_state, _questions, { signal }) => {
+    open++
+    await new Promise((resolve) => signal.addEventListener("abort", resolve))
+    // The second request takes a second longer to end than the first.
+    await new Promise((resolve) => setTimeout(resolve, cancelled++ * 1000))
+    open--
+    throw signal.reason
+  }
+  const hung = assert.rejects(categorizeWithAi("ai-hang", { caller }, { limit: 200 }), { name: "TimeoutError" })
+  while (open < 2) await new Promise((resolve) => setTimeout(resolve, 5))
+  const asked = []
+  const overlaps = []
+  slowGateway(asked, async () => { overlaps.push(open) })
+  assert.equal((await categorizeWithAi("ai-hang", { caller }, { limit: 200 })).categorized, 40)
+  await hung
+  assert.equal(cancelled, 2)
+  assert.deepEqual(overlaps, [0, 0])
+  assert.equal(asked.length, 40)
+})
+
 test("a round whose server died makes the next one give up after a minute", async (t) => {
   aiHousehold("ai-dead")
   const caller = { userId: "u1", householdId: "ai-dead" }

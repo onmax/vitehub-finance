@@ -198,11 +198,14 @@ export interface Usage {
 
 export const costUsd = (usage: Pick<Usage, "inputTokens">) => (usage.inputTokens / 1_000_000) * JEV_PRICE_PER_MTOK
 
+/** How long one batch may take, retries included, before its request is cancelled. The gateway sets no limit of its own. */
+const ASK_TIMEOUT = 30_000
+
 /**
  * Asks Jev about every row, a few batches at a time, and returns the decisions it could make, plus the rows there was
  * nothing to ask about (`unsent`: no amount, or fewer than two categories to choose from). A batch whose request fails
- * yields no decisions (its rows stay as they were, to try again later); when none answers, the last error is
- * thrown.
+ * yields no decisions (its rows stay as they were, to try again later), and one that runs out of time also stops the
+ * batches still to ask; when none answers, the last error is thrown.
  */
 export async function classify(rows: AiRow[], categories: AiCategory[], options: { gateway: AiGateway<{ ask: true }>; beforeAsk?: () => Promise<boolean>; names?: string[]; batchSize?: number }) {
   const batches = buildBatches(rows, categories, options)
@@ -210,14 +213,16 @@ export async function classify(rows: AiRow[], categories: AiCategory[], options:
   const decisions: Decision[] = []
   let failure: unknown
   let next = 0
+  let timedOut = false
   const worker = async () => {
-    while (next < batches.length) {
+    while (next < batches.length && !timedOut) {
       const batch = batches[next++]!
       // Losing the sync lease throws and stops the run, unlike a failed gateway request. False keeps the answers so far.
       if (options.beforeAsk && !(await options.beforeAsk())) return
+      const signal = AbortSignal.timeout(ASK_TIMEOUT)
       try {
         // ViteHub retries 429s and 5xx itself, and reports each request's model and tokens.
-        const [error, answers] = await options.gateway.ask(batch.state, batch.questions, { onUsage: (record) => count(usage, record) })
+        const [error, answers] = await options.gateway.ask(batch.state, batch.questions, { onUsage: (record) => count(usage, record), signal })
         if (error) throw error
         usage.calls++
         decisions.push(...readAnswers(batch, answers))
@@ -225,6 +230,7 @@ export async function classify(rows: AiRow[], categories: AiCategory[], options:
         usage.failedCalls++
         usage.error = { status: providerStatus(error), message: error instanceof Error ? error.message : String(error) }
         failure = error
+        timedOut ||= signal.aborted
       }
     }
   }
