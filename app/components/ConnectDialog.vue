@@ -15,6 +15,7 @@ const index = ref(0)
 const current = computed(() => props.entry.steps[index.value])
 const last = computed(() => index.value === props.entry.steps.length - 1)
 const pending = ref(false)
+const ready = ref(props.entry.auth !== "holdings")
 const error = ref("")
 const result = ref<ConnectionSummary | null>(null)
 const accounts = ref<AccountSummary[] | null>(null)
@@ -24,6 +25,7 @@ provideConnectFlow({
   entry: props.entry,
   formId,
   pending,
+  ready,
   error,
   next() {
     error.value = ""
@@ -71,7 +73,8 @@ function finish() {
     <template #title>
       <span class="flex items-center gap-3">
         <InstitutionMark :provider="entry.provider" :name="entry.name" size="sm" />
-        <span>{{ result ? $t('catalogIsConnected', { name: entry.name }) : $t('connect', { value1: entry.name }) }}</span>
+        <span v-if="entry.auth === 'holdings'">{{ result ? $t('catalogFundsSaved') : $t('catalogMyinvestorFunds') }}</span>
+        <span v-else>{{ result ? $t('catalogIsConnected', { name: entry.name }) : $t('connect', { value1: entry.name }) }}</span>
       </span>
     </template>
 
@@ -129,7 +132,7 @@ function finish() {
         <UButton v-if="index > 0" color="neutral" variant="ghost" icon="i-lucide-arrow-left" :label="$t('back')" :disabled="pending" @click="back" />
         <UButton v-else color="neutral" variant="ghost" :label="$t('cancel')" @click="open = false" />
         <DemoLock v-if="last" v-slot="{ locked }">
-          <UButton type="submit" :form="formId" :label="current.action ?? $t('continue')" :loading="pending" :disabled="locked" />
+          <UButton type="submit" :form="formId" :label="current.action ?? $t('continue')" :loading="pending" :disabled="locked || !ready" />
         </DemoLock>
         <UButton v-else type="submit" :form="formId" trailing-icon="i-lucide-arrow-right" :label="current.action ?? $t('continue')" />
       </template>

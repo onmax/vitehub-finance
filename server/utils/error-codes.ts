@@ -47,6 +47,7 @@ const CODES: Record<string, string> = {
   "No such recurring payment.": "errorNoSuchRecurringPayment",
   "You can view this account but not edit it.": "errorYouCanViewThisAccountButNotEditIt",
   "Couldn't read this connection's saved credentials. Reconnect it. If you run this server, check whether FINANCE_ENCRYPTION_KEY changed.": "errorCouldnTReadThisConnectionSSavedCredentialsReconnect",
+  "Ask the server operator to restore the encryption key. If the key is lost, remove the connection and choose to keep the accounts and their history. Archive the old account before adding your holdings again.": "errorMyinvestorHoldingsKey",
   "This connection has no credentials. Reconnect it.": "errorThisConnectionHasNoCredentialsReconnectIt",
   "from must be YYYY-MM-DD.": "errorFromMustBeYyyyMmDd",
   "to must be YYYY-MM-DD.": "errorToMustBeYyyyMmDd",

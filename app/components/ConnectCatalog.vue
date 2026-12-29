@@ -2,9 +2,6 @@
 import type { ConnectionSummary, ProviderInfo } from "#shared/api"
 import type { CatalogProvider, ConnectKind, ConnectPage } from "~/utils/connect-catalog"
 
-// A page's catalog: search first, kind chips under it, then the providers as tiles grouped by kind (each group is a
-// section anchor, `#exchange`, `#wallet`). Searching flattens the groups. Below everything, and leading an empty search,
-// the way in for what isn't listed: a CSV import or a manual account (Executor's "Add custom" door).
 const props = defineProps<{ page: ConnectPage; connections: ConnectionSummary[] }>()
 defineEmits<{ open: [entry: CatalogProvider]; connect: [entry: CatalogProvider]; import: []; manual: [] }>()
 
@@ -13,6 +10,14 @@ const entries = computed(() => catalogFor(props.page))
 const kinds = computed(() => [...new Set(entries.value.map((entry) => entry.kind))])
 const kind = ref<ConnectKind | "all">("all")
 const search = ref("")
+const searchInput = useTemplateRef<HTMLInputElement>("searchInput")
+
+function showAll() {
+  kind.value = "all"
+  search.value = ""
+  searchInput.value?.focus()
+}
+
 const availability = (entry: CatalogProvider) => availabilityOf(entry, providers.value, props.connections)
 
 const matching = computed(() => entries.value.filter((entry) => (kind.value === "all" || entry.kind === kind.value) && matchesSearch(entry, search.value)))
@@ -33,15 +38,24 @@ const chips = computed(() => [
   <section class="flex flex-col gap-4" :aria-label="$t('catalogAddAConnection')">
     <div class="flex flex-col gap-3">
       <h2 class="text-sm font-medium text-highlighted">{{ $t('catalogAddAConnection') }}</h2>
-      <UInput v-model="search" icon="i-lucide-search" size="lg" :placeholder="$t('catalogSearch')" :aria-label="$t('catalogSearch')" class="w-full" />
-      <div v-if="kinds.length > 1" class="flex flex-wrap gap-1.5" role="radiogroup" :aria-label="$t('catalogFilter')">
+      <label v-if="entries.length > 1" class="flex min-h-11 items-center gap-2 rounded-md border border-default px-3 hover:border-accented focus-within:outline-2 focus-within:outline-primary">
+        <UIcon name="i-lucide-search" class="size-4 shrink-0 text-muted" />
+        <input
+          ref="searchInput"
+          v-model="search"
+          type="search"
+          :placeholder="$t('catalogSearch')"
+          :aria-label="$t('catalogSearch')"
+          class="min-h-11 min-w-0 flex-1 bg-transparent text-base outline-none placeholder:text-muted sm:text-sm"
+        >
+      </label>
+      <div v-if="kinds.length > 1" class="flex flex-wrap gap-1.5" role="group" :aria-label="$t('catalogFilter')">
         <button
           v-for="chip in chips"
           :key="chip.value"
           type="button"
-          role="radio"
-          :aria-checked="kind === chip.value"
-          class="h-7 cursor-pointer rounded-full border px-3 text-xs font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-primary"
+          :aria-pressed="kind === chip.value"
+          class="min-h-11 cursor-pointer rounded-full border px-3 text-sm font-medium active:opacity-80 focus-visible:outline-2 focus-visible:outline-primary"
           :class="kind === chip.value ? 'border-transparent bg-inverted text-inverted' : 'border-default text-muted hover:bg-elevated hover:text-highlighted'"
           @click="kind = chip.value"
         >
@@ -50,10 +64,15 @@ const chips = computed(() => [
       </div>
     </div>
 
-    <p v-if="!matching.length" class="text-sm text-muted">{{ $t('catalogNoMatch', { term: search.trim() }) }}</p>
+    <div class="flex flex-wrap items-center gap-x-3 text-sm" :class="{ 'sr-only': matching.length }">
+      <span role="status" class="wrap-anywhere text-muted">{{ matching.length ? "" : $t('catalogNoMatch', { term: search.trim() }) }}</span>
+      <button v-if="!matching.length" type="button" class="min-h-11 cursor-pointer font-medium underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-primary" @click="showAll">
+        {{ $t('catalogShowAll') }}
+      </button>
+    </div>
     <section v-for="group in groups" :id="group.kind ?? undefined" :key="group.kind ?? 'results'" class="flex scroll-mt-4 flex-col gap-2" :aria-label="group.kind ? CONNECT_KINDS[group.kind].label : $t('catalogResults')">
-      <h3 v-if="group.kind && kinds.length > 1" class="font-mono text-[11px] font-medium tracking-wider text-muted uppercase">{{ CONNECT_KINDS[group.kind].label }}</h3>
-      <ul class="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+      <h3 v-if="group.kind && groups.length > 1" class="font-mono text-[11px] font-medium tracking-wider text-muted uppercase">{{ CONNECT_KINDS[group.kind].label }}</h3>
+      <ul class="divide-y divide-default">
         <ConnectProviderTile
           v-for="entry in group.entries"
           :key="entry.id"
@@ -65,14 +84,14 @@ const chips = computed(() => [
       </ul>
     </section>
 
-    <div class="flex flex-col gap-3 rounded-lg border border-dashed border-default p-4 sm:flex-row sm:items-center">
+    <div class="flex flex-col gap-3 border-t border-default pt-4 sm:flex-row sm:items-center">
       <div class="min-w-0 flex-1">
         <p class="text-sm font-medium text-highlighted">{{ $t('catalogNotListed') }}</p>
         <p class="mt-0.5 text-sm text-pretty text-muted">{{ $t('catalogNotListedHelp') }}</p>
       </div>
-      <div class="flex shrink-0 gap-2">
-        <UButton color="neutral" variant="outline" icon="i-lucide-file-up" :label="$t('importACsv')" @click="$emit('import')" />
-        <UButton color="neutral" variant="ghost" icon="i-lucide-plus" :label="$t('manualAccount')" @click="$emit('manual')" />
+      <div class="flex flex-wrap gap-2">
+        <UButton class="min-h-11" color="neutral" variant="outline" icon="i-lucide-file-up" :label="$t('importACsv')" @click="$emit('import')" />
+        <UButton class="min-h-11" color="neutral" variant="ghost" icon="i-lucide-plus" :label="$t('manualAccount')" @click="$emit('manual')" />
       </div>
     </div>
   </section>
