@@ -10,7 +10,7 @@ defineEmits<{ connect: []; import: [] }>()
 const status = computed(() => {
   if (props.availability === "soon") return translate('catalogSoonStatus', { name: props.entry.name })
   if (props.availability === "setup") return translate('catalogSetupStatus')
-  if (props.availability === "connected") return translate('catalogConnectedStatus')
+  if (props.availability === "connected" && props.entry.auth !== "holdings") return translate('catalogConnectedStatus')
   return null
 })
 </script>

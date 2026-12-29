@@ -13,7 +13,7 @@ const state = computed(() => props.availability === "available" ? null : AVAILAB
       aria-haspopup="dialog"
       :aria-label="$t('catalogDetails', { name: entry.name })"
       :aria-describedby="`description-${entry.id}`"
-      class="group -mx-2 flex min-w-0 cursor-pointer items-center gap-3 rounded-md px-2 py-2 text-left hover:bg-elevated/50 focus-visible:outline-2 focus-visible:outline-primary active:bg-elevated sm:flex-1"
+      class="group -mx-2 flex min-w-0 cursor-pointer items-center gap-3 rounded-md px-2 py-2 text-left hover:bg-elevated/50 focus-visible:outline-2 focus-visible:outline-primary active:bg-elevated active:scale-100 sm:flex-1"
       @click="$emit('open')"
     >
       <InstitutionMark :provider="entry.provider" :name="entry.name" :plain="entry.soon" />

@@ -60,7 +60,7 @@ const CODES: Record<string, string> = {
   "Use a two-letter country code.": "errorUseATwoLetterCountryCode",
   "country must be a two-letter code, like ES.": "errorCountryMustBeATwoLetterCodeLikeEs",
   "Paste the Flex token.": "errorPasteTheFlexToken",
-  "Morningstar has no recent price for one of your MyInvestor funds. Remove it and connect MyInvestor again.": "errorMorningstarHasNoRecentPriceForAFund",
+  "Morningstar has no recent price for one of your MyInvestor funds. Try again later or check your fund list and save your holdings again.": "errorMorningstarHasNoRecentPriceForAFund",
   "Add at least one fund.": "errorAddAtLeastOneFund",
   "Search with 3 to 100 characters.": "errorSearchWith3To100Characters",
   "A fund is in the list twice.": "errorAFundIsInTheListTwice",
