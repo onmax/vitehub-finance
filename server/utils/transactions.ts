@@ -46,7 +46,6 @@ const MAX_LIMIT = 200
 const SMALL_HISTORY = 2048
 const SMALL_CATEGORY_PAGE = 256
 const MAX_SPLIT_SCAN = 4096
-const SHARED_MATCHES = 4096
 
 const columns = {
   row: transaction,
@@ -216,8 +215,8 @@ function historyShape(who: Pick<Member, "userId" | "householdId">, scope: Scope,
 /**
  * The first page of Needs review without other filters, and its totals, in one statement. With many visible accounts
  * next to private ones, a short queue would read a partner's whole history to fill the page. The totals read every
- * visible transaction anyway, so both come from the same matches, unless the newest rows fill the page or there are
- * too many matches to keep.
+ * visible transaction anyway, so unless the newest rows fill the page, they are summed per day, which also says which
+ * days fill it.
  */
 async function reviewQueue(who: Member, scope: Scope, limit: number, hideExcluded: boolean) {
   const { large, outsideScope, many } = historyShape(who, scope)
@@ -234,19 +233,17 @@ async function reviewQueue(who: Member, scope: Scope, limit: number, hideExclude
     where ${and(visible, open, shown)} limit 1 offset ${limit}`
   const sparse = db.$with("sparse", { ok: sql<number>`ok`.as("ok") }).as(sql`select 1 as ok
     where ${and(exists(many), exists(outsideScope))} and not exists (${fillsPage})`)
-  const matches = db.$with("matches").as(
-    db.select({ id: transaction.id, date: transaction.date, currency: transaction.currency, amountMinor: transaction.amountMinor, excluded: transaction.excluded })
-      .from(transaction).innerJoin(financialAccount, account).leftJoin(transactionReview, review)
-      .where(and(sql`exists (select 1 from sparse)`, visible, open)).limit(SHARED_MATCHES + 1),
+  const shared = sql`exists (select 1 from sparse)`
+  const days = db.$with("days").as(
+    db.select({ date: transaction.date, ...matchSums }).from(transaction)
+      .innerJoin(financialAccount, account).leftJoin(transactionReview, review)
+      .where(and(shared, visible, open)).groupBy(transaction.date, transaction.currency),
   )
   // Keep a single account on its date index even with a long history.
   const household = db.select({ id: financialAccount.householdId }).from(financialAccount)
     .where(and(visibleAccounts(who, scope), or(notExists(outsideScope), exists(many)), exists(large))).limit(1).offset(1)
-  const plan = db.$with("plan", { shared: sql<number>`shared`.as("shared"), household: sql<string | null>`household`.as("household") }).as(sql`select shared, case when not shared then ${household} end as household
-    from (select exists (select 1 from sparse) and not exists (select 1 from matches limit 1 offset ${SHARED_MATCHES}) as shared)`)
-  const shared = sql`(select shared from plan)`
+  const plan = db.$with("plan", { household: sql<string | null>`household`.as("household") }).as(sql`select case when not ${shared} then ${household} end as household`)
   const householdId = sql`(select household from plan)`
-  const matched = sql`matches as "transaction"`
 
   const ids = db.select({ id: transaction.id }).from(transaction)
   const candidates = ids.leftJoin(transactionReview, review)
@@ -259,18 +256,23 @@ async function reviewQueue(who: Member, scope: Scope, limit: number, hideExclude
     db.select({ id: transaction.id }).from(transaction).innerJoin(financialAccount, account)
       .where(and(eq(transaction.householdId, householdId), visible, shown, notExists(reviewed))),
   ].map((page) => page.orderBy(...newestFirst).limit(limit + 1))
+  const daily = hideExcluded ? sql`sum(count - excluded_count)` : sql`sum(count)`
+  const newestDays = sql`(select date from (select date, matches, sum(matches) over (order by date desc) - matches as newer
+    from (select date, ${daily} as matches from days group by date)) where matches > 0 and newer <= ${limit}) as newest_days`
+  // The cross joins make SQLite look up each of those days in each account.
+  const byDayPage = sql`(select ${transaction.id} from ${newestDays} cross join ${financialAccount} cross join ${transaction} left join ${transactionReview} on ${review}
+    where ${and(account, sql`${transaction.date} = newest_days.date`, visible, open, shown)} order by ${transaction.date} desc, ${transaction.id} desc limit ${limit + 1})`
   const page = db.$with("page", { id: sql<string>`id`.as("id") }).as(sql`
-    select id from (select id from ${matched} where ${and(shared, shown)} order by date desc, id desc limit ${limit + 1})
+    select id from ${byDayPage}
     union all select id from ${byAccountPage} union all select id from ${byDatePage}`)
 
   const packed = (sums: SQLWrapper) => sql`(select json_group_array(json_array(currency, in_minor, out_minor, count, excluded_count)) from ${sums})`
   const sums = db.$with("sums", { json: sql<string>`json`.as("json") }).as(sql`select case when ${shared}
-    then ${packed(sql`(select currency, ${matchSums.inMinor.sql} as in_minor, ${matchSums.outMinor.sql} as out_minor,
-      ${matchSums.count.sql} as count, ${matchSums.excluded.sql} as excluded_count from ${matched} group by currency)`)}
+    then ${packed(sql`(select currency, sum(in_minor) as in_minor, sum(out_minor) as out_minor, sum(count) as count, sum(excluded_count) as excluded_count from days group by currency)`)}
     else ${packed(sumMatchRows({ account, visible }, open, true))} end as json`)
 
   // Totals come first so an empty page still has them.
-  const rows = await db.with(sparse, matches, plan, page, sums)
+  const rows = await db.with(sparse, days, plan, page, sums)
     .select({ ...columns, sums: sums.json })
     .from(sums)
     .leftJoin(page, sql`true`)

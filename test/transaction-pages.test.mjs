@@ -515,7 +515,7 @@ test("the first Needs review page shares its matches with the totals without rea
 
     queries.length = 0
     await check("short queue")
-    const { sql, bound } = queries.find(({ sql }) => sql.includes("matches"))
+    const { sql, bound } = queries.find(({ sql }) => sql.includes("newest_days"))
     assert.ok(bound.length <= 100)
     let reads = 0
     sqlite.function("track", (visibility) => {
@@ -525,8 +525,19 @@ test("the first Needs review page shares its matches with the totals without rea
     sqlite.prepare(sql.replaceAll('"financial_account"."visibility" =', 'track("financial_account"."visibility") =')).all(...bound)
     assert.ok(reads < 3000, `${reads} access checks for 9000 private rows`)
 
-    fill("backlog", "'wide-'||(n % 9)", 4200, "'2023-01-01'")
-    await check("too many matches to share")
+    fill("backlog", "'wide-'||(n % 9)", 6000, "date('2023-01-01', '-'||(n % 500)||' days')")
+    fill("dollars", "'wide-'||(n % 9)", 300, "date('2023-01-01', '-'||(n % 500)||' days')", { excluded: 1, currency: "USD" })
+    queries.length = 0
+    await check("long backlog")
+    const backlog = queries.find(({ sql }) => sql.includes("newest_days"))
+    let rowChecks = 0
+    sqlite.function("track_row", (hidden) => {
+      rowChecks++
+      return hidden
+    })
+    sqlite.prepare(backlog.sql.replaceAll('"transaction"."hidden" =', 'track_row("transaction"."hidden") =')).all(...backlog.bound)
+    const { visible } = sqlite.prepare(`SELECT count(*) visible FROM "transaction" WHERE account_id LIKE 'wide-%'`).get()
+    assert.ok(rowChecks < visible * 1.5, `${rowChecks} row checks for ${visible} visible rows`)
     fill("new", "'wide-'||(n % 9)", 20, "'2026-02-01'")
     await check("newest rows fill the page")
     assert.deepEqual((await walk(u1, { review: "needs-review", limit: 200 })).ids, expected(u1).ids)
