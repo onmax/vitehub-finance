@@ -352,6 +352,41 @@ test("a slow inline sync can finish without a successor and leaves queued reques
   assert.deepEqual(runs()[0], waiting)
 })
 
+for (const [first, next] of [["manual", "schedule"], ["schedule", "manual"]]) {
+  for (const stage of ["balance", "failure", "reconnect"]) {
+    test(`an expired queued ${first} ${stage} cannot overwrite a separate ${next} request`, async (t) => {
+      const account = { externalId: "a", name: "Cash", kind: "checking", currency: "EUR", balanceMinor: 100 }
+      world.bank = async () => ({ accounts: [account] })
+      await dispatchSync("c1", "link")
+      await deliver()
+      await dispatchSync("c1", first)
+      const [old] = world.messages
+      if (stage === "failure") world.bank = async () => { throw new Error("Old failure") }
+      let successor
+      world.beforeBatch = async (sql) => {
+        if (!sql.startsWith(stage === "failure" ? 'delete from "sync_run"' : 'update "financial_account"')) return
+        world.beforeBatch = undefined
+        // Advance the database clock for both the lease store and statements already in flight.
+        const prepare = sqlite.prepare.bind(sqlite)
+        t.mock.method(sqlite, "prepare", sql => prepare(sql.replaceAll("julianday('now')", "julianday('now', '+901 seconds')")))
+        if (stage === "reconnect") sqlite.exec("UPDATE connection SET credentials = 'replacement'")
+        world.bank = async () => ({ accounts: [{ ...account, balanceMinor: 200 }] })
+        await dispatchSync("c1", next)
+        successor = await deliveryAction(world.messages.at(-1), 1)
+      }
+      const late = await deliveryAction(old, 1)
+      const row = sqlite.prepare(`SELECT a.balance_minor AS balance, s.balance_minor AS snapshot, c.status
+        FROM financial_account a JOIN balance_snapshot s ON s.account_id = a.id
+        JOIN connection c ON c.id = a.connection_id WHERE c.id = 'c1' ORDER BY s.date DESC`).get()
+      assert.deepEqual({ ...row, successor, late }, {
+        balance: 200, snapshot: 200, status: "active", successor: ["ack"], late: stage === "reconnect" ? ["ack"] : [900],
+      })
+      if (stage !== "reconnect") assert.deepEqual(await deliveryAction(old, 2), ["ack"])
+      assert.ok(runs().every(run => run.status === "succeeded"))
+    })
+  }
+}
+
 test("a slow Queue consumer still owns its sync just before the 15 minute limit", async () => {
   const started = Promise.withResolvers()
   const bank = Promise.withResolvers()
