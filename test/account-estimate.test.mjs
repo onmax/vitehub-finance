@@ -13,36 +13,29 @@ const js = stripTypeScriptTypes(script.content)
   .replace(/import .* from "#components"/, "const CsvImportModal = {}")
 const { default: Account } = await import(`data:text/javascript,${encodeURIComponent(js)}`)
 
-test("only the current account can finish estimating its history", async t => {
-  const account = vue.shallowRef({ id: "a", balanceMinor: 100, history: [] })
-  const requests = []
+test("the estimated history follows the open account, its balance and its transactions without a second request", t => {
+  const changes = [{ date: "2026-03-02", amountMinor: 10 }, { date: "2026-02-28", amountMinor: -40 }]
+  const account = vue.shallowRef({ id: "a", balanceMinor: 100, history: [{ date: "2026-03-02", balanceMinor: 100 }], dailyChanges: changes })
+  const refreshed = []
   Object.assign(globalThis, vue, {
     useRoute: () => ({ params: { id: "a" } }),
     useScopedFetch: () => ({ data: account }),
     useHead() {}, useShared() {}, useNotify() {}, useMoney: () => ({}), useOverlay() {},
     today: () => "2026-03-02",
     addDays,
-    $fetch: (_, { signal }) => {
-      const request = Promise.withResolvers()
-      requests.push({ ...request, signal })
-      return request.promise
-    },
+    $fetch: (url) => refreshed.push(url),
   })
   const scope = vue.effectScope()
   t.after(() => scope.stop())
   const page = scope.run(() => Account.setup({}, { expose() {} }))
+  const balances = () => page.history.value.map(day => [day.date, day.balanceMinor])
+  assert.deepEqual(balances(), [["2026-02-28", 90], ["2026-03-01", 90], ["2026-03-02", 100]])
   account.value = { ...account.value, id: "b", balanceMinor: 500 }
-  await vue.nextTick()
-  const items = ["2026-03-02", "2026-03-01"].map(date => ({ date, amountMinor: 10, status: "booked" }))
-  requests[1].resolve({ items })
-  await new Promise(setImmediate)
-  assert.equal(page.history.value[0].balanceMinor, 490)
-  requests[0].resolve({ items })
-  await new Promise(setImmediate)
-  assert.equal(page.history.value[0].balanceMinor, 490)
-  assert.ok(requests[0].signal.aborted)
-  account.value = { ...account.value, id: "c" }
-  await vue.nextTick()
-  scope.stop()
-  assert.ok(requests[2].signal.aborted)
+  assert.deepEqual(balances(), [["2026-02-28", 490], ["2026-03-01", 490], ["2026-03-02", 500]])
+  // A CSV import refreshes the same account.
+  account.value = { ...account.value, dailyChanges: [{ date: "2026-03-01", amountMinor: 200 }] }
+  assert.deepEqual(balances(), [["2026-03-01", 500], ["2026-03-02", 500]])
+  account.value = { ...account.value, dailyChanges: [] }
+  assert.deepEqual(balances(), [["2026-03-02", 100]])
+  assert.deepEqual(refreshed, [])
 })

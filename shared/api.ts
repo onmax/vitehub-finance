@@ -155,6 +155,11 @@ export interface AccountDetail extends AccountSummary {
   holdings: Holding[]
   /** Daily balances, oldest first, in the account's currency. */
   history: Array<{ date: string; balanceMinor: number }>
+  /**
+   * Only while `history` is too short to draw: what the latest transactions the caller sees add up to per day, newest
+   * first, to estimate past balances from. Empty with fewer than two of them.
+   */
+  dailyChanges?: Array<{ date: string; amountMinor: number }>
   /** A wallet's staking (Nimiq), when its provider reads it. */
   staking: StakingView | null
 }

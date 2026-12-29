@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { CsvImportModal } from "#components"
-import type { AccountDetail, AccountSummary, TransactionPage } from "#shared/api"
+import type { AccountDetail, AccountSummary } from "#shared/api"
 
 // One account: its balance and how it moved, what it holds (crypto, investments), its latest transactions, and its
 // settings. Import CSV adds transactions to it; Sync now asks its connection for fresh data.
@@ -28,35 +28,19 @@ const range = ref(90)
 
 // ViteHub Finance snapshots balances daily from the day an account arrives. A manual account with an imported CSV has its past in
 // its transactions instead: walk back from today's balance through them (the latest 200), and say it's an estimate.
-const estimated = ref<Array<{ date: string; balanceMinor: number }> | null>(null)
-watch(
-  () => account.value && account.value.history.length < 2 && account.value.id,
-  async (accountId, _old, onCleanup) => {
-    estimated.value = null
-    if (!accountId || !account.value || account.value.paymentBalance) return
-    const controller = new AbortController()
-    onCleanup(() => controller.abort())
-    const balance = account.value.balanceMinor
-    const page = await $fetch<TransactionPage>("/api/transactions", {
-      signal: controller.signal,
-      query: { account: accountId, limit: 200, from: addDays(today(), -180), totals: 0 },
-    }).catch(() => null)
-    if (controller.signal.aborted || !page?.items) return
-    const items = page.items.filter((item) => !item.excluded && item.status === "booked")
-    if (items.length < 2) return
-    const byDay = new Map<string, number>()
-    for (const item of items) byDay.set(item.date, (byDay.get(item.date) ?? 0) + item.amountMinor)
-    const first = items.reduce((min, item) => (item.date < min ? item.date : min), today())
-    const days: Array<{ date: string; balanceMinor: number }> = []
-    let running = balance
-    for (let day = today(); day >= first; day = addDays(day, -1)) {
-      days.push({ date: day, balanceMinor: running })
-      running -= byDay.get(day) ?? 0
-    }
-    estimated.value = days.reverse()
-  },
-  { immediate: true },
-)
+const estimated = computed(() => {
+  const changes = account.value?.dailyChanges
+  if (!account.value || !changes?.length) return null
+  const byDay = new Map(changes.map((change) => [change.date, change.amountMinor]))
+  const first = changes.at(-1)!.date
+  const days: Array<{ date: string; balanceMinor: number }> = []
+  let running = account.value.balanceMinor
+  for (let day = today(); day >= first; day = addDays(day, -1)) {
+    days.push({ date: day, balanceMinor: running })
+    running -= byDay.get(day) ?? 0
+  }
+  return days.reverse()
+})
 const history = computed(() => estimated.value ?? account.value?.history ?? [])
 const points = computed(() => {
   const from = addDays(today(), -range.value)

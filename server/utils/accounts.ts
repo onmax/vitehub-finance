@@ -2,8 +2,8 @@ import { and, asc, desc, eq, gte, inArray, lt, sql, type SQL } from "drizzle-orm
 import { db } from "vite-hub/database"
 import type { AccountDetail, AccountSummary } from "#shared/api"
 import { canEdit, canManage } from "#shared/access"
-import { ACCOUNT_KINDS, balanceSnapshot, connection, financialAccount, holding, householdSettings, user as users } from "../databases/default"
-import { visibleAccounts, type Scope } from "./access"
+import { ACCOUNT_KINDS, balanceSnapshot, connection, financialAccount, holding, householdSettings, transaction, user as users } from "../databases/default"
+import { visibleAccounts, visibleTransactionsByAccount, type Scope } from "./access"
 import { addDays, eachDay, todayIso } from "./dates"
 import { bankLogos } from "./bank-logos"
 import { converterTo } from "./fx"
@@ -186,4 +186,24 @@ export async function accountDetail(who: Pick<Member, "userId" | "householdId">,
   // An account without snapshots still shows today's balance.
   if (!history.length) history.push({ date: today, balanceMinor: summary.balanceMinor })
   return { ...summary, holdings, history, staking }
+}
+
+/**
+ * What an account's booked transactions add up to per day, newest first, from the latest 200 of the last 180 days that
+ * the caller may see.
+ */
+export async function dailyChanges(who: Pick<Member, "userId" | "householdId">, accountId: string) {
+  const rows = await db
+    .select({ date: transaction.date, amountMinor: transaction.amountMinor, status: transaction.status, excluded: transaction.excluded })
+    .from(transaction)
+    .innerJoin(financialAccount, eq(financialAccount.id, transaction.accountId))
+    .where(and(visibleTransactionsByAccount(who, "household"), eq(transaction.accountId, accountId), gte(transaction.date, addDays(todayIso(), -180))))
+    .orderBy(desc(transaction.date), desc(transaction.id))
+    .limit(200)
+  const counted = rows.filter((row) => row.status === "booked" && !row.excluded)
+  // One transaction says too little about the past.
+  if (counted.length < 2) return []
+  const byDay = new Map<string, number>()
+  for (const { date, amountMinor } of counted) byDay.set(date, (byDay.get(date) ?? 0) + amountMinor)
+  return Array.from(byDay, ([date, amountMinor]) => ({ date, amountMinor }))
 }
