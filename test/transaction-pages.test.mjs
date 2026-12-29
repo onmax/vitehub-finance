@@ -230,6 +230,32 @@ test("text search keeps household order across fully visible accounts and scopes
   }
 })
 
+test("the first text page checks history size once and only for mixed households with multiple visible accounts", async () => {
+  sqlite.exec("SAVEPOINT size")
+  try {
+    queries.length = 0
+    await searchTransactions(u1, { q: "shop" })
+    const { sql, bound } = queries.find(({ sql }) => sql.includes("union all"))
+    let probes = 0
+    sqlite.function("text_offset", (offset) => {
+      if (offset === 2048) probes++
+      return offset
+    })
+    const tracked = sqlite.prepare(sql.replaceAll("offset ?", "offset text_offset(?)"))
+    tracked.all(...bound)
+    assert.equal(probes, 0)
+    insAccount.run("other", "u1", "Other", "household", now)
+    tracked.all(...bound)
+    assert.equal(probes, 1)
+    sqlite.exec("UPDATE financial_account SET visibility = 'household' WHERE id = 'private-u2'")
+    probes = 0
+    tracked.all(...bound)
+    assert.equal(probes, 0)
+  } finally {
+    sqlite.exec("ROLLBACK TO size; RELEASE size")
+  }
+})
+
 test("large text searches skip the size check on later pages and recheck access", async () => {
   sqlite.exec("SAVEPOINT paging")
   try {

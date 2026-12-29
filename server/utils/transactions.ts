@@ -250,13 +250,16 @@ export async function searchTransactions(
       ? and(or(notExists(outsideScope), exists(many)), exists(large))
       : !cursor?.manyMatches ? or(notExists(outsideScope), exists(large)) : undefined
     // Keep a single account on its date index even with a long history.
-    const household = db.select({ id: financialAccount.householdId }).from(financialAccount)
-      .where(and(visibleAccounts(who, scope), useHousehold)).limit(1).offset(1)
+    const second = db.select({ id: financialAccount.householdId }).from(financialAccount)
+      .where(visibleAccounts(who, scope)).limit(1).offset(1).as("second")
+    // The outer limit keeps SQLite from inlining this check into both branches. Only a second account needs it.
+    const plan = db.$with("household").as(db.select().from(second).where(useHousehold).limit(1))
+    const household = db.select().from(plan)
     const ids = db.select({ id: transaction.id }).from(transaction)
     const candidates = (needsReview ? ids.leftJoin(transactionReview, eq(transactionReview.transactionId, transaction.id)) : ids)
       .where(and(eq(transaction.accountId, financialAccount.id), totalsSource.visible, accountMatches, shown, after))
       .orderBy(desc(transaction.date), desc(transaction.id)).limit(limit + 1)
-    return selectVisible(selection(who, scope, candidates), notExists(household))
+    return selectVisible(selection(who, scope, candidates), notExists(household), plan)
       .unionAll(selectVisible(totalsSource, and(eq(transaction.householdId, household), where)))
   }
   // Drizzle strips table qualifiers from compound ordering. Both joined tables and transactions have IDs.
