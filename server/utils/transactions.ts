@@ -300,10 +300,14 @@ function laterReviewPage(who: Member, scope: Scope, limit: number, date: string,
   const plan = db.$with("plan", { household: sql<string | null>`household`.as("household") }).as(sql`select case when found > ${limit}
     or exists (select 1 from ${financialAccount} cross join ${transaction} on ${account} where ${and(visibleAccounts(who, scope), lte(transaction.date, date))}
       limit 1 offset (select cast(min(${MAX_REVIEW_SCAN}, ${SMALL_HISTORY * (limit + 1)} / max(found, 1)) as integer) from near)) then ${who.householdId} end as household from near`)
+  // Each account stops after a page of its own, so a long queue behind a run of private rows isn't read to its end.
+  // SQLite has no lateral join; json_each lets the outer sort use those dates without reading the rows again.
+  const newestOfAccount = sql`select json_group_array(date || id) from (select ${transaction.date}, ${transaction.id} from ${transaction}
+    left join ${transactionReview} on ${review} where ${and(account, open, after)} ${newestFirst})`
   const ids = sql`(select id from (select ${transaction.id} from ${transaction} cross join ${financialAccount} on ${account} left join ${transactionReview} on ${review}
       where ${and(sql`${transaction.householdId} = (select household from plan)`, open, after)} ${newestFirst})
-    union all select id from (select ${transaction.id} from plan cross join ${financialAccount} cross join ${transaction} on ${account} left join ${transactionReview} on ${review}
-      where ${and(sql`plan.household is null`, open, after)} ${newestFirst}))`
+    union all select id from (select substr(value, 11) as id from plan cross join ${financialAccount} cross join json_each((${newestOfAccount}))
+      where ${and(sql`plan.household is null`, visibleAccounts(who, scope))} order by value desc limit ${limit + 1}))`
   return selectVisible(selection(who, scope, ids), undefined, near, plan)
 }
 
