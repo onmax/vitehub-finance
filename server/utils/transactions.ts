@@ -46,6 +46,7 @@ const MAX_LIMIT = 200
 const SMALL_HISTORY = 2048
 const SMALL_CATEGORY_PAGE = 256
 const MAX_SPLIT_SCAN = 4096
+const SHARED_MATCHES = 4096
 
 const columns = {
   row: transaction,
@@ -194,6 +195,98 @@ function categoryCandidates(who: Pick<Member, "userId" | "householdId">, scope: 
   return { ids, ctes: [probe, matches, small] }
 }
 
+/** Subqueries that say how to read the visible transactions: by household date order, or account by account. */
+function historyShape(who: Pick<Member, "userId" | "householdId">, scope: Scope, dates?: SQL) {
+  const accounts = db.select({ id: financialAccount.id }).from(financialAccount)
+  return {
+    // A small visible history is cheaper to sort than a household scan through private
+    // rows. Cap the probe so it never counts a large history just to choose an index.
+    large: db.select({ id: transaction.id }).from(transaction)
+      .innerJoin(financialAccount, eq(financialAccount.id, transaction.accountId))
+      .where(and(visibleTransactionsByAccount(who, scope), dates)).limit(1).offset(SMALL_HISTORY),
+    // With every account in scope, text search can stop at the first page in
+    // household order. Check account visibility before probing any transaction rows.
+    outsideScope: accounts.where(and(eq(financialAccount.householdId, who.householdId), not(visibleAccounts(who, scope)))),
+    // When some accounts are out of scope, merging a few review pages avoids
+    // scanning a partner's private history. Bound the number of pages to merge.
+    many: db.select({ id: financialAccount.id }).from(financialAccount).where(visibleAccounts(who, scope)).limit(1).offset(8),
+  }
+}
+
+/**
+ * The first page of Needs review without other filters, and its totals, in one statement. With many visible accounts
+ * next to private ones, a short queue would read a partner's whole history to fill the page. The totals read every
+ * visible transaction anyway, so both come from the same matches, unless the newest rows fill the page or there are
+ * too many matches to keep.
+ */
+async function reviewQueue(who: Member, scope: Scope, limit: number, hideExcluded: boolean) {
+  const { large, outsideScope, many } = historyShape(who, scope)
+  const account = eq(financialAccount.id, transaction.accountId)
+  const visible = visibleTransactionsByAccount(who, scope)
+  const open = isNull(transactionReview.reviewedAt)
+  const shown = hideExcluded ? eq(transaction.excluded, false) : undefined
+  const review = eq(transactionReview.transactionId, transaction.id)
+  const newestFirst = [desc(transaction.date), desc(transaction.id)]
+  const newest = sql`(select id, account_id, household_id, hidden, excluded from ${transaction}
+    where ${transaction.householdId} = ${who.householdId} order by ${transaction.date} desc limit ${SMALL_HISTORY}) as "transaction"`
+  // The cross join keeps SQLite reading the newest rows in order, so a busy queue stops after a page.
+  const fillsPage = sql`select 1 from ${newest} cross join ${financialAccount} on ${account} left join ${transactionReview} on ${review}
+    where ${and(visible, open, shown)} limit 1 offset ${limit}`
+  const sparse = db.$with("sparse", { ok: sql<number>`ok`.as("ok") }).as(sql`select 1 as ok
+    where ${and(exists(many), exists(outsideScope))} and not exists (${fillsPage})`)
+  const matches = db.$with("matches").as(
+    db.select({ id: transaction.id, date: transaction.date, currency: transaction.currency, amountMinor: transaction.amountMinor, excluded: transaction.excluded })
+      .from(transaction).innerJoin(financialAccount, account).leftJoin(transactionReview, review)
+      .where(and(sql`exists (select 1 from sparse)`, visible, open)).limit(SHARED_MATCHES + 1),
+  )
+  // Keep a single account on its date index even with a long history.
+  const household = db.select({ id: financialAccount.householdId }).from(financialAccount)
+    .where(and(visibleAccounts(who, scope), or(notExists(outsideScope), exists(many)), exists(large))).limit(1).offset(1)
+  const plan = db.$with("plan", { shared: sql<number>`shared`.as("shared"), household: sql<string | null>`household`.as("household") }).as(sql`select shared, case when not shared then ${household} end as household
+    from (select exists (select 1 from sparse) and not exists (select 1 from matches limit 1 offset ${SHARED_MATCHES}) as shared)`)
+  const shared = sql`(select shared from plan)`
+  const householdId = sql`(select household from plan)`
+  const matched = sql`matches as "transaction"`
+
+  const ids = db.select({ id: transaction.id }).from(transaction)
+  const candidates = ids.leftJoin(transactionReview, review)
+    .where(and(eq(transaction.accountId, financialAccount.id), visible, open, shown)).orderBy(...newestFirst).limit(limit + 1)
+  const byAccount = selection(who, scope, candidates)
+  const reviewed = db.select({ id: transactionReview.transactionId }).from(transactionReview).where(and(review, isNotNull(transactionReview.reviewedAt)))
+  const [byAccountPage, byDatePage] = [
+    db.select({ id: transaction.id }).from(transaction).innerJoin(financialAccount, byAccount.account)
+      .where(and(sql`not ${shared} and ${householdId} is null`, byAccount.visible)),
+    db.select({ id: transaction.id }).from(transaction).innerJoin(financialAccount, account)
+      .where(and(eq(transaction.householdId, householdId), visible, shown, notExists(reviewed))),
+  ].map((page) => page.orderBy(...newestFirst).limit(limit + 1))
+  const page = db.$with("page", { id: sql<string>`id`.as("id") }).as(sql`
+    select id from (select id from ${matched} where ${and(shared, shown)} order by date desc, id desc limit ${limit + 1})
+    union all select id from ${byAccountPage} union all select id from ${byDatePage}`)
+
+  const packed = (sums: SQLWrapper) => sql`(select json_group_array(json_array(currency, in_minor, out_minor, count, excluded_count)) from ${sums})`
+  const sums = db.$with("sums", { json: sql<string>`json`.as("json") }).as(sql`select case when ${shared}
+    then ${packed(sql`(select currency, ${matchSums.inMinor.sql} as in_minor, ${matchSums.outMinor.sql} as out_minor,
+      ${matchSums.count.sql} as count, ${matchSums.excluded.sql} as excluded_count from ${matched} group by currency)`)}
+    else ${packed(sumMatchRows({ account, visible }, open, true))} end as json`)
+
+  // Totals come first so an empty page still has them.
+  const rows = await db.with(sparse, matches, plan, page, sums)
+    .select({ ...columns, sums: sums.json })
+    .from(sums)
+    .leftJoin(page, sql`true`)
+    .leftJoin(transaction, eq(transaction.id, page.id))
+    .leftJoin(financialAccount, sql`${financialAccount.id} = +${transaction.accountId}`)
+    .leftJoin(users, eq(users.id, financialAccount.ownerId))
+    .leftJoin(transactionReview, review)
+    .orderBy(...newestFirst)
+    .limit(limit + 1)
+  const totals = JSON.parse(rows[0]!.sums) as [string, number, number, number, number][]
+  return {
+    rows: rows.filter((row): row is typeof row & Joined => row.row !== null),
+    matchRows: totals.map(([currency, inMinor, outMinor, count, excluded]) => ({ currency, inMinor, outMinor, count, excluded })),
+  }
+}
+
 /** One page of matching transactions, newest first, plus totals over every match. */
 export async function searchTransactions(
   who: Member,
@@ -237,19 +330,7 @@ export async function searchTransactions(
       return selectVisible(selection(who, scope, sql`(${ids} union all select id from ${newest})`), where, ...ctes)
     }
     if (filters.account || !(textSearch || (needsReview && options.totals !== false))) return selectVisible(source, where)
-    // A small visible history is cheaper to sort than a household scan through private
-    // rows. Cap the probe so it never counts a large history just to choose an index.
-    const large = db.select({ id: transaction.id }).from(transaction)
-      .innerJoin(financialAccount, source.account)
-      .where(and(totalsSource.visible, textSearch ? dates : undefined)).limit(1).offset(SMALL_HISTORY)
-    // With every account in scope, text search can stop at the first page in
-    // household order. Check account visibility before probing any transaction rows.
-    const outsideScope = db.select({ id: financialAccount.id }).from(financialAccount)
-      .where(and(eq(financialAccount.householdId, who.householdId), not(visibleAccounts(who, scope))))
-    // When some accounts are out of scope, merging a few review pages avoids
-    // scanning a partner's private history. Bound the number of pages to merge.
-    const many = db.select({ id: financialAccount.id }).from(financialAccount)
-      .where(visibleAccounts(who, scope)).limit(1).offset(8)
+    const { large, outsideScope, many } = historyShape(who, scope, textSearch ? dates : undefined)
     // Check accounts first so SQLite can skip the size probe, which may walk
     // many hidden rows before finding enough visible transactions.
     const useHousehold = needsReview
@@ -268,8 +349,12 @@ export async function searchTransactions(
     return selectVisible(selection(who, scope, candidates), notExists(household), plan)
       .unionAll(selectVisible(totalsSource, and(eq(transaction.householdId, household), where)))
   }
+  // Other filters would repeat their parameters in every part of the statement, and D1 allows 100.
+  const queue = needsReview && !after && !conditions.length && options.totals !== false
+    ? reviewQueue(who, scope, limit, !!filters.hideExcluded)
+    : undefined
   // Drizzle strips table qualifiers from compound ordering. Both joined tables and transactions have IDs.
-  const rowsPromise = rowsQuery().orderBy(sql`"transaction"."date" desc, "transaction"."id" desc`).limit(limit + 1)
+  const rowsPromise = queue?.then(({ rows }) => rows) ?? rowsQuery().orderBy(sql`"transaction"."date" desc, "transaction"."id" desc`).limit(limit + 1)
   const totalsQuery = () => {
     if (!category) return sumMatchRows(totalsSource, accountMatches, needsReview)
     const { ids, ctes } = categoryCandidates(who, scope, category, SMALL_HISTORY)
@@ -278,7 +363,7 @@ export async function searchTransactions(
   }
   const totalsPromise =
     options.totals !== false
-      ? Promise.all([householdCurrency(who.householdId), totalsQuery()]).then(async ([currency, matchRows]) => {
+      ? Promise.all([householdCurrency(who.householdId), queue?.then(({ matchRows }) => matchRows) ?? totalsQuery()]).then(async ([currency, matchRows]) => {
           const needsRates = matchRows.some((row) => row.currency !== currency && (row.inMinor > 0 || row.outMinor > 0))
           const convert: Converter = needsRates ? await converterTo(currency) : (minor) => minor
           const sums = sumMatchesFromRows(matchRows, convert)
@@ -298,6 +383,14 @@ export async function searchTransactions(
   return { items: page.map((row) => toTransaction(row, who, partner(row), linked.get(row.row.id) ?? null)), nextCursor, totals }
 }
 
+const matchSums = {
+  currency: transaction.currency,
+  inMinor: sql<number>`coalesce(sum(case when ${transaction.excluded} = 0 and ${transaction.amountMinor} > 0 then ${transaction.amountMinor} else 0 end), 0)`.as("in_minor"),
+  outMinor: sql<number>`coalesce(sum(case when ${transaction.excluded} = 0 and ${transaction.amountMinor} < 0 then -${transaction.amountMinor} else 0 end), 0)`.as("out_minor"),
+  count: sql<number>`count(*)`.as("count"),
+  excluded: sql<number>`coalesce(sum(case when ${transaction.excluded} = 1 then 1 else 0 end), 0)`.as("excluded_count"),
+}
+
 /**
  * In and out (positive) over the matches, without excluded rows; `count` counts every match the caller may see, and
  * `excluded` the excluded ones among them.
@@ -305,13 +398,7 @@ export async function searchTransactions(
 function sumMatchRows({ account, visible }: ReturnType<typeof selection>, where: SQL | undefined, needsReview: boolean, ...ctes: WithSubquery[]) {
   const sums = db
     .with(...ctes)
-    .select({
-      currency: transaction.currency,
-      inMinor: sql<number>`coalesce(sum(case when ${transaction.excluded} = 0 and ${transaction.amountMinor} > 0 then ${transaction.amountMinor} else 0 end), 0)`.as("in_minor"),
-      outMinor: sql<number>`coalesce(sum(case when ${transaction.excluded} = 0 and ${transaction.amountMinor} < 0 then -${transaction.amountMinor} else 0 end), 0)`.as("out_minor"),
-      count: sql<number>`count(*)`.as("count"),
-      excluded: sql<number>`coalesce(sum(case when ${transaction.excluded} = 1 then 1 else 0 end), 0)`.as("excluded_count"),
-    })
+    .select(matchSums)
     .from(transaction)
     .innerJoin(financialAccount, account)
   return (needsReview ? sums.leftJoin(transactionReview, eq(transactionReview.transactionId, transaction.id)) : sums)
