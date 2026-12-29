@@ -165,27 +165,33 @@ async function filterConditions(who: Member, filters: TransactionFilters) {
 
 /**
  * Transactions that may match a category in a long history: their own category, or one of their splits mentions it.
- * `small.ok` is whether at most `limit` rows have it, so reading them beats scanning the household; `ids` selects nothing
- * otherwise. Queries using `ids` need `small` in their `with`, and still check the exact category and access.
+ * `small.ok` is whether few enough rows have it that reading them beats scanning the household; `ids` selects nothing
+ * otherwise. Queries using `ids` need `ctes` in their `with`, and still check the exact category and access.
  */
 function categoryCandidates(who: Pick<Member, "userId" | "householdId">, scope: Scope, category: string, limit: number) {
   const household = sql`${transaction} where ${transaction.householdId} = ${who.householdId}`
   const own = category === "none" ? sql`${household} and ${transaction.categoryId} is null` : sql`${transaction} where ${transaction.categoryId} = ${category}`
-  // Reviews saved without their account may be anyone's: read them too. Stop once splits cost more than a scan.
+  // Reviews saved without their account may be anyone's: read them too, unless there are many.
   const accounts = db.select({ id: financialAccount.id }).from(financialAccount).where(visibleAccounts(who, scope))
-  const splits = sql`${transactionReview} where ${transactionReview.splits} is not null
-    and ${transactionReview.accountId} in (select '' union all select id from ${accounts})`
+  const split = sql`${transactionReview} where ${transactionReview.splits} is not null and ${transactionReview.accountId}`
+  const splits = sql`${split} in (select '' union all select id from ${accounts})`
   // D1 bills every row read: check once per query, and stop at the first answer. A big category answers soonest.
-  const small = db.$with("small", { ok: sql<number>`ok`.as("ok") }).as(sql`select case
+  // Read every split when there are few (`most` -1). Otherwise stop once more than `limit` of them have the category.
+  const probe = db.$with("probe", { most: sql<number>`most`.as("most") }).as(sql`select case
     when exists (select 1 from ${own} limit 1 offset ${limit}) then 0
     when not exists (select 1 from ${household} limit 1 offset ${SMALL_HISTORY}) then 0
-    when exists (select 1 from ${splits} limit 1 offset ${MAX_SPLIT_SCAN}) then 0
-    else 1 end as ok`)
-  // SQLite would check `ok` once per row it reads. Joining from it first reads nothing when it's false.
+    when not exists (select 1 from ${splits} limit 1 offset ${MAX_SPLIT_SCAN}) then -1
+    when exists (select 1 from ${split} = '' limit 1 offset ${MAX_SPLIT_SCAN}) then 0
+    else ${limit + 1} end as most`)
+  // SQLite would check `most` once per row it reads. Joining from it first reads nothing when it's 0.
+  const matches = db.$with("matches", { id: sql<string>`id`.as("id") }).as(sql`select ${transactionReview.transactionId} as id
+    from probe cross join ${splits} and probe.most <> 0
+      and instr(${transactionReview.splits}, ${category === "none" ? "null" : category}) > 0 limit (select most from probe)`)
+  const small = db.$with("small", { ok: sql<number>`ok`.as("ok") }).as(sql`select case most
+    when 0 then 0 when -1 then 1 else (select count(*) from matches) < most end as ok from probe`)
   const ids = sql`select ${transaction.id} from small cross join ${own} and small.ok
-    union all select ${transactionReview.transactionId} from small cross join ${splits} and small.ok
-      and instr(${transactionReview.splits}, ${category === "none" ? "null" : category}) > 0`
-  return { ids, small }
+    union all select matches.id from small cross join matches where small.ok`
+  return { ids, ctes: [probe, matches, small] }
 }
 
 /** One page of matching transactions, newest first, plus totals over every match. */
@@ -223,12 +229,12 @@ export async function searchTransactions(
   const category = filters.account || filters.review || filters.q?.trim() || dates ? undefined : filters.category
   const rowsQuery = () => {
     if (category) {
-      const { ids, small } = categoryCandidates(who, scope, category, SMALL_CATEGORY_PAGE)
+      const { ids, ctes } = categoryCandidates(who, scope, category, SMALL_CATEGORY_PAGE)
       const household = sql`(select ${who.householdId} from small where not ok)`
       const newest = db.select({ id: transaction.id }).from(transaction).innerJoin(financialAccount, source.account)
         .where(and(eq(transaction.householdId, household), totalsSource.visible, where))
         .orderBy(desc(transaction.date), desc(transaction.id)).limit(limit + 1)
-      return selectVisible(selection(who, scope, sql`(${ids} union all select id from ${newest})`), where, small)
+      return selectVisible(selection(who, scope, sql`(${ids} union all select id from ${newest})`), where, ...ctes)
     }
     if (filters.account || !(textSearch || (needsReview && options.totals !== false))) return selectVisible(source, where)
     // A small visible history is cheaper to sort than a household scan through private
@@ -266,8 +272,8 @@ export async function searchTransactions(
   const rowsPromise = rowsQuery().orderBy(sql`"transaction"."date" desc, "transaction"."id" desc`).limit(limit + 1)
   const totalsQuery = () => {
     if (!category) return sumMatchRows(totalsSource, accountMatches, needsReview)
-    const { ids, small } = categoryCandidates(who, scope, category, SMALL_HISTORY)
-    return sumMatchRows(selection(who, scope, sql`(${ids})`), accountMatches, false, small)
+    const { ids, ctes } = categoryCandidates(who, scope, category, SMALL_HISTORY)
+    return sumMatchRows(selection(who, scope, sql`(${ids})`), accountMatches, false, ...ctes)
       .unionAll(sumMatchRows(totalsSource, and(sql`not (select ok from small)`, accountMatches), false))
   }
   const totalsPromise =
