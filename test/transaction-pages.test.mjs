@@ -230,6 +230,31 @@ test("text search keeps household order across fully visible accounts and scopes
   }
 })
 
+test("empty text pages read each description once and keep excluded totals", async () => {
+  sqlite.exec("SAVEPOINT empty_text")
+  try {
+    sqlite.exec("UPDATE financial_account SET visibility = 'household'")
+    let reads = 0
+    sqlite.function("track_description", value => { reads++; return value })
+    for (const [q, excluded] of [["missing", 0], ["Shop", 60]]) {
+      if (excluded) sqlite.exec('UPDATE "transaction" SET excluded = 1')
+      queries.length = 0
+      const page = await searchTransactions(u1, { q, hideExcluded: true })
+      assert.deepEqual(page, { items: [], nextCursor: null, totals: { count: 0, excluded, inMinor: 0, outMinor: 0 } })
+      reads = 0
+      for (const { sql, bound } of queries.filter(query => query.sql.includes('lower("transaction"."description")'))) {
+        sqlite.prepare(sql.replaceAll('lower("transaction"."description")', 'lower(track_description("transaction"."description"))')).all(...bound)
+      }
+      assert.equal(reads, 60)
+    }
+    queries.length = 0
+    await searchTransactions(u1, { q: "café", category: "none", from: "2026-03-01", to: "2026-03-04", direction: "out", hideExcluded: true })
+    assert.ok(queries.every(query => query.bound.length <= 100))
+  } finally {
+    sqlite.exec("ROLLBACK TO empty_text; RELEASE empty_text")
+  }
+})
+
 test("the first text page checks history size once and only for mixed households with multiple visible accounts", async () => {
   sqlite.exec("SAVEPOINT size")
   try {

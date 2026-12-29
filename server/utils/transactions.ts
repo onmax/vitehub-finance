@@ -262,25 +262,31 @@ async function reviewQueue(who: Member, scope: Scope, limit: number, hideExclude
   // The cross joins make SQLite look up each of those days in each account.
   const byDayPage = sql`(select ${transaction.id} from ${newestDays} cross join ${financialAccount} cross join ${transaction} left join ${transactionReview} on ${review}
     where ${and(account, sql`${transaction.date} = newest_days.date`, visible, open, shown)} order by ${transaction.date} desc, ${transaction.id} desc limit ${limit + 1})`
-  const page = db.$with("page", { id: sql<string>`id`.as("id") }).as(sql`
+  const page = sql`
     select id from ${byDayPage}
-    union all select id from ${byAccountPage} union all select id from ${byDatePage}`)
+    union all select id from ${byAccountPage} union all select id from ${byDatePage}`
 
   const packed = (sums: SQLWrapper) => sql`(select json_group_array(json_array(currency, in_minor, out_minor, count, excluded_count)) from ${sums})`
-  const sums = db.$with("sums", { json: sql<string>`json`.as("json") }).as(sql`select case when ${shared}
+  const sums = sql`select case when ${shared}
     then ${packed(sql`(select currency, sum(in_minor) as in_minor, sum(out_minor) as out_minor, sum(count) as count, sum(excluded_count) as excluded_count from days group by currency)`)}
-    else ${packed(sumMatchRows({ account, visible }, open, true))} end as json`)
+    else ${packed(sumMatchRows({ account, visible }, open, true))} end as json`
+  return pageWithTotals(page, sums, limit, sparse, days, plan)
+}
+
+async function pageWithTotals(ids: SQL, totalsQuery: SQL, limit: number, ...ctes: WithSubquery[]) {
+  const sums = db.$with("sums", { json: sql<string>`json`.as("json") }).as(totalsQuery)
+  const page = db.$with("page", { id: sql<string>`id`.as("id") }).as(ids)
 
   // Totals come first so an empty page still has them.
-  const rows = await db.with(sparse, days, plan, page, sums)
+  const rows = await db.with(...ctes, sums, page)
     .select({ ...columns, sums: sums.json })
     .from(sums)
     .leftJoin(page, sql`true`)
     .leftJoin(transaction, eq(transaction.id, page.id))
     .leftJoin(financialAccount, sql`${financialAccount.id} = +${transaction.accountId}`)
     .leftJoin(users, eq(users.id, financialAccount.ownerId))
-    .leftJoin(transactionReview, review)
-    .orderBy(...newestFirst)
+    .leftJoin(transactionReview, eq(transactionReview.transactionId, transaction.id))
+    .orderBy(desc(transaction.date), desc(transaction.id))
     .limit(limit + 1)
   const totals = JSON.parse(rows[0]!.sums) as [string, number, number, number, number][]
   return {
@@ -351,12 +357,21 @@ export async function searchTransactions(
     return selectVisible(selection(who, scope, candidates), notExists(household), plan)
       .unionAll(selectVisible(totalsSource, and(eq(transaction.householdId, household), where)))
   }
-  // Other filters would repeat their parameters in every part of the statement, and D1 allows 100.
+  // Drizzle strips table qualifiers from compound ordering. Both joined tables and transactions have IDs.
+  const ordered = () => rowsQuery().orderBy(sql`"transaction"."date" desc, "transaction"."id" desc`)
+  // Totals already count every visible match. A zero limit skips the second scan entirely,
+  // and a short page can stop as soon as it finds the last match.
+  function textPage() {
+    const matches = sumMatchRows(totalsSource, accountMatches, false)
+    const count = filters.hideExcluded ? sql`count - excluded_count` : sql`count`
+    const sums = sql`select json_group_array(json_array(currency, in_minor, out_minor, count, excluded_count)) as json,
+      min(${limit + 1}, coalesce(sum(${count}), 0)) as size from ${matches}`
+    return pageWithTotals(sql`select id from ${ordered()} limit (select size from sums)`, sums, limit)
+  }
   const queue = needsReview && !after && !conditions.length && options.totals !== false
     ? reviewQueue(who, scope, limit, !!filters.hideExcluded)
-    : undefined
-  // Drizzle strips table qualifiers from compound ordering. Both joined tables and transactions have IDs.
-  const rowsPromise = queue?.then(({ rows }) => rows) ?? rowsQuery().orderBy(sql`"transaction"."date" desc, "transaction"."id" desc`).limit(limit + 1)
+    : textSearch && !after && options.totals !== false ? textPage() : undefined
+  const rowsPromise = queue?.then(({ rows }) => rows) ?? ordered().limit(limit + 1)
   const totalsQuery = () => {
     if (!category) return sumMatchRows(totalsSource, accountMatches, needsReview)
     const { ids, ctes } = categoryCandidates(who, scope, category, SMALL_HISTORY)
