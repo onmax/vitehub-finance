@@ -27,8 +27,14 @@ export function cachedUnlessRefreshed(key: string, nuxtApp: ReturnType<typeof us
   return nuxtApp.payload.data[key] ?? nuxtApp.static.data[key]
 }
 
+/**
+ * The signed-in person as the sidebar already loaded them, for what's repeated on every row of a list: `useMe` sets up
+ * a request each time it's called, which adds up to seconds over hundreds of rows.
+ */
+export const useLoadedMe = () => useNuxtData<MeResponse>("me")
+
 /** Whether the household has more than one person: owner labels and shared-account details only matter then. */
 export function useShared() {
-  const { data: me } = useMe()
+  const { data: me } = useLoadedMe()
   return computed(() => (me.value?.members.length ?? 1) > 1)
 }

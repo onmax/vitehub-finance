@@ -16,11 +16,11 @@ const dot = computed(
 </script>
 
 <template>
-  <UTooltip v-if="compact" :text="meta.label">
+  <HoverTooltip v-if="compact" :text="meta.label">
     <span class="inline-flex size-4 items-center justify-center" :aria-label="meta.label" role="img">
       <span class="size-2 rounded-full" :class="dot" />
     </span>
-  </UTooltip>
+  </HoverTooltip>
   <span v-else class="inline-flex items-center gap-1.5 text-xs text-muted">
     <span class="size-2 shrink-0 rounded-full" :class="dot" aria-hidden="true" />
     {{ meta.label }}
