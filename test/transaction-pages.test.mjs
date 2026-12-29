@@ -539,14 +539,14 @@ test("category filters match splits, privacy, totals and pages through the index
     // Counts the split reviews the category lookup reads: none when it leaves the work to the household scan.
     let lookups = 0
     sqlite.function("track_instr", (text, part) => { lookups++; return text.includes(part) ? 1 : 0 })
-    const lookedUp = async (category) => {
+    const lookedUp = async (category, count = n => n > 0) => {
       queries.length = 0
       await searchTransactions(u1, { category })
       return queries.filter(({ sql }) => sql.includes("instr(")).map(({ sql, bound }) => {
         assert.ok(bound.length <= 100)
         lookups = 0
         sqlite.prepare(sql.replaceAll("instr(", "track_instr(")).all(...bound)
-        return lookups > 0
+        return count(lookups)
       })
     }
     const fill = (from, to, category, date) => sqlite.exec(`WITH RECURSIVE seq(n) AS (VALUES(${from}) UNION ALL SELECT n+1 FROM seq WHERE n < ${to})
@@ -587,21 +587,23 @@ test("category filters match splits, privacy, totals and pages through the index
     fill(8201, 12400, "NULL", "2026-02-01")
     sqlite.exec(`UPDATE "transaction" SET household_id = 'away', account_id = 'far' WHERE date = '2026-02-01';
       UPDATE financial_account SET household_id = 'away' WHERE id = 'far';
-      INSERT INTO transaction_review (transaction_id, account_id, splits, revision) SELECT id, 'far', '${parts("food", null)}', 'r' FROM "transaction" WHERE date = '2026-02-01'`)
+      INSERT INTO transaction_review (transaction_id, account_id, splits, revision) SELECT id, 'far', '${parts("bulk", null)}', 'r' FROM "transaction" WHERE date = '2026-02-01'`)
     await check()
-    assert.deepEqual(await lookedUp("food"), [true, true])
+    assert.deepEqual(await lookedUp("food", n => n > 0 && n < 10), [true, true])
 
-    // The account moves in with its splits: past 4096 of its own, the member who sees them scans the household.
+    // The account moves in with its splits: past 4096 of its own, a rare category still
+    // reads them all, and a common one stops at 256 matches for the page and 2048 for the totals.
     sqlite.exec(`UPDATE financial_account SET household_id = 'hh', visibility = 'household' WHERE id = 'far'`)
     await check()
     sqlite.exec(`UPDATE "transaction" SET household_id = 'hh', category_id = 'bulk' WHERE account_id = 'far'`)
     await check()
-    assert.deepEqual(await lookedUp("food"), [false, false])
+    assert.deepEqual(await lookedUp("food", n => n > 4200), [true, true])
+    assert.deepEqual((await lookedUp("none", n => n)).sort((a, b) => a - b).map(n => n > 0 && n < 300 ? "page" : n < 2100 ? "totals" : n), ["page", "totals"])
     sqlite.exec(`UPDATE financial_account SET visibility = 'private' WHERE id = 'far'`)
     await check()
-    assert.deepEqual(await lookedUp("food"), [true, true])
+    assert.deepEqual(await lookedUp("food", n => n > 0 && n < 10), [true, true])
 
-    // Splits saved without an account, by the version before the column, are found or scanned for.
+    // Splits saved without an account, by the version before the column, are found, and past 4096 the household is scanned.
     sqlite.exec("UPDATE transaction_review SET account_id = '' WHERE account_id = 'far'")
     await check()
     assert.deepEqual(await lookedUp("food"), [false, false])
