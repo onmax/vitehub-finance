@@ -1209,6 +1209,7 @@
   "errorNoSuchRule": "No existe esa regla.",
   "errorTheAiServiceDidnTAnswerTryAgainIn": "El servicio de IA no ha respondido. Inténtalo en un minuto.",
   "errorAiCategoriesAreTurnedOffForThisHouseholdTurn": "Las categorías con IA están desactivadas para este hogar. Actívalas en Ajustes.",
+  "errorAiIsAlreadyCategorizing": "La IA ya está categorizando los movimientos de este hogar. Vuelve a intentarlo en un minuto.",
   "errorDatesMustBeYyyyMmDd": "Las fechas deben tener el formato AAAA-MM-DD.",
   "errorEveryRowNeedsADescription": "Todas las filas necesitan una descripción.",
   "errorNoRowsToImport": "No hay filas que importar.",

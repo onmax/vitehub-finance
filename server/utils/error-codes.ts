@@ -78,6 +78,7 @@ const CODES: Record<string, string> = {
   "Enter the Cloudflare account ID and gateway ID.": "errorEnterTheCloudflareAccountIdAndGatewayId",
   "The AI service didn't answer. Try again in a minute.": "errorTheAiServiceDidnTAnswerTryAgainIn",
   "AI categories are turned off for this household. Turn them on in Settings.": "errorAiCategoriesAreTurnedOffForThisHouseholdTurn",
+  "AI is already categorizing this household's transactions. Try again in a minute.": "errorAiIsAlreadyCategorizing",
   "Dates must be YYYY-MM-DD.": "errorDatesMustBeYyyyMmDd",
   "Every row needs a description.": "errorEveryRowNeedsADescription",
   "No rows to import.": "errorNoRowsToImport",
