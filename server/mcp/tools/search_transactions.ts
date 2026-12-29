@@ -9,6 +9,9 @@ import { toolInput } from "../schema"
 
 const date = (what: string) => v.optional(v.pipe(v.string(), v.regex(/^\d{4}-\d{2}-\d{2}$/), v.description(what)))
 
+/** #183's cursors ended in totals, a time and a digest. Agents may still hold one: keep its place, ignore the rest. */
+const LEGACY_TOTALS = /(\.\d+){4}\.[\da-f]{16}$/
+
 export default defineMcpTool({
   title: "Search transactions",
   description:
@@ -28,11 +31,12 @@ export default defineMcpTool({
       scope: ScopeInput,
     }),
   ),
-  handler: async ({ category, limit, scope, totals: withTotals = true, ...filters }, { event }) => {
+  handler: async ({ category, cursor, limit, scope, totals: withTotals = true, ...filters }, { event }) => {
     const who = await requireMember(event)
     const names = await categoryNames(who)
     const page = await searchTransactions(who, {
       ...filters,
+      cursor: cursor?.replace(LEGACY_TOTALS, ""),
       scope: scope ?? "me",
       category: category ? await resolveCategory(who, category, names) : undefined,
       limit: limit ?? 25,
