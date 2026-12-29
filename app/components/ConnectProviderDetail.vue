@@ -7,12 +7,11 @@ import type { Availability, CatalogProvider } from "~/utils/connect-catalog"
 const props = defineProps<{ entry: CatalogProvider; availability: Availability }>()
 const open = defineModel<boolean>("open", { default: false })
 defineEmits<{ connect: []; import: [] }>()
-const state = computed(() => AVAILABILITY[props.availability])
 const status = computed(() => {
   if (props.availability === "soon") return translate('catalogSoonStatus', { name: props.entry.name })
   if (props.availability === "setup") return translate('catalogSetupStatus')
   if (props.availability === "connected") return translate('catalogConnectedStatus')
-  return translate('catalogAvailableStatus')
+  return null
 })
 </script>
 
@@ -39,15 +38,7 @@ const status = computed(() => {
         </ULink>
       </div>
 
-      <div class="flex flex-col gap-1.5 rounded-lg border border-default px-3 py-2.5">
-        <div class="flex items-baseline justify-between gap-3">
-          <span class="font-mono text-[11px] font-medium tracking-wider text-muted uppercase">{{ $t('catalogStatus') }}</span>
-          <span class="inline-flex items-center gap-1.5 font-mono text-[11px] text-highlighted uppercase">
-            <span v-if="state.dot" class="size-1.5 rounded-full" :class="state.dot" aria-hidden="true" />{{ state.label }}
-          </span>
-        </div>
-        <p class="text-sm text-pretty text-muted">{{ status }}</p>
-      </div>
+      <p v-if="status" class="text-sm text-pretty text-toned">{{ status }}</p>
 
       <ConnectFacts v-if="!entry.soon" :entry="entry" />
 
@@ -57,11 +48,11 @@ const status = computed(() => {
     </template>
 
     <template #footer>
-      <UButton v-if="entry.soon" color="neutral" variant="outline" icon="i-lucide-file-up" :label="$t('catalogImportACsvInstead')" @click="$emit('import')" />
+      <UButton v-if="entry.soon" class="min-h-11" color="neutral" variant="outline" icon="i-lucide-file-up" :label="$t('importACsv')" @click="$emit('import')" />
       <UButton
         v-else-if="availability !== 'setup'"
-        :icon="availability === 'connected' ? 'i-lucide-plus' : undefined"
-        :label="availability === 'connected' ? $t('catalogConnectAnother', { name: entry.name }) : $t('connect', { value1: entry.name })"
+        class="min-h-11"
+        :label="catalogAction(entry, availability)"
         @click="$emit('connect')"
       />
     </template>

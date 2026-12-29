@@ -1,44 +1,44 @@
 <script setup lang="ts">
 import type { Availability, CatalogProvider } from "~/utils/connect-catalog"
 
-// One provider in the catalog: its mark, name, site, one line, and its state in words. The whole tile opens its details;
-// a connectable one also has a Connect button that skips straight to the dialog.
 const props = defineProps<{ entry: CatalogProvider; availability: Availability }>()
 defineEmits<{ open: []; connect: [] }>()
-const state = computed(() => AVAILABILITY[props.availability])
-const connectable = computed(() => props.availability === "available" || props.availability === "connected")
+const state = computed(() => props.availability === "available" ? null : AVAILABILITY[props.availability])
 </script>
 
 <template>
-  <li
-    :id="`provider-${entry.id}`"
-    class="group relative flex flex-col sm:min-h-36 gap-3 rounded-lg border border-default p-4 transition-colors duration-150 hover:bg-elevated/50 has-[button.tile-open:focus-visible]:outline-2 has-[button.tile-open:focus-visible]:outline-primary"
-  >
-    <div class="flex items-start gap-3">
+  <li :id="`provider-${entry.id}`" class="flex flex-col gap-1 py-2 sm:flex-row sm:items-center sm:gap-4">
+    <button
+      type="button"
+      aria-haspopup="dialog"
+      :aria-label="$t('catalogDetails', { name: entry.name })"
+      :aria-describedby="`description-${entry.id}`"
+      class="group -mx-2 flex min-w-0 cursor-pointer items-center gap-3 rounded-md px-2 py-2 text-left hover:bg-elevated/50 focus-visible:outline-2 focus-visible:outline-primary active:bg-elevated sm:flex-1"
+      @click="$emit('open')"
+    >
       <InstitutionMark :provider="entry.provider" :name="entry.name" :plain="entry.soon" />
-      <div class="min-w-0 flex-1">
-        <h3 class="text-sm font-medium text-highlighted">
-          <button type="button" class="tile-open cursor-pointer text-left outline-none after:absolute after:inset-0 after:rounded-lg" @click="$emit('open')">
-            {{ entry.name }}
-          </button>
-        </h3>
-        <p class="truncate font-mono text-[11px] text-muted">{{ entry.domain }}</p>
-      </div>
-      <span class="inline-flex shrink-0 items-center gap-1.5 font-mono text-[10px] font-medium tracking-wider text-muted uppercase">
-        <span v-if="state.dot" class="size-1.5 rounded-full" :class="state.dot" aria-hidden="true" />{{ state.label }}
+      <span class="min-w-0 flex-1">
+        <span class="flex flex-wrap items-baseline gap-x-2">
+          <span class="text-sm font-medium text-highlighted">{{ entry.name }}</span>
+          <span class="wrap-anywhere font-mono text-xs text-muted">{{ entry.domain }}</span>
+        </span>
+        <span :id="`description-${entry.id}`" class="block text-sm text-muted">
+          {{ entry.description }}
+          <span v-if="state" class="flex items-center gap-1.5 text-xs font-medium text-toned">
+            <span v-if="state.dot" class="size-1.5 rounded-full" :class="state.dot" aria-hidden="true" />{{ state.label }}
+          </span>
+        </span>
       </span>
-    </div>
-    <p class="line-clamp-2 text-sm text-pretty text-muted">{{ entry.description }}</p>
-    <div v-if="connectable" class="relative z-10 mt-auto">
-      <UButton
-        size="sm"
-        color="neutral"
-        variant="outline"
-        :icon="availability === 'connected' ? 'i-lucide-plus' : undefined"
-        :label="availability === 'connected' ? $t('catalogAddAnother') : $t('connect2')"
-        :aria-label="$t('connect', { value1: entry.name })"
-        @click="$emit('connect')"
-      />
-    </div>
+      <UIcon name="i-lucide-chevron-right" class="size-4 shrink-0 text-muted group-hover:text-highlighted" />
+    </button>
+    <button
+      v-if="availability === 'available' || availability === 'connected'"
+      type="button"
+      aria-haspopup="dialog"
+      class="min-h-11 cursor-pointer shrink-0 self-start rounded-md border border-default px-3 text-sm font-medium text-highlighted hover:bg-elevated focus-visible:outline-2 focus-visible:outline-primary active:bg-accented max-sm:ms-12 sm:self-center"
+      @click="$emit('connect')"
+    >
+      {{ catalogAction(entry, availability) }}<span class="sr-only"> {{ entry.name }}</span>
+    </button>
   </li>
 </template>

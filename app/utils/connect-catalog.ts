@@ -1,6 +1,6 @@
 // The connect catalog: every provider people can connect, or will, with what it reads, what it can't do, how it signs
 // in, and the steps its connect dialog walks through. Banks keep their own picker (ConnectBankPicker); exchanges, wallets,
-// and investment platforms are tiles on /connect/crypto and /connect/investments. The server says which ones it can
+// and investment platforms are listed on /connect/crypto and /connect/investments. The server says which ones it can
 // connect (`GET /api/connect/providers`); `soon` ones can't be connected anywhere yet.
 import StripeKey from "~/components/connect/StripeKey.vue"
 import ExchangeKey from "~/components/connect/ExchangeKey.vue"
@@ -33,7 +33,7 @@ export interface CatalogProvider {
   kind: ConnectKind
   /** The provider's site, shown under its name. */
   domain: string
-  /** One line for its tile. */
+  /** Short description for the provider list. */
   readonly description: string
   readonly reads: string[]
   readonly cannot: string[]
@@ -42,12 +42,12 @@ export interface CatalogProvider {
   readonly authDetail: string
   /** Its guide in /docs (docs/2.providers/), also for platforms that can't be connected yet. */
   docs: string | null
-  /** Can't be connected yet: its tile says "Coming soon" and offers a CSV import instead. */
+  /** Can't be connected yet: its row offers a CSV import instead. */
   soon?: true
   steps: ConnectStep[]
 }
 
-/** A tile's state: connected (at least once in this household), ready, missing server setup, or not connectable yet. */
+/** A provider's state: connected (at least once in this household), ready, missing server setup, or not connectable yet. */
 export type Availability = "connected" | "available" | "setup" | "soon"
 
 /** Each kind's page, its name for a filter or a group (`label`), and for one provider (`one`). */
@@ -193,7 +193,7 @@ export const CATALOG: CatalogProvider[] = [
     auth: "holdings",
     get authDetail() { return translate('catalogHoldingsDetail') },
     docs: providerDocs("myinvestor"),
-    steps: [step("funds", () => translate('catalogMyinvestorStepTitle'), MyInvestorFunds, () => translate('catalogCheckAndConnect'))],
+    steps: [step("funds", () => translate('catalogMyinvestorStepTitle'), MyInvestorFunds, () => translate('catalogSaveFunds'))],
   },
 ]
 
@@ -201,20 +201,25 @@ export const catalogFor = (page: ConnectPage) => CATALOG.filter((entry) => CONNE
 
 export const catalogEntry = (id: string) => CATALOG.find((entry) => entry.id === id)
 
-/** A tile's state, from what the server can connect and what the household already has. */
+/** A provider's state, from what the server can connect and what the household already has. */
 export function availabilityOf(entry: CatalogProvider, providers: ProviderInfo[], connections: ConnectionSummary[]): Availability {
   if (entry.soon || !entry.provider) return "soon"
-  if (connections.some((connection) => connection.provider === entry.provider)) return "connected"
+  // Only the owner can reopen a saved list of holdings. A partner starts their own.
+  if (connections.some((connection) => connection.provider === entry.provider && (entry.auth !== "holdings" || connection.canManage))) return "connected"
   const info = providers.find((provider) => provider.id === entry.provider)
   // Until the list arrives, exchanges, wallets, and brokers are connectable everywhere.
   return info && !info.available ? "setup" : "available"
 }
 
-export const AVAILABILITY: Record<Availability, { readonly label: string; dot: string }> = {
+export const AVAILABILITY: Record<Exclude<Availability, "available">, { readonly label: string; dot: string }> = {
   connected: { get label() { return translate('catalogConnected') }, dot: "bg-success" },
-  available: { get label() { return translate('catalogAvailable') }, dot: "bg-(--ui-text-dimmed)" },
   setup: { get label() { return translate('catalogNeedsSetup') }, dot: "bg-warning" },
-  soon: { get label() { return translate('catalogComingSoon') }, dot: "" },
+  soon: { get label() { return translate('catalogCsvImport') }, dot: "" },
+}
+
+export function catalogAction(entry: CatalogProvider, availability: Availability) {
+  if (entry.auth === "holdings") return availability === "connected" ? translate('catalogManageFunds') : translate('catalogAddFunds')
+  return availability === "connected" ? translate('catalogAddAnother') : translate('connect2')
 }
 
 /** Whether `entry` matches a search: its name, domain, kind, or description. */
