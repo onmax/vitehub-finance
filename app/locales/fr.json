@@ -1209,6 +1209,7 @@
   "errorNoSuchRule": "Cette règle n’existe pas.",
   "errorTheAiServiceDidnTAnswerTryAgainIn": "Le service d’IA n’a pas répondu. Réessayez dans une minute.",
   "errorAiCategoriesAreTurnedOffForThisHouseholdTurn": "Les catégories par IA sont désactivées pour ce foyer. Activez-les dans Paramètres.",
+  "errorAiIsAlreadyCategorizing": "L’IA catégorise déjà les opérations de ce foyer. Réessayez dans une minute.",
   "errorDatesMustBeYyyyMmDd": "Les dates doivent être au format AAAA-MM-JJ.",
   "errorEveryRowNeedsADescription": "Chaque ligne doit avoir une description.",
   "errorNoRowsToImport": "Aucune ligne à importer.",

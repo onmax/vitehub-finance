@@ -4,6 +4,8 @@ import { registerHooks } from "node:module"
 import { DatabaseSync } from "node:sqlite"
 import test from "node:test"
 import { fileURLToPath, pathToFileURL } from "node:url"
+import { sql } from "drizzle-orm"
+import { createSqlLeaseStore } from "vite-hub/runtime"
 
 const root = fileURLToPath(new URL("..", import.meta.url))
 const { drizzle } = await import(pathToFileURL(realpathSync(`${root}/node_modules/drizzle-orm/d1.js`)).href)
@@ -55,18 +57,28 @@ const d1Client = {
     batchedStatements += stmts.length
     d1Batches++
     d1Calls++
-    return stmts.map((st) => {
-      const s = sqlite.prepare(st._sql)
-      if (s.columns().length > 0) return { results: s.all(...st._bound), success: true, meta: {} }
-      s.run(...st._bound)
-      return { results: [], success: true, meta: {} }
-    })
+    // D1 runs a batch as one transaction.
+    sqlite.exec("SAVEPOINT batch")
+    try {
+      return stmts.map((st) => {
+        const s = sqlite.prepare(st._sql)
+        if (s.columns().length > 0) return { results: s.all(...st._bound), success: true, meta: {} }
+        s.run(...st._bound)
+        return { results: [], success: true, meta: {} }
+      })
+    } catch (error) {
+      sqlite.exec("ROLLBACK TO batch")
+      throw error
+    } finally {
+      sqlite.exec("RELEASE batch")
+    }
   },
 }
 
 const kvStore = new Map()
 globalThis.__BULK_BATCH_MOCK__ = {
   db: drizzle(d1Client),
+  leases: createSqlLeaseStore({ dialect: "sqlite", query: async (sql, params) => sqlite.prepare(sql).all(...params) }),
   kv: {
     get: async (key) => [null, kvStore.get(key) ?? null],
     set: async (key, value) => { kvStore.set(key, value); return [null] },
@@ -78,7 +90,7 @@ const mocks = {
   "./ai-gateway": "export const routeFor = async () => ({ route: 'typesafe', source: 'server', gateway: { ask: (...args) => globalThis.__BULK_BATCH_MOCK__.ask(...args) } });",
   "../demo/mode": "export const isDemo = () => false; export const isDemoPerson = () => false; export const refuseDemoPerson = () => {};",
   "./ai-categorize": "export const categorizeWithAi = async () => null; export const SYNC_LIMIT = 400;",
-  "vite-hub/database": "export const db = globalThis.__BULK_BATCH_MOCK__.db; export const defineDatabase = (x) => x; export const useLeases = () => ({ acquire: async () => ({ release: async () => {} }) });",
+  "vite-hub/database": "export const db = globalThis.__BULK_BATCH_MOCK__.db; export const defineDatabase = (x) => x; export const useLeases = () => globalThis.__BULK_BATCH_MOCK__.leases;",
   "vite-hub/kv": "export const kv = globalThis.__BULK_BATCH_MOCK__.kv;",
   "vite-hub/cache": "export const defineCachedFunction = () => async (base) => ({ at: Date.now(), rates: { [base]: 1, EUR: 1 } });",
   "vite-hub/env": "export const useServerEnv = () => ({ enableBanking: {}, finance: {}, coingecko: {} });",
@@ -116,7 +128,7 @@ const { overview } = await import("../server/utils/overview.ts")
 const { stakingView, stakingOverview } = await import("../server/utils/staking.ts")
 const { remapReviewCategories } = await import("../server/utils/finance-lifecycle.ts")
 const { listForecastPlans } = await import("../server/utils/forecast-plans.ts")
-const { categorizeWithAi } = await import("../server/utils/ai-categorize.ts")
+const { AiBusy, categorizeWithAi } = await import("../server/utils/ai-categorize.ts")
 const { importRows, ImportRows } = await import("../server/utils/import.ts")
 const { default: addTransactions } = await import("../server/mcp/tools/add_transactions.ts")
 const { default: getFinances } = await import("../server/mcp/tools/get_finances.ts")
@@ -709,4 +721,129 @@ test("categorizeWithAi saves a round in one batch and keeps what people changed 
   assert.deepEqual(saved("ai-1"), { category: "ai-c1", source: "ai", guess: null, checked: 1 })
   assert.deepEqual(saved("ai-101"), { category: null, source: null, guess: "ai-c1", checked: 1 })
   for (const id of ["ai-7", "ai-107"]) assert.deepEqual(saved(id), { category: null, source: null, guess: null, checked: 0 })
+})
+
+/** A household of its own with one account of 40 uncategorized rows, two gateway requests a round. */
+function aiHousehold(hh) {
+  sqlite.prepare("INSERT INTO organization (id, name, slug, created_at) VALUES (?, ?, ?, ?)").run(hh, hh, hh, now)
+  for (const kind of ["Food", "Fun"]) sqlite.prepare("INSERT INTO category (id, household_id, name, kind) VALUES (?, ?, ?, 'expense')").run(`${hh}-${kind}`, hh, kind)
+  aiAccount(hh, `${hh}-acc`, "household", 40)
+}
+function aiAccount(hh, id, visibility, rows) {
+  sqlite.prepare("INSERT INTO financial_account (id, household_id, owner_id, name, kind, currency, balance_minor, visibility, household_permission, include_in_net_worth, archived, created_at) VALUES (?, ?, 'u1', ?, 'checking', 'EUR', 0, ?, 'edit', 1, 0, ?)").run(id, hh, id, visibility, now)
+  for (let i = 0; i < rows; i++)
+    sqlite.prepare("INSERT INTO \"transaction\" (id, household_id, account_id, dedupe_key, date, amount_minor, currency, description, created_at) VALUES (?, ?, ?, ?, '2026-02-05', -500, 'EUR', ?, ?)").run(`${id}-${i}`, hh, id, `${id}-${i}`, `${id} ${i}`, now)
+}
+/** A slow gateway that is sure of everything and keeps what it was asked. */
+function slowGateway(asked, answer = async () => {}) {
+  globalThis.__BULK_BATCH_MOCK__.ask = async (state) => {
+    asked.push(...state.transactions.map((row) => row.description))
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    const error = await answer()
+    if (error) return [error]
+    return [null, Object.fromEntries(state.transactions.flatMap((_, index) => [[`category_${index}`, { choice: "Food", confidence: 0.9 }], [`fits_${index}`, { chance: 0.9 }]]))]
+  }
+}
+const categorized = (hh) => sqlite.prepare("SELECT count(*) AS n FROM \"transaction\" WHERE household_id = ? AND category_source = 'ai' AND ai_checked_at IS NOT NULL").get(hh).n
+const aiLease = (hh) => globalThis.__BULK_BATCH_MOCK__.leases.get(`ai-categorize:${hh}`)
+
+test("rounds of one household at the same time never ask about the same row", async () => {
+  aiHousehold("ai-twice")
+  const asked = []
+  slowGateway(asked)
+  const caller = { userId: "u1", householdId: "ai-twice" }
+  const rounds = await Promise.all([
+    categorizeWithAi("ai-twice", { caller }, { limit: 200 }),
+    categorizeWithAi("ai-twice", { caller }, { limit: 200 }),
+    categorizeWithAi("ai-twice", { accounts: sql`1` }, { limit: 200 }),
+  ])
+  assert.deepEqual(rounds.map((round) => round.asked).sort(), [0, 0, 40])
+  assert.equal(asked.length, 40)
+  assert.equal(categorized("ai-twice"), 40)
+  assert.deepEqual(await aiLease("ai-twice"), [undefined, null])
+})
+
+test("a round that waited applies what changed meanwhile, and asks only about its caller's rows", async () => {
+  aiHousehold("ai-wait")
+  aiAccount("ai-wait", "ai-wait-private", "private", 5)
+  aiAccount("ai-wait", "ai-wait-late", "household", 5)
+  const asked = []
+  slowGateway(asked, async () => { sqlite.prepare("UPDATE financial_account SET visibility = 'private' WHERE id = 'ai-wait-late'").run() })
+  const first = categorizeWithAi("ai-wait", { accounts: sql`${sql.identifier("financial_account")}.id = 'ai-wait-acc'` }, { limit: 200 })
+  // Another member: the first member's private accounts are not theirs, even one made private during the wait.
+  const second = await categorizeWithAi("ai-wait", { caller: { userId: "u2", householdId: "ai-wait" } }, { limit: 200 })
+  assert.equal((await first).asked, 40)
+  assert.deepEqual(second, { asked: 0, categorized: 0, remaining: 0 })
+  assert.equal(asked.length, 40)
+
+  sqlite.prepare("UPDATE financial_account SET visibility = 'household' WHERE id = 'ai-wait-late'").run()
+  sqlite.prepare("INSERT INTO household_settings (household_id, currency) VALUES ('ai-wait', 'EUR')").run()
+  slowGateway(asked, async () => { sqlite.prepare("UPDATE household_settings SET ai_categorize = 0 WHERE household_id = 'ai-wait'").run() })
+  const caller = { userId: "u1", householdId: "ai-wait" }
+  const [, off] = await Promise.all([categorizeWithAi("ai-wait", { caller }, { limit: 5 }), categorizeWithAi("ai-wait", { caller }, { limit: 5 })])
+  assert.equal(off, null)
+  assert.equal(asked.length, 45)
+})
+
+test("a failed AI save is tried again without asking again, and one that keeps failing leaves the rows for later", async (t) => {
+  aiHousehold("ai-save")
+  const { db } = globalThis.__BULK_BATCH_MOCK__
+  const caller = { userId: "u1", householdId: "ai-save" }
+  const asked = []
+  slowGateway(asked)
+  let failures = 2
+  const batch = db.batch.bind(db)
+  // The last statement fails, so what the batch wrote before it must go too.
+  t.mock.method(db, "batch", (writes) => batch(failures-- > 0 ? [...writes, db.run(sql`insert into missing_table values (1)`)] : writes))
+  await assert.rejects(categorizeWithAi("ai-save", { caller }, { limit: 200 }))
+  assert.equal(categorized("ai-save"), 0)
+  assert.deepEqual(await aiLease("ai-save"), [undefined, null])
+
+  failures = 1
+  assert.deepEqual(await categorizeWithAi("ai-save", { caller }, { limit: 200 }), { asked: 40, categorized: 40, remaining: 0 })
+  assert.equal(categorized("ai-save"), 40)
+  assert.equal(asked.length, 80)
+})
+
+test("a gateway outage frees the household for the next press", async () => {
+  aiHousehold("ai-down")
+  const caller = { userId: "u1", householdId: "ai-down" }
+  slowGateway([], async () => new Error("gateway down"))
+  await assert.rejects(categorizeWithAi("ai-down", { caller }, { limit: 200 }), /gateway down/)
+  slowGateway([])
+  assert.equal((await categorizeWithAi("ai-down", { caller }, { limit: 200 })).categorized, 40)
+})
+
+test("a round whose server died holds the household for two minutes, and a slow one renews", async (t) => {
+  aiHousehold("ai-dead")
+  const caller = { userId: "u1", householdId: "ai-dead" }
+  const key = "ai-categorize:ai-dead"
+  const { leases } = globalThis.__BULK_BATCH_MOCK__
+  await leases.acquire(key, { ttl: 120 })
+  const asked = []
+  slowGateway(asked)
+  const clock = Date.now
+  let ahead = 0
+  t.mock.method(Date, "now", () => clock() + ahead)
+  const blocked = assert.rejects(categorizeWithAi("ai-dead", { caller }, { limit: 200 }), AiBusy)
+  // Let it find the household busy before a minute passes.
+  await new Promise((resolve) => setTimeout(resolve, 200))
+  ahead = 61_000
+  await blocked
+  assert.equal(asked.length, 0)
+
+  // The lease's end is the database's clock.
+  sqlite.prepare("UPDATE vitehub_leases SET expires_at = 0 WHERE key = ?").run(key)
+  ahead = 0
+  aiAccount("ai-dead", "ai-dead-more", "household", 60)
+  let ends
+  slowGateway(asked, async () => {
+    ends ??= (await leases.get(key))[1].expiresAt.getTime()
+    ahead = 61_000
+  })
+  let last
+  const answer = globalThis.__BULK_BATCH_MOCK__.ask
+  globalThis.__BULK_BATCH_MOCK__.ask = async (...args) => { last = (await leases.get(key))[1].expiresAt.getTime(); return answer(...args) }
+  assert.equal((await categorizeWithAi("ai-dead", { caller }, { limit: 200 })).asked, 100)
+  assert.ok(last > ends, "a round past half its lease renews it")
 })

@@ -1209,6 +1209,7 @@
   "errorNoSuchRule": "Essa regra não existe.",
   "errorTheAiServiceDidnTAnswerTryAgainIn": "O serviço de IA não respondeu. Tente dentro de um minuto.",
   "errorAiCategoriesAreTurnedOffForThisHouseholdTurn": "As categorias com IA estão desativadas para este agregado. Ative-as nas Definições.",
+  "errorAiIsAlreadyCategorizing": "A IA já está a categorizar as transações deste agregado. Tente novamente dentro de um minuto.",
   "errorDatesMustBeYyyyMmDd": "As datas devem ter o formato AAAA-MM-DD.",
   "errorEveryRowNeedsADescription": "Todas as linhas precisam de uma descrição.",
   "errorNoRowsToImport": "Não há linhas para importar.",
