@@ -75,6 +75,8 @@ globalThis.__BULK_BATCH_MOCK__ = {
 }
 
 const mocks = {
+  "./ai-gateway": "export const routeFor = async () => ({ route: 'typesafe', source: 'server', gateway: { ask: (...args) => globalThis.__BULK_BATCH_MOCK__.ask(...args) } });",
+  "../demo/mode": "export const isDemo = () => false; export const isDemoPerson = () => false; export const refuseDemoPerson = () => {};",
   "./ai-categorize": "export const categorizeWithAi = async () => null; export const SYNC_LIMIT = 400;",
   "vite-hub/database": "export const db = globalThis.__BULK_BATCH_MOCK__.db; export const defineDatabase = (x) => x; export const useLeases = () => ({ acquire: async () => ({ release: async () => {} }) });",
   "vite-hub/kv": "export const kv = globalThis.__BULK_BATCH_MOCK__.kv;",
@@ -110,6 +112,7 @@ const { overview } = await import("../server/utils/overview.ts")
 const { stakingView, stakingOverview } = await import("../server/utils/staking.ts")
 const { remapReviewCategories } = await import("../server/utils/finance-lifecycle.ts")
 const { listForecastPlans } = await import("../server/utils/forecast-plans.ts")
+const { categorizeWithAi } = await import("../server/utils/ai-categorize.ts")
 const { importRows, ImportRows } = await import("../server/utils/import.ts")
 const { csvBatches, mapCsvRows, suggestCsvMapping } = await import("../app/utils/csv.ts")
 const { parse } = await import("valibot")
@@ -567,4 +570,38 @@ test("confirmRecurring saves many payments at once and keeps each account's perm
   const again = new Map((await confirmRecurring(who, ids)).map((item) => [item.id, item.status]))
   assert.equal(again.get("cr-mine-0"), "dismissed")
   assert.equal(again.get("cr-mine-1"), "confirmed")
+})
+
+test("categorizeWithAi saves a round in one batch and keeps what people changed while it asked", async () => {
+  sqlite.prepare("INSERT INTO organization (id, name, slug, created_at) VALUES ('ai-hh', 'AI', 'ai', ?)").run(now)
+  sqlite.prepare("INSERT INTO member (id, organization_id, user_id, role, created_at) VALUES ('ai-m', 'ai-hh', 'u1', 'member', ?)").run(now)
+  sqlite.prepare("INSERT INTO financial_account (id, household_id, owner_id, name, kind, currency, balance_minor, visibility, household_permission, include_in_net_worth, archived, created_at) VALUES ('ai-acc', 'ai-hh', 'u1', 'Mine', 'checking', 'EUR', 0, 'household', 'edit', 1, 0, ?)").run(now)
+  for (let i = 0; i < 20; i++) sqlite.prepare("INSERT INTO category (id, household_id, name, kind) VALUES (?, 'ai-hh', ?, 'expense')").run(`ai-c${i}`, `C${i}`)
+  const row = sqlite.prepare("INSERT INTO \"transaction\" (id, household_id, account_id, dedupe_key, date, amount_minor, currency, description, created_at) VALUES (?, 'ai-hh', 'ai-acc', ?, '2026-02-05', -500, 'EUR', ?, ?)")
+  // Row i belongs to category i % 20. AI is sure about the first hundred and only guesses the rest.
+  for (let i = 0; i < 200; i++) row.run(`ai-${i}`, `ai-${i}`, `Shop ${i}`, now)
+  let first = true
+  globalThis.__BULK_BATCH_MOCK__.ask = async (state) => {
+    if (first) {
+      first = false
+      sqlite.prepare("DELETE FROM category WHERE id = 'ai-c7'").run()
+      sqlite.prepare("UPDATE \"transaction\" SET category_id = 'ai-c1', category_source = 'manual', category_locked = 1 WHERE id = 'ai-0'").run()
+    }
+    return [null, Object.fromEntries(state.transactions.flatMap(({ description }, index) => {
+      const i = Number(description.slice(5))
+      return [[`category_${index}`, { choice: `C${i % 20}`, confidence: i < 100 ? 0.9 : 0.4 }], [`fits_${index}`, { chance: 0.9 }]]
+    }))]
+  }
+  const caller = { userId: "u1", householdId: "ai-hh" }
+  const saved = (id) => ({ ...sqlite.prepare("SELECT category_id AS category, category_source AS source, ai_guess_id AS guess, ai_checked_at IS NOT NULL AS checked FROM \"transaction\" WHERE id = ?").get(id) })
+
+  resetCounts()
+  // Five sure rows and five guesses named the deleted category; one row was filed by hand.
+  assert.deepEqual(await categorizeWithAi("ai-hh", { caller }, { limit: 200 }), { asked: 200, categorized: 94, remaining: 10 })
+  assert.equal(d1Batches, 1)
+  assert.ok(d1Calls <= 8, `expected <=8 D1 calls for a round, got ${d1Calls}`)
+  assert.deepEqual(saved("ai-0"), { category: "ai-c1", source: "manual", guess: null, checked: 0 })
+  assert.deepEqual(saved("ai-1"), { category: "ai-c1", source: "ai", guess: null, checked: 1 })
+  assert.deepEqual(saved("ai-101"), { category: null, source: null, guess: "ai-c1", checked: 1 })
+  for (const id of ["ai-7", "ai-107"]) assert.deepEqual(saved(id), { category: null, source: null, guess: null, checked: 0 })
 })
