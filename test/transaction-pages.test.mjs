@@ -656,6 +656,67 @@ test("the first Needs review page shares its matches with the totals without rea
   }
 })
 
+test("later Needs review pages skip a private history without reading far ahead when the next rows fill the page", async () => {
+  sqlite.exec("SAVEPOINT later")
+  try {
+    sqlite.exec(`DELETE FROM "transaction"`)
+    for (let i = 0; i < 9; i++) insAccount.run(`wide-${i}`, i % 2 ? "u1" : "u2", "Wide", "household", now)
+    const fill = (prefix, account, rows, date, { hidden = 0, excluded = 0 } = {}) => sqlite.exec(`WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n < ${rows})
+      INSERT INTO "transaction" (id, household_id, account_id, dedupe_key, date, amount_minor, currency, description, status, excluded, hidden, created_at)
+      SELECT '${prefix}-'||n, 'hh', ${account}, '${prefix}-'||n, ${date}, -10, 'EUR', 'Row', 'booked', ${excluded}, ${hidden}, 1 FROM seq`)
+    const expected = (who, hideExcluded) => sqlite.prepare(`SELECT t.id FROM "transaction" t JOIN financial_account a ON a.id = t.account_id
+      WHERE (a.visibility = 'household' OR a.owner_id = ?1) AND (t.hidden = 0 OR a.owner_id = ?1) AND (t.excluded = 0 OR ?2 = 0)
+      AND NOT EXISTS (SELECT 1 FROM transaction_review r WHERE r.transaction_id = t.id AND r.reviewed_at IS NOT NULL)
+      ORDER BY t.date DESC, t.id DESC`).all(who.userId, Number(hideExcluded)).map((row) => row.id)
+    const check = async (label, limit) => {
+      for (const who of [u1, u2]) for (const hideExcluded of [false, true]) {
+        const { ids } = await walk(who, { review: "needs-review", hideExcluded, limit }, { totals: false })
+        assert.deepEqual(ids, expected(who, hideExcluded), `${label} ${who.userId}`)
+      }
+    }
+    let reads = 0
+    sqlite.function("track_later", (visibility) => {
+      reads++
+      return visibility
+    })
+    const readsOf = async (cursor) => {
+      queries.length = 0
+      await searchTransactions(u1, { review: "needs-review", hideExcluded: true, limit: 7, cursor }, { totals: false })
+      const { sql, bound } = queries.find(({ sql }) => sql.includes("near"))
+      assert.ok(bound.length <= 100)
+      reads = 0
+      sqlite.prepare(sql.replaceAll('"transaction"."hidden" =', 'track_later("transaction"."hidden") =')).all(...bound)
+      return reads
+    }
+
+    fill("secret", "'private-u2'", 9000, "'2026-01-01'")
+    fill("seen", "'wide-'||(n % 9)", 1500, "'2025-01-01'")
+    sqlite.exec(`INSERT INTO transaction_review (transaction_id, reviewed_at, revision) SELECT id, 1, 'r' FROM "transaction"`)
+    fill("new", "'wide-'||(n % 9)", 10, "'2026-02-01'")
+    fill("old", "'wide-'||(n % 9)", 30, "'2024-0'||(1 + n % 3)||'-01'")
+    fill("gift", "'wide-1'", 5, "'2024-02-01'", { hidden: 1 })
+    fill("skipped", "'wide-2'", 5, "'2024-02-01'", { excluded: 1 })
+    fill("open-secret", "'private-u2'", 5, "'2024-02-01'")
+    await check("short queue", 7)
+    const { nextCursor } = await searchTransactions(u1, { review: "needs-review", hideExcluded: true, limit: 7 })
+    const short = await readsOf(nextCursor)
+    assert.ok(short < 4000, `${short} rows checked next to 9000 private ones`)
+
+    fill("backlog", "'wide-'||(n % 9)", 3000, "date('2025-12-31', '-'||(n % 90)||' days')")
+    await check("backlog", 200)
+    const { cursors } = await walk(u1, { review: "needs-review", hideExcluded: true, limit: 200 }, { totals: false })
+    const busy = await readsOf(cursors[2])
+    assert.ok(busy < 200, `${busy} rows checked for a page of 7`)
+
+    sqlite.exec("UPDATE financial_account SET visibility = 'private' WHERE owner_id = 'u2'")
+    const after = await searchTransactions(u1, { review: "needs-review", limit: 200, cursor: cursors[2] }, { totals: false })
+    const mine = expected(u1, false)
+    assert.ok(after.items.length > 0 && after.items.every((row) => mine.includes(row.id)))
+  } finally {
+    sqlite.exec("ROLLBACK TO later; RELEASE later")
+  }
+})
+
 test("every saved review keeps its transaction's account, whatever was there before", async () => {
   sqlite.exec("SAVEPOINT stamps")
   try {
