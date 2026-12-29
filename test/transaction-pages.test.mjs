@@ -704,6 +704,8 @@ test("later Needs review pages skip a private history without reading far ahead 
 
     fill("backlog", "'wide-'||(n % 9)", 3000, "date('2025-12-31', '-'||(n % 90)||' days')")
     await check("backlog", 200)
+    const long = await readsOf(nextCursor)
+    assert.ok(long < 1000, `${long} rows checked for a page of 7 with a long queue behind the private rows`)
     const { cursors } = await walk(u1, { review: "needs-review", hideExcluded: true, limit: 200 }, { totals: false })
     const busy = await readsOf(cursors[2])
     assert.ok(busy < 200, `${busy} rows checked for a page of 7`)
