@@ -457,6 +457,35 @@ test("overview batches staking and quotes while respecting each wallet's hidden 
   assert.equal(staking.find((row) => row.accountId === "wallet-0").rewards, first.rewards)
 })
 
+test("an import pairs its rows without reading the household's other months", async () => {
+  sqlite.exec("SAVEPOINT near")
+  try {
+    sqlite.exec(`UPDATE "transaction" SET excluded = 1`)
+    addAccount("near")
+    addAccount("other")
+    for (let i = 0; i < 300; i++) addTx(`far-${i}`, "other", dayAgo(60 + i), -100 - i, "Shop")
+    addTx("before", "other", dayAgo(34), 5000, "Deposit")
+    addTx("after", "other", dayAgo(16), 6000, "Deposit")
+    addTx("too-early", "other", dayAgo(35), 7000, "Deposit")
+    addTx("too-late", "other", dayAgo(15), 8000, "Deposit")
+    const rows = [[30, -50], [20, -60], [30, -70], [20, -80]].map(([days, amount]) =>
+      ({ date: dayAgo(days), amount, description: "Transfer to my savings" }))
+    const account = { id: "near", householdId: "hh", currency: "EUR" }
+    resetCounts()
+    assert.deepEqual(await importRows(account, rows, { set() {}, warn: assert.fail }, who), { added: 4, skipped: 0 })
+    assert.ok(rowsRead < 50, `expected only nearby rows, got ${rowsRead}`)
+    const paired = sqlite.prepare(`SELECT id FROM "transaction" WHERE account_id = 'other' AND transfer_id IS NOT NULL ORDER BY id`).all()
+    assert.deepEqual(paired.map((row) => row.id), ["after", "before"])
+
+    // A date the calendar can't go past still leaves the other rows paired.
+    addTx("today", "other", dayAgo(0), 9000, "Deposit")
+    await importRows(account, [{ date: dayAgo(0), amount: -90, description: "Transfer to my savings" }, { date: "9999-12-31", amount: -1, description: "Typo" }], { set() {}, warn: assert.fail }, who)
+    assert.ok(sqlite.prepare(`SELECT transfer_id AS t FROM "transaction" WHERE id = 'today'`).get().t)
+  } finally {
+    sqlite.exec("ROLLBACK TO near; RELEASE near")
+  }
+})
+
 test("CSV retries keep every occurrence across requests and only one activity per transaction", async () => {
   addAccount("csv")
   const addRule = sqlite.prepare("INSERT INTO rule (id, household_id, match, category_id, exclude) VALUES (?, 'hh', ?, 'cat-food', 0)")
