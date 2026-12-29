@@ -115,7 +115,7 @@ const aliases = registerHooks({
 
 const { bankLogos } = await import("../server/utils/bank-logos.ts")
 const { detectTransfers } = await import("../server/utils/transfers.ts")
-const { accountDetail, accountSummary, balanceHistory, listAccounts } = await import("../server/utils/accounts.ts")
+const { accountDetail, accountSummary, balanceHistory, dailyChanges, listAccounts } = await import("../server/utils/accounts.ts")
 const { listRules, listRuleSuggestions } = await import("../server/utils/rules.ts")
 const { createGoal, listGoals, updateGoal } = await import("../server/utils/goals.ts")
 const { moneyFlow } = await import("../server/utils/flow.ts")
@@ -401,6 +401,29 @@ test("only visible foreign balances need rates, and the same rates serve list, s
   assert.equal((await accountSummary(who, "usd")).balanceBaseMinor, 100)
   assert.equal((await accountDetail(who, "usd")).balanceBaseMinor, 100)
   assert.equal(fxReads.filter(base => base === "GBP").length, 1)
+})
+
+test("daily changes add up the latest 200 visible booked transactions of one account", async (t) => {
+  sqlite.exec("SAVEPOINT changes")
+  t.after(() => sqlite.exec("ROLLBACK TO changes; RELEASE changes"))
+  sqlite.exec(`DELETE FROM "transaction"`)
+  const day = (ago) => new Date(Date.now() - ago * 86_400_000).toISOString().slice(0, 10)
+  const insert = sqlite.prepare(`INSERT INTO "transaction" (id, household_id, account_id, dedupe_key, date, amount_minor, currency, description, status, excluded, hidden, created_at) VALUES (?, 'hh', 'acc-1', ?, ?, ?, 'EUR', 'Shop', ?, ?, ?, ?)`)
+  const add = (id, ago, amount, { status = "booked", excluded = 0, hidden = 0 } = {}) => insert.run(id, id, day(ago), amount, status, excluded, hidden, now)
+  const partner = { ...who, userId: "u2" }
+  add("a", 1, -100)
+  assert.deepEqual(await dailyChanges(who, "acc-1"), [])
+  add("b", 1, 30)
+  add("c", 3, -7, { hidden: 1 })
+  add("d", 2, 999, { status: "pending" })
+  add("e", 2, 999, { excluded: 1 })
+  add("f", 190, 999)
+  assert.deepEqual(await dailyChanges(who, "acc-1"), [{ date: day(1), amountMinor: -70 }, { date: day(3), amountMinor: -7 }])
+  assert.deepEqual(await dailyChanges(partner, "acc-1"), [{ date: day(1), amountMinor: -70 }])
+  sqlite.exec("UPDATE financial_account SET visibility = 'private'")
+  assert.deepEqual(await dailyChanges(partner, "acc-1"), [])
+  for (let index = 0; index < 250; index++) add(`many-${index}`, 0, 1)
+  assert.deepEqual(await dailyChanges(who, "acc-1"), [{ date: day(0), amountMinor: 200 }])
 })
 
 test("transfer pairing uses candidate currencies even when both accounts use another currency", async (t) => {

@@ -326,7 +326,7 @@ Every route requires a member (`requireMember`) unless noted. `scope` is `me` | 
 | `GET /api/overview` | `scope` | `Overview` |
 | `GET /api/accounts` | `scope`, `archived=1` | `AccountSummary[]` |
 | `POST /api/accounts` | `{ name, kind, currency, balanceMinor, visibility, institution? }` | `AccountSummary` (manual account) |
-| `GET /api/accounts/:id` | | `AccountDetail` |
+| `GET /api/accounts/:id` | | `AccountDetail` (`dailyChanges` to estimate the balance history from while it has under two days) |
 | `PATCH /api/accounts/:id` | `{ name?, kind?, visibility?, householdPermission?, includeInNetWorth?, archived?, balanceMinor? }` | `AccountSummary` |
 | `DELETE /api/accounts/:id` | | `{ ok }` (owner) |
 | `POST /api/accounts/:id/import` | `{ rows: [{ date, amount, description, counterparty? }] }` (amount in major units) | `{ added, skipped }` |
