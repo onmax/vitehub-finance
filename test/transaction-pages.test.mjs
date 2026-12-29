@@ -382,6 +382,11 @@ test("only visible matching amounts need rates, even beyond the first page", asy
     assert.equal(mixed.items[0].id, "local")
     assert.deepEqual(mixed.totals, { count: 2, excluded: 0, inMinor: 100, outMinor: 200 })
     assert.equal(rateReads.filter((base) => base === "GBP").length, 1)
+
+    sqlite.exec(`INSERT OR REPLACE INTO transaction_review (transaction_id, reviewed_at, revision)
+      SELECT id, 1, 'r' FROM "transaction" WHERE description <> 'Travel'`)
+    for (let i = 0; i < 9; i++) insAccount.run(`fx-${i}`, "u2", "Bank", "household", now)
+    assert.deepEqual((await searchTransactions(u2, { review: "needs-review", limit: 1 })).totals, mixed.totals)
   } finally {
     sqlite.exec("ROLLBACK TO fx; RELEASE fx")
   }
@@ -466,6 +471,67 @@ test("Needs review preserves pages and totals past 2048 rows with two and nine v
     assert.deepEqual((await walk(u1, filters)).ids, ["second", "first"])
   } finally {
     sqlite.exec("ROLLBACK TO history; RELEASE history")
+  }
+})
+
+test("the first Needs review page shares its matches with the totals without reading a private history", async () => {
+  sqlite.exec("SAVEPOINT queue")
+  try {
+    sqlite.exec(`DELETE FROM "transaction"`)
+    for (let i = 0; i < 9; i++) insAccount.run(`wide-${i}`, i % 2 ? "u1" : "u2", "Wide", "household", now)
+    const fill = (prefix, account, rows, date, { hidden = 0, excluded = 0, currency = "EUR" } = {}) => sqlite.exec(`WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n < ${rows})
+      INSERT INTO "transaction" (id, household_id, account_id, dedupe_key, date, amount_minor, currency, description, status, excluded, hidden, created_at)
+      SELECT '${prefix}-'||n, 'hh', ${account}, '${prefix}-'||n, ${date}, CASE n % 3 WHEN 0 THEN 100 ELSE -10 END, '${currency}', 'Row', 'booked', ${excluded}, ${hidden}, 1 FROM seq`)
+    const review = (where) => sqlite.exec(`INSERT OR IGNORE INTO transaction_review (transaction_id, reviewed_at, revision) SELECT id, 1, 'r' FROM "transaction" WHERE ${where}`)
+    const expected = (who, hideExcluded) => sqlite.prepare(`SELECT t.id, t.amount_minor amount, t.excluded FROM "transaction" t JOIN financial_account a ON a.id = t.account_id
+      WHERE (a.visibility = 'household' OR a.owner_id = ?1) AND (t.hidden = 0 OR a.owner_id = ?1)
+      AND NOT EXISTS (SELECT 1 FROM transaction_review r WHERE r.transaction_id = t.id AND r.reviewed_at IS NOT NULL) ORDER BY t.date DESC, t.id DESC`).all(who.userId)
+      .reduce((all, row) => {
+        if (!row.excluded || !hideExcluded) all.ids.push(row.id)
+        if (row.excluded) all.excluded++
+        else if (row.amount > 0) all.inMinor += row.amount
+        else all.outMinor -= row.amount
+        return all
+      }, { ids: [], inMinor: 0, outMinor: 0, excluded: 0 })
+    const check = async (label) => {
+      for (const who of [u1, u2]) for (const hideExcluded of [false, true]) {
+        const { ids, excluded, ...sums } = expected(who, hideExcluded)
+        const page = await searchTransactions(who, { review: "needs-review", hideExcluded, limit: 7 })
+        assert.deepEqual(page.items.map((row) => row.id), ids.slice(0, 7), `${label} ${who.userId}`)
+        assert.deepEqual(page.totals, { ...sums, count: ids.length, excluded: hideExcluded ? excluded : 0 }, `${label} ${who.userId}`)
+        assert.equal(!!page.nextCursor, ids.length > 7)
+      }
+    }
+    await check("no transactions")
+    fill("seen", "'wide-'||(n % 9)", 3000, "'2025-01-01'")
+    fill("secret", "'private-u2'", 9000, "'2026-01-01'")
+    review("id LIKE 'seen-%'")
+    await check("reviewed")
+    fill("skipped", "'wide-1'", 2, "'2024-01-01'", { excluded: 1 })
+    await check("only excluded rows open")
+    fill("old", "'wide-'||(n % 9)", 12, "'2024-0'||(1 + n % 3)||'-01'")
+    fill("gift", "'wide-1'", 4, "'2024-05-01'", { hidden: 1 })
+    fill("open-secret", "'private-u2'", 4, "'2024-06-01'")
+
+    queries.length = 0
+    await check("short queue")
+    const { sql, bound } = queries.find(({ sql }) => sql.includes("matches"))
+    assert.ok(bound.length <= 100)
+    let reads = 0
+    sqlite.function("track", (visibility) => {
+      reads++
+      return visibility
+    })
+    sqlite.prepare(sql.replaceAll('"financial_account"."visibility" =', 'track("financial_account"."visibility") =')).all(...bound)
+    assert.ok(reads < 3000, `${reads} access checks for 9000 private rows`)
+
+    fill("backlog", "'wide-'||(n % 9)", 4200, "'2023-01-01'")
+    await check("too many matches to share")
+    fill("new", "'wide-'||(n % 9)", 20, "'2026-02-01'")
+    await check("newest rows fill the page")
+    assert.deepEqual((await walk(u1, { review: "needs-review", limit: 200 })).ids, expected(u1).ids)
+  } finally {
+    sqlite.exec("ROLLBACK TO queue; RELEASE queue")
   }
 })
 
