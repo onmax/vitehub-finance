@@ -292,6 +292,18 @@ async function walletHistoryMissing(connectionId: string, horizon: string) {
   return !snapshots?.first || snapshots.first > (rows.first > horizon ? rows.first : horizon)
 }
 
+/** When the last sync that read everything started, and whether that was after the connection was last linked. */
+async function lastCompleteRun(connectionId: string) {
+  const [runs] = await db
+    .select({
+      at: sql<number | null>`max(case when ${syncRun.status} = 'succeeded' and ${syncRun.error} is null then ${syncRun.startedAt} end)`,
+      linkedAt: sql<number | null>`max(case when ${syncRun.trigger} = 'link' then ${syncRun.startedAt} end)`,
+    })
+    .from(syncRun)
+    .where(eq(syncRun.connectionId, connectionId))
+  return runs?.at ? { at: runs.at, sinceLink: runs.at >= (runs.linkedAt ?? 0) } : null
+}
+
 const retryable = (error: unknown) => !(error instanceof ProviderError) || error.code === "unavailable"
 
 /**
@@ -519,12 +531,17 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
     // A wallet reads its whole history (up to the crypto package's page caps) until it has it; then the last few days.
     const wallet = (WALLET_PROVIDERS as readonly string[]).includes(row.provider)
     const firstSince = dayString(started - 365 * DAY)
+    const bank = row.provider === "enable_banking"
+    // The connection's date moves on when only some of it was read. Its error stays until a sync reads everything, so
+    // after one, look up when that last happened: a wallet's history is read from there.
+    const retry = (wallet || bank) && !initial && row.lastError !== null
+    const complete = retry ? await lastCompleteRun(row.id) : null
     const since =
-      wallet && (await walletHistoryMissing(row.id, firstSince))
+      wallet && ((retry && !complete) || (await walletHistoryMissing(row.id, firstSince)))
         ? null
         : initial
           ? firstSince
-          : dayString(row.lastSyncedAt!.getTime() - 10 * DAY)
+          : dayString(Math.min(row.lastSyncedAt!.getTime(), (wallet && complete?.at) || Infinity) - 10 * DAY)
     const provider = providerFor(row.provider, { enableBanking: bankConfig() })
     const pendingPaymentIds = row.provider === "stripe"
       ? (await db.select({ externalId: transaction.externalId, date: transaction.date })
@@ -538,9 +555,9 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
           .map((entry) => entry.currency)
       : undefined
     // A bank account that fails keeps its own date while the ones beside it move the connection's on: the day of its last
-    // snapshot, which every good read writes, or none when it was never saved. The error stays until every account is
-    // read, so without one a missing account is one its owner deleted.
-    const bankRetry = row.provider === "enable_banking" && !initial && row.lastError !== null
+    // snapshot, which every good read writes, or none when it was never saved. A missing account is one its owner deleted
+    // when a sync has read every account since the bank was last linked.
+    const bankRetry = bank && retry
     const before = leaseId || bankRetry
       ? await db.select({
           externalId: financialAccount.externalId,
@@ -550,7 +567,7 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
         }).from(financialAccount).where(eq(financialAccount.connectionId, connectionId))
       : []
     const previousIds = new Set(before.map(account => account.externalId))
-    const neverRead = (externalId: string) => bankRetry && !previousIds.has(externalId)
+    const neverRead = (externalId: string) => bankRetry && !complete?.sinceLink && !previousIds.has(externalId)
     const lastReads = new Map(before.map((account) => [account.externalId, account.lastRead]))
     const accountSince = (externalId: string) => {
       if (neverRead(externalId)) return firstSince
@@ -601,6 +618,7 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
         failed(remote, errorMessage(error), providerMessageCode(error), !(error instanceof ProviderError))
       }
     }
+    const historyError = result.accounts.find((account) => account.historyError)?.historyError
     log.set({ sync: { added, touched: touched.length, failedAccounts: failures.length } })
     if (!touched.length && failures.length) throw new AccountsFailed(failures)
 
@@ -634,19 +652,21 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
       ? `Couldn't sync ${failures.length} of ${result.accounts.length} accounts. ${failures.map((failure) => failure.detail).join(" ")}`.slice(0, 500)
       : null
     if (partial) log.warn("Some accounts failed", { sync: { failures: loggable(failures) } })
+    const missed = partial ?? (historyError ? errorMessage(historyError).slice(0, 500) : null)
+    const missedCode = partial ? "providerPartial" : historyError ? providerMessageCode(historyError) : null
     await finish(
       {
         status: "active",
         lastSyncedAt: new Date(),
-        lastError: partial ? await englishError("providerPartial") : null,
-        lastErrorCode: partial ? "providerPartial" : null,
+        lastError: missedCode && (await englishError(missedCode)),
+        lastErrorCode: missedCode,
         ...(result.consentExpiresAt === undefined ? {} : { consentExpiresAt: result.consentExpiresAt }),
         ...(result.credentials === undefined ? {} : { credentials: await seal(result.credentials) }),
       },
-      { status: "succeeded", added, error: partial, errorCode: partial ? "providerPartial" : null },
+      { status: "succeeded", added, error: missed, errorCode: missedCode },
     )
     log.set({ sync: { status: "succeeded" } })
-    return { added, error: partial }
+    return { added, error: missed }
   } catch (error) {
     if (await discardObsoleteDelivery()) return { added: 0, error: null }
     if (error instanceof SyncLeaseBusy) throw error

@@ -1,7 +1,7 @@
 // Exchanges and wallets through @vitehub-finance/crypto: one `crypto` account per connection, its coins as holdings, and
 // for wallets with a public history, what moved in and out.
 import { connect, CryptoError, type ChainId, type CryptoTransaction, type ExchangeCredentials, type ExchangeId } from "@vitehub-finance/crypto"
-import { mapped, USER_AGENT, type FetchOptions, type ProviderCoinTransaction, type ProviderResult } from "./types"
+import { asProviderError, mapped, USER_AGENT, type FetchOptions, type ProviderCoinTransaction, type ProviderResult } from "./types"
 
 export interface WalletCredentials {
   address: string
@@ -71,11 +71,13 @@ export function cryptoProvider(id: ExchangeId | ChainId) {
     mapped(async () => {
       const provider = connect(id as ChainId, credentials as WalletCredentials, { userAgent: USER_AGENT })
       const holdings = await provider.balances()
-      // History is a bonus: when it fails the balance still lands, and the next sync looks back far enough to catch up.
+      // History is a bonus: when it fails the balance still lands, and the next sync looks back to the last time it was read.
+      let historyError: unknown
       const read =
         options && provider.transactions
           ? await provider.transactions({ since: options.since }).catch((error) => {
               console.warn(`[finance] ${provider.name} history unavailable`, errorCode(error))
+              historyError = asProviderError(error)
               return null
             })
           : null
@@ -99,6 +101,7 @@ export function cryptoProvider(id: ExchangeId | ChainId) {
             institution: provider.name,
             holdings: holdings.map(({ symbol, name, quantity }) => ({ symbol, name, quantity })),
             ...(staking && { staking }),
+            historyError,
             coinTransactions: (history ?? []).map(coinTransaction).filter((row) => row !== null),
             ...(history && {
               coinHistory: {

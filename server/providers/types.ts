@@ -66,6 +66,8 @@ export interface ProviderAccount {
    * walk back from today's holdings into a balance history. Left out when the history couldn't be read.
    */
   coinHistory?: CoinHistory
+  /** Why the history couldn't be read, when the balance still could. The next sync reads what this one missed. */
+  historyError?: unknown
   /**
    * Only with `holdings`: what the whole account was worth at the end of past days, by the provider's own count (a
    * broker's net asset value), for the engine to fill the balance chart's missing days with.
