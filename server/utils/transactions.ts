@@ -239,10 +239,17 @@ async function reviewQueue(who: Member, scope: Scope, limit: number, hideExclude
       .innerJoin(financialAccount, account).leftJoin(transactionReview, review)
       .where(and(shared, visible, open)).groupBy(transaction.date, transaction.currency),
   )
+  const packed = (sums: SQLWrapper) => sql`(select json_group_array(json_array(currency, in_minor, out_minor, count, excluded_count)) from ${sums})`
+  const sums = db.$with("sums", { json: sql<string>`json`.as("json") }).as(sql`select case when ${shared}
+    then ${packed(sql`(select currency, sum(in_minor) as in_minor, sum(out_minor) as out_minor, sum(count) as count, sum(excluded_count) as excluded_count from days group by currency)`)}
+    else ${packed(sumMatchRows({ account, visible }, open, true))} end as json`)
+
   // Keep a single account on its date index even with a long history.
   const household = db.select({ id: financialAccount.householdId }).from(financialAccount)
     .where(and(visibleAccounts(who, scope), or(notExists(outsideScope), exists(many)), exists(large))).limit(1).offset(1)
-  const plan = db.$with("plan", { household: sql<string | null>`household`.as("household") }).as(sql`select case when not ${shared} then ${household} end as household`)
+  // An empty totals array proves there are no open rows. Skip both page scans in that case.
+  const plan = db.$with("plan", { household: sql<string | null>`household`.as("household") }).as(sql`
+    select ${household} as household from sums where not ${shared} and json <> '[]'`)
   const householdId = sql`(select household from plan)`
 
   const ids = db.select({ id: transaction.id }).from(transaction)
@@ -252,7 +259,7 @@ async function reviewQueue(who: Member, scope: Scope, limit: number, hideExclude
   const reviewed = db.select({ id: transactionReview.transactionId }).from(transactionReview).where(and(review, isNotNull(transactionReview.reviewedAt)))
   const [byAccountPage, byDatePage] = [
     db.select({ id: transaction.id }).from(transaction).innerJoin(financialAccount, byAccount.account)
-      .where(and(sql`not ${shared} and ${householdId} is null`, byAccount.visible)),
+      .where(and(sql`exists (select 1 from plan where household is null)`, byAccount.visible)),
     db.select({ id: transaction.id }).from(transaction).innerJoin(financialAccount, account)
       .where(and(eq(transaction.householdId, householdId), visible, shown, notExists(reviewed))),
   ].map((page) => page.orderBy(...newestFirst).limit(limit + 1))
@@ -266,13 +273,8 @@ async function reviewQueue(who: Member, scope: Scope, limit: number, hideExclude
     select id from ${byDayPage}
     union all select id from ${byAccountPage} union all select id from ${byDatePage}`)
 
-  const packed = (sums: SQLWrapper) => sql`(select json_group_array(json_array(currency, in_minor, out_minor, count, excluded_count)) from ${sums})`
-  const sums = db.$with("sums", { json: sql<string>`json`.as("json") }).as(sql`select case when ${shared}
-    then ${packed(sql`(select currency, sum(in_minor) as in_minor, sum(out_minor) as out_minor, sum(count) as count, sum(excluded_count) as excluded_count from days group by currency)`)}
-    else ${packed(sumMatchRows({ account, visible }, open, true))} end as json`)
-
   // Totals come first so an empty page still has them.
-  const rows = await db.with(sparse, days, plan, page, sums)
+  const rows = await db.with(sparse, days, sums, plan, page)
     .select({ ...columns, sums: sums.json })
     .from(sums)
     .leftJoin(page, sql`true`)

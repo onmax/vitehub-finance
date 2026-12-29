@@ -474,6 +474,34 @@ test("Needs review preserves pages and totals past 2048 rows with two and nine v
   }
 })
 
+test("a fully reviewed history only needs the totals scan until a transaction reopens", async () => {
+  sqlite.exec("SAVEPOINT empty_queue")
+  try {
+    sqlite.exec(`INSERT OR REPLACE INTO transaction_review (transaction_id, reviewed_at, revision)
+      SELECT id, 1, 'r' FROM "transaction" WHERE account_id = 'shared'`)
+    const filters = { review: "needs-review", hideExcluded: true }
+    queries.length = 0
+    const empty = await searchTransactions(u1, filters)
+    assert.deepEqual(empty.items, [])
+    assert.equal(empty.totals.count, 0)
+    const { sql, bound } = queries.find(({ sql }) => sql.includes("newest_days"))
+    let reads = 0
+    sqlite.function("count_visible", (hidden) => {
+      reads++
+      return hidden
+    })
+    sqlite.prepare(sql.replaceAll('"transaction"."hidden" =', 'count_visible("transaction"."hidden") =')).all(...bound)
+    assert.equal(reads, expectedIds(u1).length)
+
+    await updateTransaction(u1, "t000", { reviewed: false })
+    const reopened = await searchTransactions(u1, filters)
+    assert.deepEqual(reopened.items.map(row => row.id), ["t000"])
+    assert.equal(reopened.totals.count, 1)
+  } finally {
+    sqlite.exec("ROLLBACK TO empty_queue; RELEASE empty_queue")
+  }
+})
+
 test("the first Needs review page shares its matches with the totals without reading a private history", async () => {
   sqlite.exec("SAVEPOINT queue")
   try {
