@@ -4,18 +4,13 @@ const from = defineModel<string>("from", { default: "" })
 const to = defineModel<string>("to", { default: "" })
 const open = ref(false)
 const draft = reactive({ from: from.value, to: to.value })
-watch(open, (value) => value && Object.assign(draft, { from: from.value, to: to.value }))
-
-const month = currentMonth()
-const lastMonth = addMonths(month, -1)
-const monthEnd = (value: string) => addDays(`${addMonths(value, 1)}-01`, -1)
-const presets = [
-  { get label() { return translate('thisMonth') }, from: `${month}-01`, to: "" },
-  { get label() { return translate('lastMonth') }, from: `${lastMonth}-01`, to: monthEnd(lastMonth) },
-  { get label() { return translate('last30Days') }, from: addDays(today(), -29), to: "" },
-  { get label() { return translate('last90Days') }, from: addDays(today(), -89), to: "" },
-  { get label() { return translate('thisYear') }, from: `${month.slice(0, 4)}-01-01`, to: "" },
-]
+// A tab can stay open past midnight, so the presets are as of the last time the popover opened.
+const presets = shallowRef(datePresets())
+watch(open, (value) => {
+  if (!value) return
+  Object.assign(draft, { from: from.value, to: to.value })
+  presets.value = datePresets()
+})
 
 function apply(range: { from: string; to: string }) {
   from.value = range.from
@@ -24,8 +19,8 @@ function apply(range: { from: string; to: string }) {
 }
 
 const label = computed(() => {
-  const preset = presets.find((item) => item.from === from.value && item.to === to.value)
-  if (preset) return preset.label
+  const preset = presets.value.find((item) => item.from === from.value && item.to === to.value)
+  if (preset) return translate(preset.key)
   if (from.value && to.value) return `${formatDay(from.value, { relative: false })} – ${formatDay(to.value, { relative: false })}`
   if (from.value) return translate('since2', { value1: formatDay(from.value, { relative: false }) })
   if (to.value) return translate('until', { value1: formatDay(to.value, { relative: false }) })
@@ -50,11 +45,11 @@ const active = computed(() => Boolean(from.value || to.value))
         <div class="grid grid-cols-2 gap-1">
           <UButton
             v-for="preset in presets"
-            :key="preset.label"
+            :key="preset.key"
             color="neutral"
             variant="ghost"
             size="sm"
-            :label="preset.label"
+            :label="$t(preset.key)"
             class="justify-start"
             @click="apply(preset)"
           />
