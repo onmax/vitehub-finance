@@ -9,6 +9,7 @@ const { data: rawFlow, status, error, refresh } = useScopedFetch<MoneyFlow | nul
   key: "flow",
   query: computed(() => ({ month: month.value })),
   default: () => null,
+  keep: true,
 })
 const flow = computed(() => rawFlow.value ? {
   ...rawFlow.value,

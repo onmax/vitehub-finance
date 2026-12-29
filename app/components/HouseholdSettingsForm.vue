@@ -47,7 +47,10 @@ async function save() {
     })
     const currencyChanged = state.currency !== me.value?.household.currency
     await refresh()
-    if (currencyChanged) await refreshNuxtData()
+    if (currencyChanged) {
+      forgetRecent()
+      await refreshNuxtData()
+    }
     notify.success(translate('householdSaved'))
   } catch (cause) {
     error.value = errorText(cause, translate('couldnTSaveTryAgain'))

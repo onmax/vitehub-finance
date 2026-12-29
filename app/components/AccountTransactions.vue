@@ -8,6 +8,7 @@ const { data, status, error, refresh } = useScopedFetch<TransactionPage | null>(
   unscoped: true,
   query: () => ({ account: props.accountId, excluded: "hide", limit: 12, totals: 0 }),
   default: () => null,
+  keep: true,
 })
 const { find } = useCategories()
 const items = computed(() => data.value?.items ?? [])

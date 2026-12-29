@@ -10,6 +10,7 @@ const { data: account, status, error, refresh } = useScopedFetch<AccountDetail |
   key: "account",
   unscoped: true,
   default: () => null,
+  keep: true,
 })
 useHead({ title: () => account.value?.name ?? translate('account') })
 

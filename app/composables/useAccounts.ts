@@ -7,6 +7,7 @@ export function useAccounts(options: { archived?: MaybeRefOrGetter<boolean> } = 
     key: "accounts",
     query: () => ({ archived: toValue(options.archived) ? 1 : undefined }),
     default: () => [],
+    keep: true,
   })
 }
 

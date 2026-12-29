@@ -9,11 +9,33 @@ export interface ScopedFetchOptions<T> {
   unscoped?: boolean
   immediate?: boolean
   lazy?: boolean
+  /**
+   * Show the last answer at once when someone comes back to it, while a fresh one loads. Only for views that just read:
+   * a list people edit or page through would lose that work when the fresh answer replaces the first.
+   */
+  keep?: boolean
+}
+
+/** Answers `keep` views show again, newest last: a few minutes old at most, and only for the person who got them. */
+interface Recent {
+  person: string | undefined
+  answers: Map<string, { data: unknown; at: number }>
+}
+const RECENT = "recent-answers"
+const RECENT_LIMIT = 24
+const RECENT_AGE = 5 * 60_000
+
+/** Lives in Nuxt's data, so `clearNuxtData()` (signing out, changing households) drops it with everything else. */
+function recentAnswers(nuxtApp: { payload: { data: Record<string, unknown> } }) {
+  const person = useAuthSession().user.value?.id
+  let recent = nuxtApp.payload.data[RECENT] as Recent | undefined
+  if (!recent || recent.person !== person) nuxtApp.payload.data[RECENT] = recent = { person, answers: new Map() }
+  return recent.answers
 }
 
 /**
  * `useFetch` for a view's data: adds `?scope=`, drops empty query values, and keys the cache by both, so a scope or
- * filter change refetches and switching back is instant. Lazy by default: pages render their skeletons at once.
+ * filter change refetches (and `keep` makes switching back instant). Lazy by default: pages render their skeletons at once.
  */
 export function useScopedFetch<T>(url: MaybeRefOrGetter<string>, options: ScopedFetchOptions<T>) {
   const scope = useScope()
@@ -23,10 +45,31 @@ export function useScopedFetch<T>(url: MaybeRefOrGetter<string>, options: Scoped
     return Object.fromEntries(entries) as Record<string, string | number | boolean>
   })
   const key = computed(() => `${options.key}:${toValue(url)}:${new URLSearchParams(query.value as Record<string, string>).toString()}`)
+  const nuxtApp = useNuxtApp()
+  async function load(signal: AbortSignal): Promise<T> {
+    if (!options.keep) return expectJson(await request<T>(toValue(url), { query: query.value, signal }))
+    const [asked, answers] = [key.value, recentAnswers(nuxtApp)]
+    try {
+      let data = expectJson(await request<T>(toValue(url), { query: query.value, signal }))
+      // Something changed while this was on its way, so it may hold the old data.
+      if (answers !== recentAnswers(nuxtApp) && asked === key.value && !signal.aborted) return load(signal)
+      // The same object when nothing changed, so the view already showing it doesn't draw again.
+      const last = answers.get(asked)?.data as typeof data
+      if (JSON.stringify(last) === JSON.stringify(data)) data = last
+      answers.delete(asked)
+      answers.set(asked, { data, at: Date.now() })
+      if (answers.size > RECENT_LIMIT) answers.delete(answers.keys().next().value!)
+      return data
+    } catch (error) {
+      // The server refused it (an account made private or deleted). A dropped connection says nothing about it.
+      if (errorStatus(error)) answers.delete(asked)
+      throw error
+    }
+  }
   // A reactive key: Nuxt fetches again whenever the scope or a filter changes it.
-  return useAsyncData(
+  const view = useAsyncData(
     key,
-    (_nuxtApp, { signal }) => request<T>(toValue(url), { query: query.value, signal }).then(expectJson),
+    (_nuxtApp, { signal }) => load(signal),
     {
       default: options.default ?? ((): T => undefined as T),
       lazy: options.lazy ?? true,
@@ -35,6 +78,18 @@ export function useScopedFetch<T>(url: MaybeRefOrGetter<string>, options: Scoped
       dedupe: "defer",
     },
   )
+  // After useAsyncData's own watcher, which moves `view` to the new key and starts its request.
+  if (options.keep)
+    watch(key, (next) => {
+      const recent = recentAnswers(nuxtApp).get(next)
+      if (recent && Date.now() - recent.at < RECENT_AGE) view.data.value = recent.data as T
+    }, { immediate: true, flush: "sync" })
+  return view
+}
+
+/** Forgets what `keep` views would show again: call it once something changed. `refreshStems` does. */
+export function forgetRecent() {
+  clearNuxtData(RECENT)
 }
 
 /** $fetch without Nitro's route typing, which can't resolve a URL that's only known at runtime. */
@@ -52,6 +107,7 @@ export function expectJson<T>(value: T): T {
 /** Refreshes every cached request whose key starts with one of `stems` ("accounts", "overview"…). */
 export function refreshStems(...stems: string[]) {
   const nuxtApp = useNuxtApp()
+  forgetRecent()
   const keys = Object.keys(nuxtApp.payload.data).filter((key) => stems.some((stem) => key === stem || key.startsWith(`${stem}:`)))
   return refreshNuxtData(keys)
 }
