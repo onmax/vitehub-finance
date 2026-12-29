@@ -1,11 +1,13 @@
-import { and, count, desc, eq, inArray, isNull, ne, type SQL } from "drizzle-orm"
+import { and, count, desc, eq, exists, inArray, isNull, ne, type SQL } from "drizzle-orm"
 import type { RequestLogger } from "evlog"
 import { db } from "vite-hub/database"
 import { category, financialAccount, householdSettings, member, rule, transaction, user as users } from "../databases/default"
 import { isDemo, isDemoPerson } from "../demo/mode"
 import { classify, costUsd, type AiCategory, type Usage } from "./ai-categorize-core"
 import { routeFor, type Route } from "./ai-gateway"
+import { writeBatches } from "./batch"
 import { writableTransactions } from "./categorize"
+import { chunks } from "./finance-lifecycle"
 import type { Member } from "./identity"
 
 /** Rows asked about per call of the one-off action, so a request stays well inside a Worker's time. */
@@ -127,24 +129,29 @@ export async function categorizeWithAi(householdId: string, rows: AiRows, option
   const byCategory = new Map<string, string[]>()
   for (const decision of decisions)
     if (decision.categoryId) byCategory.set(decision.categoryId, [...(byCategory.get(decision.categoryId) ?? []), decision.id])
-  let categorized = 0
-  for (const [categoryId, ids] of byCategory)
-    for (let index = 0; index < ids.length; index += 90) {
-      // Still uncategorized and unlocked: someone may have picked a category while Jev was answering.
-      const updated = await db
+  // Someone may have deleted a category while Jev was answering: its rows wait for next time, and the rest is saved.
+  const kept = (id: string) => exists(db.select({ id: category.id }).from(category).where(eq(category.id, id)))
+  // Still uncategorized and unlocked: someone may have picked a category while Jev was answering.
+  const filed = [...byCategory].flatMap(([categoryId, ids]) =>
+    chunks(ids).map((part) =>
+      db
         .update(transaction)
         .set({ categoryId, categorySource: "ai", aiCheckedAt: now })
-        .where(and(inArray(transaction.id, ids.slice(index, index + 90)), isNull(transaction.categoryId), eq(transaction.categoryLocked, false), options.delivery?.current))
-        .returning({ id: transaction.id })
-      categorized += updated.length
-    }
+        .where(and(inArray(transaction.id, part), isNull(transaction.categoryId), eq(transaction.categoryLocked, false), kept(categoryId), options.delivery?.current))
+        .returning({ id: transaction.id }),
+    ),
+  )
   // Unsure rows keep Jev's guess for the transaction's details, grouped so each guess is one update.
   const byGuess = new Map<string | null, string[]>([[null, [...unsent]]])
   for (const decision of decisions)
     if (!decision.categoryId) byGuess.set(decision.guessId, [...(byGuess.get(decision.guessId) ?? []), decision.id])
-  for (const [aiGuessId, ids] of byGuess)
-    for (let index = 0; index < ids.length; index += 90)
-      await db.update(transaction).set({ aiCheckedAt: now, aiGuessId }).where(and(inArray(transaction.id, ids.slice(index, index + 90)), options.delivery?.current))
+  const checked = [...byGuess].flatMap(([aiGuessId, ids]) =>
+    chunks(ids).map((part) =>
+      db.update(transaction).set({ aiCheckedAt: now, aiGuessId }).where(and(inArray(transaction.id, part), aiGuessId ? kept(aiGuessId) : undefined, options.delivery?.current)),
+    ),
+  )
+  const saved = await writeBatches([...filed, ...checked])
+  const categorized = saved.slice(0, filed.length).flat().length
 
   log(options.log, route, usage, { asked: decisions.length, categorized, durationMs: Date.now() - started })
   const [left] = await db

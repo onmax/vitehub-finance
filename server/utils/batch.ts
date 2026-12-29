@@ -5,12 +5,14 @@ import { db } from "vite-hub/database"
 
 const BATCH_STATEMENTS = 100
 
-/** Runs independent writes as one D1 round trip per 100 statements; each batch is one transaction. */
+/** Runs independent writes as one D1 round trip per 100 statements; each batch is one transaction. Returns each write's result. */
 export async function writeBatches(writes: Array<BatchItem<"sqlite">>) {
+  const results: unknown[] = []
   for (let index = 0; index < writes.length; index += BATCH_STATEMENTS) {
     const [first, ...rest] = writes.slice(index, index + BATCH_STATEMENTS)
-    await db.batch([first!, ...rest])
+    results.push(...(await db.batch([first!, ...rest])))
   }
+  return results
 }
 
 /** INSERT … SELECT for a queued write. Keep Drizzle's JSON and timestamp encoders and let omitted columns use their defaults. */
