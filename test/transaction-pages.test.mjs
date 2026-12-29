@@ -61,6 +61,8 @@ const mocks = {
   "vite-hub/kv": "export const kv = globalThis.__TX_PAGES_MOCK__.kv;",
   "vite-hub/cache": "export const defineCachedFunction = () => async (base) => { globalThis.__TX_PAGES_MOCK__.rateReads.push(base); return { at: Date.now(), rates: { EUR: 2, [base]: 1 } } };",
   "vite-hub/env": "export const useServerEnv = () => ({ enableBanking: {}, finance: {}, coingecko: {} });",
+  "vite-hub/mcp": "export const defineMcpTool = (tool) => tool;",
+  "../../utils/identity": "export const requireMember = async (event) => event.who;",
   "evlog": "export const log = { warn() {}, info() {}, error() {} }; export const createLogger = () => log;",
 }
 
@@ -84,6 +86,7 @@ const aliases = registerHooks({
 })
 
 const { bulkUpdateTransactions, searchTransactions, undoTransactionBulk, updateTransaction } = await import("../server/utils/transactions.ts")
+const { default: searchTool } = await import("../server/mcp/tools/search_transactions.ts")
 aliases.deregister()
 
 const now = Date.now()
@@ -151,6 +154,68 @@ test("a cursor page lets the database seek to the cursor's date", async () => {
   const rows = queries.find((query) => query.sql.includes('order by "transaction"."date" desc'))
   const plan = sqlite.prepare(`EXPLAIN QUERY PLAN ${rows.sql}`).all(...rows.bound).map((row) => row.detail).join("\n")
   assert.match(plan, /SEARCH transaction USING INDEX [^\n]*date<\?/)
+})
+
+const callSearch = async (who, args) => {
+  queries.length = 0
+  const { content, structuredContent } = await searchTool.handler(args, { event: { who: { ...who, via: "agent" } } })
+  const sums = queries.filter(({ sql }) => sql.includes("count(*)")).length
+  return { ...structuredContent, ids: structuredContent.items.map((item) => item.id), summary: content[0].text.split("\n")[0], sums }
+}
+
+test("an agent reading every page sums the ledger once and sees each visible row in order", async () => {
+  for (const who of [u1, u2]) {
+    const { totals } = await searchTransactions(who, { limit: 1 })
+    const ids = []
+    let cursor, first
+    do {
+      const page = await callSearch(who, { scope: "household", limit: 7, cursor })
+      assert.equal(page.sums, first ? 0 : 1)
+      first ??= page
+      assert.deepEqual(page.totals, totals)
+      assert.equal(page.summary, first.summary)
+      ids.push(...page.ids)
+      cursor = page.nextCursor
+    } while (cursor)
+    assert.deepEqual(ids, expectedIds(who))
+  }
+})
+
+test("an agent's cursor only repeats totals for the same person, filters, accounts and ten minutes", async (t) => {
+  const args = { scope: "household", limit: 7 }
+  const { nextCursor: cursor } = await callSearch(u2, args)
+  const again = await callSearch(u2, { ...args, cursor })
+  // A page sent again after a dropped connection is the same page.
+  assert.deepEqual(await callSearch(u2, { ...args, cursor }), again)
+  const fresh = async (who, change = {}, sent = cursor) => {
+    const page = await callSearch(who, { ...args, ...change, cursor: sent })
+    assert.equal(page.sums, 1)
+    const { cursor: _, ...filters } = { ...args, ...change }
+    assert.deepEqual(page.totals, (await searchTransactions(who, filters)).totals)
+    return page
+  }
+  await fresh(u1)
+  await fresh(u2, { scope: "me" })
+  await fresh(u2, { from: "2026-03-02" })
+  await fresh(u2, { account: "shared" })
+  // Cursors from before they carried totals, and damaged ones, keep their place.
+  const position = cursor.split(".")[0]
+  assert.deepEqual((await fresh(u2, {}, position)).ids, again.ids)
+  assert.deepEqual((await fresh(u2, {}, cursor.replace(/\.\d+/, ".x"))).ids, again.ids)
+
+  const now = Date.now()
+  t.mock.method(Date, "now", () => now + 10 * 60 * 1000 + 1)
+  const later = await fresh(u2)
+  assert.equal((await callSearch(u2, { ...args, cursor: later.nextCursor })).sums, 0)
+  t.mock.restoreAll()
+
+  sqlite.exec("SAVEPOINT unshared; UPDATE financial_account SET visibility = 'private' WHERE id = 'shared'")
+  try {
+    const page = await fresh(u2)
+    assert.ok(page.items.every((item) => item.accountId === "private-u2"))
+  } finally {
+    sqlite.exec("ROLLBACK TO unshared; RELEASE unshared")
+  }
 })
 
 test("assigned pages and totals look up open assignments by id and respect visibility", async () => {

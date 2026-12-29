@@ -15,7 +15,7 @@ forkable, deployable to Cloudflare or any Node host.
 - ViteHub (`vite-hub/*`): `database` (Drizzle on SQLite: D1 on Cloudflare, a libsql file on Node and in `nuxt dev`),
   `kv`, `schedule`, `queue` (Cloudflare only, see `#dispatch`), `auth` (Better Auth), `email` (the `log` driver when the build has no provider; `email.canSend` tells which), `env`.
 - Better Auth 1.7.14 with `organization` (households), `passkey`, `twoFactor`, `magicLink`, `apiKey`, `lastLoginMethod`,
-  `jwt` + `oauthProvider` (MCP OAuth). Client: `useNuxtApp().$auth` (app/plugins/auth.ts).
+  `jwt` + `oauthProvider` (MCP OAuth). Client: `useNuxtApp().$auth` (app/plugins/auth.ts), with its options in app/auth.client.ts.
 - Nuxt UI 4 themed like shadcn/ui (app/assets/css/main.css, app/app.config.ts), VueUse, Lucide icons (`i-lucide-*`).
 - valibot for input validation.
 - ViteHub MCP (`vitehub.mcp` in nuxt.config.ts) serves `/mcp`: one `defineMcpTool` per file in `server/mcp/tools/`,
