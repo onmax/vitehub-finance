@@ -3,7 +3,7 @@ import { db } from "vite-hub/database"
 import { category, financialAccount, householdSettings, transaction, user as users } from "../databases/default"
 import { householdCurrency } from "./accounts"
 import { writeBatches } from "./batch"
-import { addDays, todayIso } from "./dates"
+import { addDays, daysBetween, todayIso } from "./dates"
 import { converterTo } from "./fx"
 import { looksLikeTransfer, PAIR_DAYS, pairTransfers } from "./transfers-core"
 
@@ -45,23 +45,8 @@ export async function transferCategory(householdId: string) {
   return id
 }
 
-/**
- * Marks moves between the household's own accounts as transfers, so they leave spending, income, budgets, and the
- * forecast: an outflow and the inflow it became on another account share a `transferId`, and rows that say they are
- * such a move (a currency exchange, a top-up, a broker deposit) get the transfer category on their own. Rows someone
- * categorized by hand are never touched. Runs after every sync and import; safe to run again.
- *
- * `added` is the first and last date of rows just imported: only those can form new pairs, so rows too far from them to
- * pair are not read. The nightly run still covers the whole window.
- */
-export async function detectTransfers(householdId: string, currentDelivery?: SQL, added?: { from: string; to: string }) {
-  const start = windowStart()
-  const near = added && addDays(added.from, -PAIR_DAYS)
-  const eligible = and(
-    transferEligible(near && near > start ? near : start),
-    added && added.to < todayIso() ? lte(transaction.date, addDays(added.to, PAIR_DAYS)) : undefined,
-  )
-  const transfers = await transferCategory(householdId)
+/** The household's rows between two dates that may still become transfers, and the pairs among them. */
+async function findPairs(householdId: string, transfers: string, from: string, to?: string) {
   const rows = await db
     .select({
       id: transaction.id,
@@ -80,8 +65,7 @@ export async function detectTransfers(householdId: string, currentDelivery?: SQL
     .from(transaction)
     .innerJoin(financialAccount, eq(financialAccount.id, transaction.accountId))
     .innerJoin(users, eq(users.id, financialAccount.ownerId))
-    .where(and(eq(transaction.householdId, householdId), eligible))
-  if (!rows.length) return { paired: 0, marked: 0 }
+    .where(and(eq(transaction.householdId, householdId), transferEligible(from), to ? lte(transaction.date, to) : undefined))
 
   // A hidden row pairs like a private account's: only with its owner's own accounts, so no one else's row turns into
   // a transfer because of it.
@@ -90,7 +74,37 @@ export async function detectTransfers(householdId: string, currentDelivery?: SQL
     .map((row) => ({ ...row, private: row.visibility === "private" || row.hidden, transfer: row.categoryId === transfers }))
   const mixed = candidates.some((row) => row.currency !== candidates[0]!.currency)
   const toBase = mixed ? await converterTo(await householdCurrency(householdId)) : (minor: number) => minor
-  const pairs = pairTransfers(candidates, toBase)
+  return { candidates, pairs: pairTransfers(candidates, toBase) }
+}
+
+/**
+ * Marks moves between the household's own accounts as transfers, so they leave spending, income, budgets, and the
+ * forecast: an outflow and the inflow it became on another account share a `transferId`, and rows that say they are
+ * such a move (a currency exchange, a top-up, a broker deposit) get the transfer category on their own. Rows someone
+ * categorized by hand are never touched. Runs after every sync and import; safe to run again.
+ *
+ * `added` is the first and last date of rows just imported: only days close enough to pair with them are read, and more
+ * while a pair sits next to unread days, whose rows may be the better match. The nightly run covers the whole window.
+ */
+export async function detectTransfers(householdId: string, currentDelivery?: SQL, added?: { from: string; to: string }) {
+  const transfers = await transferCategory(householdId)
+  const start = windowStart()
+  // Reading most of the window and then the rest would cost more than reading it once.
+  const near = added && daysBetween(added.from, added.to) <= WINDOW_DAYS / 2 ? added : undefined
+  let found: Awaited<ReturnType<typeof findPairs>>
+  let settled: boolean
+  let margin = PAIR_DAYS
+  do {
+    const before = near && addDays(near.from, -margin)
+    const from = before && before > start ? before : start
+    const to = near && near.to < todayIso() ? addDays(near.to, margin) : undefined
+    found = await findPairs(householdId, transfers, from, to)
+    const first = from > start ? addDays(from, PAIR_DAYS) : from
+    const last = to && addDays(to, -PAIR_DAYS)
+    settled = found.pairs.every((pair) => [pair.out, pair.in].every((row) => row.date >= first && (!last || row.date <= last)))
+    margin *= 8
+  } while (!settled)
+  const { candidates, pairs } = found
   const writes = pairs.map((pair) =>
     db
       .update(transaction)

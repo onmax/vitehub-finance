@@ -489,6 +489,54 @@ test("an import pairs its rows without reading the household's other months", as
   }
 })
 
+test("an import leaves a waiting transfer to its closer match just outside the imported dates", async () => {
+  sqlite.exec("SAVEPOINT chain")
+  try {
+    sqlite.exec(`UPDATE "transaction" SET excluded = 1`)
+    for (const id of ["chain-new", "chain-a", "chain-b"]) addAccount(id)
+    // Older rows an earlier check never matched. Each middle row can pair with the import or with the row past it.
+    addTx("early-out", "chain-a", dayAgo(36), -5000, "Transfer to my savings")
+    addTx("early-in", "chain-b", dayAgo(33), 5000, "Deposit")
+    addTx("late-out", "chain-a", dayAgo(17), -6000, "Transfer to my savings")
+    addTx("late-in", "chain-b", dayAgo(15), 6000, "Deposit")
+    const rows = [{ date: dayAgo(30), amount: -50, description: "Transfer to my savings" }, { date: dayAgo(20), amount: 60, description: "Deposit" }]
+    await importRows({ id: "chain-new", householdId: "hh", currency: "EUR" }, rows, { set() {}, warn: assert.fail }, who)
+    const pairs = sqlite.prepare(`SELECT group_concat(id) AS ids FROM (SELECT id, transfer_id FROM "transaction" WHERE account_id LIKE 'chain-%' AND transfer_id IS NOT NULL ORDER BY id) GROUP BY transfer_id ORDER BY ids`).all()
+    assert.deepEqual(pairs.map((row) => row.ids), ["early-in,early-out", "late-in,late-out"])
+  } finally {
+    sqlite.exec("ROLLBACK TO chain; RELEASE chain")
+  }
+})
+
+test("the nightly run pairs what a failed check left in a household without connections", async () => {
+  sqlite.exec("SAVEPOINT failed")
+  const prepare = d1Client.prepare
+  try {
+    sqlite.exec(`UPDATE "transaction" SET excluded = 1`)
+    addAccount("manual-a")
+    addAccount("manual-b")
+    addTx("waiting", "manual-b", dayAgo(40), 5000, "Deposit")
+    const account = { id: "manual-a", householdId: "hh", currency: "EUR" }
+    const rows = [{ date: dayAgo(40), amount: -50, description: "Transfer to my savings" }]
+    const warnings = []
+    d1Client.prepare = (query) => {
+      if (query.includes('"category"."kind"')) throw new Error("database dropped")
+      return prepare(query)
+    }
+    assert.deepEqual(await importRows(account, rows, { set() {}, warn: (message) => warnings.push(message) }, who), { added: 1, skipped: 0 })
+    d1Client.prepare = prepare
+    assert.deepEqual(warnings, ["Transfer detection failed"])
+    assert.deepEqual(await importRows(account, rows, { set() {}, warn: assert.fail }, who), { added: 0, skipped: 1 })
+    const waiting = () => sqlite.prepare(`SELECT transfer_id AS t FROM "transaction" WHERE id = 'waiting'`).get().t
+    assert.equal(waiting(), null)
+    for (const { householdId } of await transferHouseholds()) await detectTransfers(householdId)
+    assert.ok(waiting())
+  } finally {
+    d1Client.prepare = prepare
+    sqlite.exec("ROLLBACK TO failed; RELEASE failed")
+  }
+})
+
 test("CSV retries keep every occurrence across requests and only one activity per transaction", async () => {
   addAccount("csv")
   const addRule = sqlite.prepare("INSERT INTO rule (id, household_id, match, category_id, exclude) VALUES (?, 'hh', ?, 'cat-food', 0)")
