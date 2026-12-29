@@ -122,6 +122,19 @@ export function addMonths(month: string, months: number) {
   return toDay(date).slice(0, 7)
 }
 
+/** The quick ranges of a date filter as of `day`. Ask again when the filter opens: a tab outlives its day. */
+export function datePresets(day = today()) {
+  const month = day.slice(0, 7)
+  const lastMonth = addMonths(month, -1)
+  return [
+    { key: "thisMonth", from: `${month}-01`, to: "" },
+    { key: "lastMonth", from: `${lastMonth}-01`, to: addDays(`${month}-01`, -1) },
+    { key: "last30Days", from: addDays(day, -29), to: "" },
+    { key: "last90Days", from: addDays(day, -89), to: "" },
+    { key: "thisYear", from: `${month.slice(0, 4)}-01-01`, to: "" },
+  ] as const
+}
+
 /** "just now", "5 min ago", "3 hours ago", "2 days ago"; older than a week reads as a date. */
 export function timeAgo(value: string | Date | null | undefined) {
   if (!value) return translate("never")
