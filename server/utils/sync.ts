@@ -410,6 +410,9 @@ async function resumeRun(id: string) {
   return run ?? null
 }
 
+// Use the same SQLite clock that issued the lease. A write can reach D1 after the last ownership check.
+const leaseValid = (lease: Lease) => sql`(julianday('now') - 2440587.5) * 86400000 < ${lease.expiresAt.getTime()}`
+
 /** Starts the run the dispatch saved, or a new one for inline syncs and retries. */
 async function startRun(connectionId: string, trigger: SyncTrigger, queuedId: string | undefined, inlineLease?: Lease) {
   let retryId: string | undefined
@@ -431,7 +434,7 @@ async function startRun(connectionId: string, trigger: SyncTrigger, queuedId: st
     const startedAt = new Date()
     const keys = ["id", "connectionId", "trigger", "status", "startedAt"] as const
     const values = { id, connectionId, trigger, status: "running" as const, startedAt }
-    const valid = sql`(julianday('now') - 2440587.5) * 86400000 < ${inlineLease.expiresAt.getTime()}`
+    const valid = leaseValid(inlineLease)
     const insert = db.insert(syncRun, ...keys).select(guardedRows(syncRun, keys, [values], valid)).returning({ id: syncRun.id })
     const [, inserted] = await db.batch([
       db.delete(syncRun).where(and(eq(syncRun.connectionId, connectionId), like(syncRun.id, "inline:%"), eq(syncRun.status, "running"), valid)),
@@ -465,8 +468,10 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
   const { id: runId, startedAt } = run
   // The lease lookup can race a redelivery. Commit both updates together only while this
   // delivery still owns the running row. A lost commit response must never undo success.
-  const running = and(eq(syncRun.id, runId), eq(syncRun.status, "running"), eq(syncRun.startedAt, startedAt))
-  const ownsRun = exists(db.select({ id: syncRun.id }).from(syncRun).where(running))
+  // Separate queued requests own different rows, so the old row alone cannot fence a late write.
+  const valid = queuedRunId && lease ? leaseValid(lease) : undefined
+  const running = and(eq(syncRun.id, runId), sql`${syncRun.status} = 'running'`, eq(syncRun.startedAt, startedAt))
+  const ownsRun = exists(db.select({ id: syncRun.id }).from(syncRun).where(and(running, valid)))
   // A reconnect replaces the sealed credentials on the same connection id. The lease alone
   // cannot tell whether the provider answered for the link the person still has.
   const sameLink = and(
@@ -488,9 +493,10 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
   }
   async function finish(connectionChanges: Partial<typeof connection.$inferInsert>, outcome: Partial<typeof syncRun.$inferInsert>) {
     const update = db.update(connection).set(connectionChanges).where(and(eq(connection.id, connectionId), ownsRun))
-    const complete = db.update(syncRun).set({ ...outcome, finishedAt: new Date() }).where(running)
+    const complete = db.update(syncRun).set({ ...outcome, finishedAt: new Date() }).where(and(running, valid)).returning({ id: syncRun.id })
     // Drop an obsolete attempt before a successful sync can rotate its own credentials.
-    await db.batch([db.delete(syncRun).where(and(running, notExists(link))), update, complete])
+    const [, , completed] = await db.batch([db.delete(syncRun).where(and(running, notExists(link))), update, complete])
+    if (valid && !completed.length) await checkLease()
   }
 
   // A redelivery of this same run gets a different lease. Check before applying the response
