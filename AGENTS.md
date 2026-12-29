@@ -167,7 +167,8 @@ handler that skips the sync must delete that run. After starting a sync, refresh
 
 A manual or scheduled sync holds the lease `sync:<connection id>` from ViteHub's `useLeases()` while it runs, so of two at once only
 one runs; it frees the lease when it ends (or the lease lapses after 15 minutes for queued runs and 10 minutes inline). `POST /api/connections/:id/sync`
-answers 409 while the lease is held. Rate limits use ViteHub's `requireRateLimit` with literal `limit` and `window` at the
+answers 409 while the lease is held. AI categories hold `ai-categorize:<household id>` for each round, so two rounds never pay for
+the same rows; the next one waits up to a minute. Rate limits use ViteHub's `requireRateLimit` with literal `limit` and `window` at the
 call site (ViteHub reads them at build time; Cloudflare windows are `10s` or `1m`) and `message: TOO_MANY_TRIES` with its
 code (server/utils/error-codes.ts), so the browser translates the 429.
 

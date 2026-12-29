@@ -1142,6 +1142,7 @@
   "errorNoSuchRule": "No such rule.",
   "errorTheAiServiceDidnTAnswerTryAgainIn": "The AI service didn't answer. Try again in a minute.",
   "errorAiCategoriesAreTurnedOffForThisHouseholdTurn": "AI categories are turned off for this household. Turn them on in Settings.",
+  "errorAiIsAlreadyCategorizing": "AI is already categorizing this household's transactions. Try again in a minute.",
   "errorDatesMustBeYyyyMmDd": "Dates must be YYYY-MM-DD.",
   "errorEveryRowNeedsADescription": "Every row needs a description.",
   "errorNoRowsToImport": "No rows to import.",

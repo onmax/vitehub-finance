@@ -1,6 +1,7 @@
 import { and, count, desc, eq, exists, inArray, isNull, ne, type SQL } from "drizzle-orm"
 import type { RequestLogger } from "evlog"
-import { db } from "vite-hub/database"
+import { db, useLeases } from "vite-hub/database"
+import type { Lease } from "vite-hub/runtime"
 import { category, financialAccount, householdSettings, member, rule, transaction, user as users } from "../databases/default"
 import { isDemo, isDemoPerson } from "../demo/mode"
 import { classify, costUsd, type AiCategory, type Usage } from "./ai-categorize-core"
@@ -43,6 +44,38 @@ interface AiOutcome {
 
 type Log = Pick<RequestLogger, "set" | "warn">
 
+interface Options {
+  limit: number
+  log?: Log
+  delivery?: { current: SQL; checkLease: () => Promise<void> }
+}
+
+/** Seconds a round's lease lasts when its server died. A slow round renews it before it asks for more. */
+const LEASE_TTL = 120
+/** Seconds to wait for the household's other round before giving up. */
+const LEASE_WAIT = 60
+
+/** Another round is still asking about this household's rows. */
+export class AiBusy extends Error {
+  constructor() {
+    super("AI is already categorizing this household's transactions.")
+  }
+}
+
+/**
+ * One round at a time per household: rows are only marked once their answers are saved, so a second round (the button
+ * pressed again after a dropped connection, another member, a sync) would pay for the same ones. It waits its turn instead.
+ */
+async function acquireRound(householdId: string): Promise<Lease> {
+  for (const deadline = Date.now() + LEASE_WAIT * 1000; ; ) {
+    const [error, lease] = await useLeases().acquire(`ai-categorize:${householdId}`, { ttl: LEASE_TTL })
+    if (error) throw error
+    if (lease) return lease
+    if (Date.now() >= deadline) throw new AiBusy()
+    await new Promise((resolve) => setTimeout(resolve, 500))
+  }
+}
+
 /**
  * Which rows may go to Jev, and so to whoever runs the AI gateway:
  *
@@ -68,16 +101,23 @@ function allowedRows(rows: AiRows, route: Route): SQL {
  * whose request failed stay unmarked for next time.
  *
  * Nothing happens without a key (the household's or the server's, server/utils/ai-gateway.ts), for the demo's household,
- * or when the household turned it off. The log gets the route, counts, token usage, and cost, never the transactions' text.
+ * or when the household turned it off. Throws `AiBusy` when it can't get its turn (`acquireRound`). The log gets the route,
+ * counts, token usage, and cost, never the transactions' text.
  */
-export async function categorizeWithAi(householdId: string, rows: AiRows, options: {
-  limit: number
-  log?: Log
-  delivery?: { current: SQL; checkLease: () => Promise<void> }
-}): Promise<AiOutcome | null> {
+export async function categorizeWithAi(householdId: string, rows: AiRows, options: Options): Promise<AiOutcome | null> {
   if (await demoHousehold(householdId)) return null
   const route = await routeFor(householdId)
   if (!route) return null
+  const lease = await acquireRound(householdId)
+  try {
+    return await round(householdId, rows, route, lease, options)
+  } finally {
+    await lease.release()
+  }
+}
+
+async function round(householdId: string, rows: AiRows, route: Route, lease: Lease, options: Options): Promise<AiOutcome | null> {
+  // Read after the wait: someone may have turned AI off meanwhile.
   const [settings] = await db
     .select({ aiCategorize: householdSettings.aiCategorize })
     .from(householdSettings)
@@ -116,10 +156,14 @@ export async function categorizeWithAi(householdId: string, rows: AiRows, option
     await db.select({ name: users.name }).from(member).innerJoin(users, eq(users.id, member.userId)).where(eq(member.organizationId, householdId))
   ).map((row) => row.name)
 
+  const beforeAsk = async () => {
+    await options.delivery?.checkLease()
+    if (lease.expiresAt.getTime() - Date.now() < (LEASE_TTL * 1000) / 2) await lease.renew()
+  }
   const started = Date.now()
   let result: Awaited<ReturnType<typeof classify>>
   try {
-    result = await classify(batch, categories, { gateway: route.gateway, names, beforeAsk: options.delivery?.checkLease })
+    result = await classify(batch, categories, { gateway: route.gateway, names, beforeAsk })
   } catch (error) {
     options.log?.warn("AI categories failed", { ai: { ...where(route), error: error instanceof Error ? error.message : String(error) } })
     throw error
@@ -150,7 +194,9 @@ export async function categorizeWithAi(householdId: string, rows: AiRows, option
       db.update(transaction).set({ aiCheckedAt: now, aiGuessId }).where(and(inArray(transaction.id, part), aiGuessId ? kept(aiGuessId) : undefined, options.delivery?.current)),
     ),
   )
-  const saved = await writeBatches([...filed, ...checked])
+  const writes = [...filed, ...checked]
+  // The answers are paid for, so a save that fails gets a second try. Each batch saves whole or not at all.
+  const saved = await writeBatches(writes).catch(() => writeBatches(writes))
   const categorized = saved.slice(0, filed.length).flat().length
 
   log(options.log, route, usage, { asked: decisions.length, categorized, durationMs: Date.now() - started })

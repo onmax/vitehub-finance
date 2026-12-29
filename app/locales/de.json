@@ -1209,6 +1209,7 @@
   "errorNoSuchRule": "Diese Regel gibt es nicht.",
   "errorTheAiServiceDidnTAnswerTryAgainIn": "Der KI-Dienst hat nicht geantwortet. Versuch es in einer Minute erneut.",
   "errorAiCategoriesAreTurnedOffForThisHouseholdTurn": "KI-Kategorien sind für diesen Haushalt deaktiviert. Aktiviere sie in den Einstellungen.",
+  "errorAiIsAlreadyCategorizing": "Die KI kategorisiert die Umsätze dieses Haushalts schon. Versuche es in einer Minute noch einmal.",
   "errorDatesMustBeYyyyMmDd": "Datumswerte müssen das Format JJJJ-MM-TT haben.",
   "errorEveryRowNeedsADescription": "Jede Zeile braucht eine Beschreibung.",
   "errorNoRowsToImport": "Keine Zeilen zum Importieren.",
