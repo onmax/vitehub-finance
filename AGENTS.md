@@ -158,7 +158,7 @@ person. A new step goes in all three. Any docs page also answers as Markdown, at
 balances, holdings, and transactions (`server/providers/*`); new transactions dedupe on `(accountId, dedupeKey)` and
 get categories from rules, or the transfer category when the provider marks them `transfer`; balances snapshot daily;
 `detectTransfers` (server/utils/transfers.ts) pairs moves between the household's accounts and gives them the transfer
-category, so they leave spending (a sync looks near the days it fetched, the daily run at the whole 400 days); `detectRecurring` (server/utils/recurring.ts) runs on the touched accounts. The daily
+category, so they leave spending (over 400 days; the daily run does that once per household, then its syncs look only near the days they fetched); `detectRecurring` (server/utils/recurring.ts) runs on the touched accounts. The daily
 Schedule (`server/schedules/daily.ts`) dispatches every active connection through `#dispatch`.
 
 On Cloudflare the dispatch (`server/dispatch/queue.ts`) saves the `sync_run` as `running` before it queues the message and

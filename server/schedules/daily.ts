@@ -105,15 +105,25 @@ async function daily(scheduledAt: Date, log: RequestLogger) {
   )
 
   // Pairs moves between accounts again, so rows imported or recategorized since yesterday can still pair.
-  for (const { householdId } of await transferHouseholds())
-    await step(() => detectTransfers(householdId))
+  // A household whose check failed, or every one when they couldn't be listed, gets it again with each of its syncs.
+  let listed = false
+  const unswept = new Set<string>()
+  await step(async () => {
+    const households = await transferHouseholds()
+    listed = true
+    for (const { householdId } of households)
+      await step(() => detectTransfers(householdId).catch((error) => {
+        unswept.add(householdId)
+        throw error
+      }))
+  })
 
   // Silver and other assets typed into a manual account follow today's price.
   await step(() => revalueManualHoldings())
 
   // Connections in `error` retry too: most errors (a bank or an API down) pass. Expired ones wait for their owner.
-  const active = await db.select({ id: connection.id }).from(connection).where(and(inArray(connection.status, ["active", "error"]), real))
-  for (const { id } of active) await step(() => dispatchSync(id, "schedule"))
+  const active = await db.select({ id: connection.id, householdId: connection.householdId }).from(connection).where(and(inArray(connection.status, ["active", "error"]), real))
+  for (const { id, householdId } of active) await step(() => dispatchSync(id, "schedule", listed && !unswept.has(householdId)))
 
   log.set({ schedule: { dispatched: active.length, failures: errors.length } })
   // One failure never stops the run, and the run itself succeeds; the event says what failed.

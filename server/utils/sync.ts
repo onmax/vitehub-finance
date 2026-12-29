@@ -349,9 +349,10 @@ const loggable = (failures: AccountFailure[]) => failures.map(({ accountId, code
  * Each run is one wide event (`action: "sync"`), whether a request, the Queue, or the daily Schedule started it: the
  * connection, provider, trigger, accounts, rows added, duration, and the failure's codes and account ids.
  *
- * `queuedRunId` is the run the Queue's dispatch already saved (server/dispatch/queue.ts).
+ * `queuedRunId` is the run the Queue's dispatch already saved (server/dispatch/queue.ts). `swept` means the daily run
+ * just checked the household's whole window for transfers, so this sync only checks near the days it fetches.
  */
-export async function syncConnection(connectionId: string, trigger: SyncTrigger, queuedRunId?: string) {
+export async function syncConnection(connectionId: string, trigger: SyncTrigger, queuedRunId?: string, swept = false) {
   const log = createLogger({ action: "sync", sync: { connectionId, trigger } })
   // Scheduled and manual syncs share one fetch. Linking needs to fetch the new credentials.
   const [leaseError, lease] = trigger !== "link"
@@ -372,7 +373,7 @@ export async function syncConnection(connectionId: string, trigger: SyncTrigger,
       }
       return { added: 0, error: null }
     }
-    return await runSync(connectionId, trigger, log, queuedRunId, lease)
+    return await runSync(connectionId, trigger, log, swept, queuedRunId, lease)
   } catch (error) {
     log.set({ sync: { retry: true } })
     throw error
@@ -460,7 +461,7 @@ async function startRun(connectionId: string, trigger: SyncTrigger, queuedId: st
   return { id, startedAt }
 }
 
-async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestLogger, queuedRunId?: string, lease?: Lease) {
+async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestLogger, swept: boolean, queuedRunId?: string, lease?: Lease) {
   const [row] = await db.select().from(connection).where(eq(connection.id, connectionId)).limit(1)
   // Deleted meanwhile, still waiting for its bank, or removed: nothing to do.
   if (!row || row.provider === "manual" || row.status === "pending" || row.status === "revoked") {
@@ -628,14 +629,18 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
         if (error instanceof SyncLeaseBusy) throw error
         log.warn(`${name} failed`, { sync: { failedStep: name, stepError: errorMessage(error) } })
       })
-    // Every day the provider answered for, not only new rows: a retry gets the same days again, so it also pairs what an
-    // attempt that died before this step had already saved.
+    // After the daily check of the whole household, only the days the provider answered for can hold something new. Not
+    // just new rows: a retry gets the same days again, so it also pairs what an attempt that died here had saved.
     const dates = result.accounts
       .flatMap((account) => [...(account.transactions ?? []), ...(account.coinTransactions ?? [])].map((entry) => entry.date))
       .filter(isDate)
       .sort()
-    if (touched.length && dates.length)
-      await step("Transfer detection", () => detectTransfers(row.householdId, context.currentDelivery, { from: dates[0]!, to: dates.at(-1)! }))
+    const detectAll = () => detectTransfers(row.householdId, context.currentDelivery)
+    if (touched.length && !swept) await step("Transfer detection", detectAll)
+    else if (touched.length && dates.length)
+      // The connections after this one won't look at everything again, so a dropped check gets its second try here.
+      await step("Transfer detection", () =>
+        detectTransfers(row.householdId, context.currentDelivery, { from: dates[0]!, to: dates.at(-1)! }).catch(detectAll))
     // AI after rules and transfers, for what they left uncategorized; recurring detection then sees its categories. Never
     // hidden rows, nor a private account's through the household's key (`AiRows` in ai-categorize.ts).
     if (touched.length)

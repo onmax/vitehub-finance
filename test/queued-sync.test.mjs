@@ -23,10 +23,12 @@ const statement = (sql, bound = []) => ({
   },
   raw: async () => {
     if (sql.startsWith('insert into "financial_account"')) await world.beforeAccountInsert?.()
+    const readsTransfers = sql.includes('"user"."name"') && sql.includes('"transaction"."transfer_id" is null')
+    if (readsTransfers && world.dropTransferReads-- > 0) throw new Error("Database dropped")
     const prepared = sqlite.prepare(sql)
     prepared.setReturnArrays(true)
     const rows = prepared.all(...bound)
-    if (sql.includes('"user"."name"') && sql.includes('"transaction"."transfer_id" is null')) world.transferRows += rows.length
+    if (readsTransfers) world.transferRows += rows.length
     return rows
   },
   all: async () => ({ results: sqlite.prepare(sql).all(...bound), success: true, meta: {} }),
@@ -112,13 +114,13 @@ const { default: queue } = await import("../server/queues/sync.ts")
 const { default: status } = await import("../server/api/sync/status.get.ts")
 Object.assign(mocks, {
   "vite-hub/schedule": "export const defineSchedule = x => x",
-  "#dispatch": "export const dispatchSync = async () => {}",
+  "#dispatch": "export const dispatchSync = async (id, _, swept) => { globalThis.__QUEUED_SYNC__.dispatched?.push([id, swept]) }",
   "../demo/seed": "export const seedDemo = async () => {}",
   "../utils/translate": mocks["./translate"],
   "../utils/connections": "export const errorMessage = String; export const knownOrigin = async () => { globalThis.__QUEUED_SYNC__.origins++; return 'https://example.invalid' }",
   "../utils/mail": "export const sendEmail = message => globalThis.__QUEUED_SYNC__.send(message)",
   "../utils/holdings": "export const revalueManualHoldings = async () => {}",
-  "../utils/transfers": "export const transferHouseholds = async () => []; export const detectTransfers = async () => {}",
+  "../utils/transfers": "export const transferHouseholds = async () => globalThis.__QUEUED_SYNC__.sweep?.() ?? []; export const detectTransfers = async id => { if (id === 'broken') throw new Error('Database dropped') }",
 })
 const { default: daily } = await import("../server/schedules/daily.ts")
 hooks.deregister()
@@ -148,7 +150,7 @@ async function deliveryAction(body, attempts) {
 }
 
 beforeEach(() => {
-  Object.assign(world, { route: null, messages: [], sendError: undefined, bank: async () => ({ accounts: [] }) })
+  Object.assign(world, { route: null, messages: [], sendError: undefined, dropTransferReads: 0, transferRows: 0, bank: async () => ({ accounts: [] }) })
   sqlite.exec("DELETE FROM connection; INSERT INTO connection (id, household_id, owner_id, provider, name, status, credentials) VALUES ('c1', 'hh', 'u1', 'kraken', 'Kraken', 'active', 'sealed')")
 })
 
@@ -627,7 +629,7 @@ test("delayed transfer detection cannot overwrite a category chosen during the r
   assert.equal(sqlite.prepare(`SELECT count(*) n ${categoryRows} AND category_id = 'manual' AND transfer_id IS NULL`).get().n, 92)
 })
 
-test("a sync checks transfers only near the days it fetched, and a retry pairs what a crashed attempt saved", async () => {
+test("a sync after the daily check looks for transfers only near the days it fetched, and a retry pairs what a crashed attempt saved", async () => {
   const dayAgo = (days) => new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10)
   const row = (dedupeKey, days, amountMinor, description) => ({ dedupeKey, date: dayAgo(days), amountMinor, currency: "EUR", description })
   const account = (externalId, transactions) => ({ externalId, name: externalId, kind: "checking", currency: "EUR", balanceMinor: 0, transactions })
@@ -640,7 +642,7 @@ test("a sync checks transfers only near the days it fetched, and a retry pairs w
 
   // The worker dies right after saving the payment, before it looks for transfers.
   world.bank = async () => ({ accounts: [account("current", [row("out", 6, -5000, "Transfer to my savings")])] })
-  await dispatchSync("c1", "schedule")
+  await dispatchSync("c1", "schedule", true)
   const [message] = world.messages
   world.afterBatch = async () => {
     if (!sqlite.prepare(`SELECT 1 FROM "transaction" WHERE dedupe_key = 'out'`).get()) return
@@ -659,6 +661,32 @@ test("a sync checks transfers only near the days it fetched, and a retry pairs w
   // Two rows, read again with more days because the deposit is older than anything this sync fetched.
   assert.ok(world.transferRows <= 4, `older months stay unread, got ${world.transferRows} rows`)
 })
+
+for (const [trigger, swept, dropped, pairs] of [
+  ["manual", false, 0, true],
+  ["schedule", false, 0, true],
+  ["schedule", true, 0, false],
+  ["schedule", true, 1, true],
+]) {
+  test(`a ${trigger} sync ${swept ? "after" : "without"} the daily check${dropped ? " whose first look is dropped" : ""} ${pairs ? "pairs" : "leaves"} an older transfer`, async () => {
+    const date = (days) => new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10)
+    const account = (transactions) => ({ externalId: "a", name: "A", kind: "checking", currency: "EUR", balanceMinor: 0, transactions })
+    world.bank = async () => ({ accounts: [account([])] })
+    await inlineSync("c1", "schedule")
+    // What a failed check or an edit leaves behind: two older rows that could pair and don't.
+    sqlite.exec(`INSERT INTO financial_account (id, household_id, owner_id, name, kind, currency) VALUES ('other-${trigger}', 'hh', 'u1', 'Other', 'savings', 'EUR') ON CONFLICT DO NOTHING;
+      DELETE FROM "transaction" WHERE id IN ('older-out', 'older-in');
+      INSERT INTO "transaction" (id, household_id, account_id, dedupe_key, date, amount_minor, currency, description)
+      SELECT 'older-out', 'hh', id, 'older-out', '${date(90)}', -7000, 'EUR', 'Transfer to my savings' FROM financial_account WHERE connection_id = 'c1'
+      UNION ALL SELECT 'older-in', 'hh', 'other-${trigger}', 'older-in', '${date(89)}', 7000, 'EUR', 'Deposit'`)
+    // The bank brings nothing at all, except where the short look has to happen to be dropped.
+    if (dropped) world.bank = async () => ({ accounts: [account([{ dedupeKey: "coffee", date: date(1), amountMinor: -300, currency: "EUR", description: "Coffee" }])] })
+    world.dropTransferReads = dropped
+    await inlineSync("c1", trigger, swept)
+    const paired = sqlite.prepare(`SELECT count(DISTINCT transfer_id) n FROM "transaction" WHERE id IN ('older-out', 'older-in')`).get().n
+    assert.equal(paired, pairs ? 1 : 0)
+  })
+}
 
 for (const [sure, count] of [[true, 101], [false, 101], [true, 60], [false, 60]]) {
   test(`a delayed AI ${sure ? "category" : "guess"} preserves the retry's ${count} answers and stops asking`, async () => {
@@ -1192,4 +1220,20 @@ test("daily reminds only due owners, retries failed sends and skips the origin l
   assert.equal((await daily.handler({ scheduledAt })).failures, 0)
   assert.equal(world.origins, 2)
   assert.equal(recipients.length, 1)
+})
+
+test("only a household whose daily transfer check worked gets short checks from its syncs", async () => {
+  sqlite.exec(`
+    INSERT INTO organization (id, name, slug, created_at) VALUES ('broken', 'Broken', 'broken', 0);
+    INSERT INTO connection (id, household_id, owner_id, provider, name, status) VALUES ('c2', 'broken', 'u1', 'kraken', 'B', 'active');
+  `)
+  const run = async (sweep) => {
+    Object.assign(world, { sweep, dispatched: [] })
+    const { failures } = await daily.handler({ scheduledAt: new Date() })
+    return { failures, dispatched: world.dispatched.sort() }
+  }
+  assert.deepEqual(await run(() => [{ householdId: "broken" }, { householdId: "hh" }]), { failures: 1, dispatched: [["c1", true], ["c2", false]] })
+  // Households that can't be listed used to stop every sync of the day.
+  assert.deepEqual(await run(() => { throw new Error("Database dropped") }), { failures: 1, dispatched: [["c1", false], ["c2", false]] })
+  world.sweep = undefined
 })
