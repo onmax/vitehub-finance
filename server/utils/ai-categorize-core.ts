@@ -201,10 +201,10 @@ export const costUsd = (usage: Pick<Usage, "inputTokens">) => (usage.inputTokens
 /**
  * Asks Jev about every row, a few batches at a time, and returns the decisions it could make, plus the rows there was
  * nothing to ask about (`unsent`: no amount, or fewer than two categories to choose from). A batch whose request fails
- * yields no decisions (its rows stay as they were, to try again later); when every batch fails, the last error is
+ * yields no decisions (its rows stay as they were, to try again later); when none answers, the last error is
  * thrown.
  */
-export async function classify(rows: AiRow[], categories: AiCategory[], options: { gateway: AiGateway<{ ask: true }>; beforeAsk?: () => Promise<void>; names?: string[]; batchSize?: number }) {
+export async function classify(rows: AiRow[], categories: AiCategory[], options: { gateway: AiGateway<{ ask: true }>; beforeAsk?: () => Promise<boolean>; names?: string[]; batchSize?: number }) {
   const batches = buildBatches(rows, categories, options)
   const usage: Usage = { calls: 0, failedCalls: 0, inputTokens: 0, outputTokens: 0 }
   const decisions: Decision[] = []
@@ -213,8 +213,8 @@ export async function classify(rows: AiRow[], categories: AiCategory[], options:
   const worker = async () => {
     while (next < batches.length) {
       const batch = batches[next++]!
-      // Losing the sync lease stops the run, unlike a failed gateway request.
-      if (options.beforeAsk) await options.beforeAsk()
+      // Losing the sync lease throws and stops the run, unlike a failed gateway request. False keeps the answers so far.
+      if (options.beforeAsk && !(await options.beforeAsk())) return
       try {
         // ViteHub retries 429s and 5xx itself, and reports each request's model and tokens.
         const [error, answers] = await options.gateway.ask(batch.state, batch.questions, { onUsage: (record) => count(usage, record) })
@@ -229,7 +229,7 @@ export async function classify(rows: AiRow[], categories: AiCategory[], options:
     }
   }
   await Promise.all(Array.from({ length: Math.min(CONCURRENCY, batches.length) }, worker))
-  if (batches.length && usage.failedCalls === batches.length) throw failure
+  if (failure && !decisions.length) throw failure
   const sent = new Set(batches.flatMap((batch) => batch.rows.map((row) => row.id)))
   return { decisions, usage, unsent: rows.filter((row) => !sent.has(row.id)).map((row) => row.id) }
 }
