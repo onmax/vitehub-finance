@@ -75,9 +75,13 @@ const accountItems = computed<NavigationMenuItem[]>(() =>
         },
   ),
 )
+// A long list fills in after the first paint, except up to the group that starts open: the menu reads that when it mounts.
+// It redraws every item each time it grows, so the rest comes at once.
+const drawn = useDrawnRows(() => accountGroups.value.map((group) => group.key), Infinity)
+const drawnItems = computed(() => accountItems.value.slice(0, Math.max(drawn.value, accountGroups.value.findIndex((group) => group.key === openGroup.value) + 1)))
 const main = computed(() =>
   MAIN_PAGES.map((page) =>
-    page.to === "/accounts" && accountItems.value.length ? { ...toItem(page), children: accountItems.value, defaultOpen: inAccounts.value } : toItem(page),
+    page.to === "/accounts" && drawnItems.value.length ? { ...toItem(page), children: drawnItems.value, defaultOpen: inAccounts.value } : toItem(page),
   ),
 )
 const mainKey = computed(() => `${accountItems.value.length > 0}-${inAccounts.value}-${openGroup.value}`)
