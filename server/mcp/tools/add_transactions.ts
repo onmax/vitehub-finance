@@ -35,13 +35,14 @@ const Checked = v.object({ ...NewAccount.entries, name: Name, currency: Currency
 export default defineMcpTool({
   title: "Add transactions",
   description:
-    "Adds transactions the user gave you, such as rows read from a bank or broker statement the app can't import, to an account the user may edit, or to a new manual account it creates for them (pass newAccount instead of account). Amounts are in the account's currency, major units, negative for money out. Rows already in the account (same date, amount, and description) are skipped, so sending a statement twice adds nothing. Household rules, transfer detection, and recurring detection run on the new rows. Only add what the user asked for.",
-  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    "Adds transactions the user gave you, such as rows read from a bank or broker statement the app can't import, to an account the user may edit, or to a new manual account it creates for them (pass newAccount instead of account). Amounts are in the account's currency, major units, negative for money out. Rows already in the account (same date, amount, and description) are skipped, so it's safe to send the same rows again with the same account id. newAccount isn't safe to send again: every call creates another account. If its answer is lost or is a server error, the account may exist: read get_finances view accounts, ask the user which one is new (don't pick it by a similar name or rows), and send the same rows with its id as account. Use newAccount again only if the user confirms the account wasn't created. Household rules, transfer detection, and recurring detection run on the new rows. Only add what the user asked for.",
+  // Not idempotent: the same newAccount call twice makes two accounts.
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
   input: toolInput(
     v.object({
       agent: WriterAgent,
       account: v.optional(v.pipe(v.string(), v.description("Account id from get_finances view accounts. Leave out with newAccount."))),
-      newAccount: v.optional(v.pipe(NewAccount, v.description("Create a manual account owned by the user and add the rows to it."), Checked)),
+      newAccount: v.optional(v.pipe(NewAccount, v.description("Create a manual account owned by the user and add the rows to it. Every call creates another one, so send later rows, or the same rows again, with the new account's id as account."), Checked)),
       rows: v.pipe(
         v.array(Row),
         v.minLength(1),

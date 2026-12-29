@@ -82,6 +82,10 @@ const mocks = {
   "vite-hub/kv": "export const kv = globalThis.__BULK_BATCH_MOCK__.kv;",
   "vite-hub/cache": "export const defineCachedFunction = () => async (base) => ({ at: Date.now(), rates: { [base]: 1, EUR: 1 } });",
   "vite-hub/env": "export const useServerEnv = () => ({ enableBanking: {}, finance: {}, coingecko: {} });",
+  "evlog/nitro/v3": "export const useLogger = () => ({ set() {}, warn() {} });",
+  "vite-hub/mcp": "export const defineMcpTool = (tool) => tool;",
+  "../../utils/identity": "export const requireMember = async () => ({ userId: 'u1', householdId: 'hh', role: 'owner', via: 'agent' });",
+  "../../demo/mode": "export const refuseDemoPerson = () => {};",
   "evlog": "export const log = { warn() {}, info() {}, error() {} }; export const createLogger = () => log;",
 }
 
@@ -114,6 +118,9 @@ const { remapReviewCategories } = await import("../server/utils/finance-lifecycl
 const { listForecastPlans } = await import("../server/utils/forecast-plans.ts")
 const { categorizeWithAi } = await import("../server/utils/ai-categorize.ts")
 const { importRows, ImportRows } = await import("../server/utils/import.ts")
+const { default: addTransactions } = await import("../server/mcp/tools/add_transactions.ts")
+const { default: getFinances } = await import("../server/mcp/tools/get_finances.ts")
+const { MCP_INSTRUCTIONS } = await import("../server/mcp/info.ts")
 const { csvBatches, mapCsvRows, suggestCsvMapping } = await import("../app/utils/csv.ts")
 const { parse } = await import("valibot")
 aliases.deregister()
@@ -577,6 +584,56 @@ test("CSV retries keep every occurrence across requests and only one activity pe
     FROM "transaction" t JOIN transaction_activity a ON a.transaction_id = t.id
     WHERE t.account_id = 'csv' AND a.user_id = 'u1' AND json_extract(a.event, '$.subject') = t.id AND json_extract(a.event, '$.action') = 'imported'`).get()
   assert.deepEqual({ ...stats }, { n: 5001, ids: 5001, coffees: 3, filed: 5000, edits: 1 })
+})
+
+test("a lost answer to a new account is recovered with its id, never by sending newAccount again", async () => {
+  assert.equal(addTransactions.annotations.idempotentHint, false)
+  assert.match(addTransactions.description, /newAccount isn't safe to send again/)
+  assert.match(MCP_INSTRUCTIONS, /newAccount call is lost, don't send it again/)
+
+  const call = async (tool, input) => {
+    const { value, issues } = await tool.input["~standard"].validate(input)
+    assert.equal(issues, undefined)
+    return (await tool.handler(value, { event: {} })).structuredContent
+  }
+  const listed = async () => (await call(getFinances, { view: "accounts" })).accounts.map((account) => account.id)
+  const stored = (id) => sqlite.prepare('SELECT count(*) n FROM "transaction" WHERE account_id = ?').get(id).n
+  const rows = Array.from({ length: 5 }, (_, i) => ({ date: "2026-04-01", amount: -1 - i, description: `Lost ${i}` }))
+  const newAccount = { name: "Lost answer", currency: "eur", kind: "savings" }
+
+  // The user already has an account with the same name and rows. Recovery must leave it alone.
+  const twin = (await call(addTransactions, { newAccount, rows })).account.id
+  for (const saved of [0, 2, 5]) {
+    const before = await listed()
+    const batch = d1Client.batch
+    try {
+      // The account is always saved. With 0 rows the import fails first; otherwise the answer is lost after the commit.
+      if (saved === 0) d1Client.batch = async () => { throw new Error("import failed") }
+      const lost = call(addTransactions, { newAccount, rows: rows.slice(0, saved || rows.length) })
+      if (saved === 0) await assert.rejects(lost, /import failed|Failed query/)
+      else await lost
+    } finally {
+      d1Client.batch = batch
+    }
+    const created = (await listed()).filter((id) => !before.includes(id))
+    assert.equal(created.length, 1)
+    const [account] = created // The user confirms this id.
+    assert.equal(stored(account), saved)
+
+    const { added, skipped } = await call(addTransactions, { account, rows })
+    assert.deepEqual({ added, skipped }, { added: 5 - saved, skipped: saved })
+    const again = await call(addTransactions, { account, rows })
+    assert.deepEqual({ added: again.added, skipped: again.skipped }, { added: 0, skipped: 5 })
+    assert.equal(stored(account), 5)
+    assert.equal(stored(twin), 5)
+    assert.equal((await listed()).length, before.length + 1)
+  }
+
+  // Why the guidance exists: the same newAccount call again makes another account with its own copy of the rows.
+  const before = await listed()
+  await call(addTransactions, { newAccount, rows })
+  await call(addTransactions, { newAccount, rows })
+  assert.equal((await listed()).length, before.length + 2)
 })
 
 test("confirmRecurring saves many payments at once and keeps each account's permissions", async () => {
