@@ -628,7 +628,14 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
         if (error instanceof SyncLeaseBusy) throw error
         log.warn(`${name} failed`, { sync: { failedStep: name, stepError: errorMessage(error) } })
       })
-    if (touched.length) await step("Transfer detection", () => detectTransfers(row.householdId, context.currentDelivery))
+    // Every day the provider answered for, not only new rows: a retry gets the same days again, so it also pairs what an
+    // attempt that died before this step had already saved.
+    const dates = result.accounts
+      .flatMap((account) => [...(account.transactions ?? []), ...(account.coinTransactions ?? [])].map((entry) => entry.date))
+      .filter(isDate)
+      .sort()
+    if (touched.length && dates.length)
+      await step("Transfer detection", () => detectTransfers(row.householdId, context.currentDelivery, { from: dates[0]!, to: dates.at(-1)! }))
     // AI after rules and transfers, for what they left uncategorized; recurring detection then sees its categories. Never
     // hidden rows, nor a private account's through the household's key (`AiRows` in ai-categorize.ts).
     if (touched.length)

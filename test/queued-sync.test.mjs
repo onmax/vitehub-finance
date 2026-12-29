@@ -25,7 +25,9 @@ const statement = (sql, bound = []) => ({
     if (sql.startsWith('insert into "financial_account"')) await world.beforeAccountInsert?.()
     const prepared = sqlite.prepare(sql)
     prepared.setReturnArrays(true)
-    return prepared.all(...bound)
+    const rows = prepared.all(...bound)
+    if (sql.includes('"user"."name"') && sql.includes('"transaction"."transfer_id" is null')) world.transferRows += rows.length
+    return rows
   },
   all: async () => ({ results: sqlite.prepare(sql).all(...bound), success: true, meta: {} }),
   run: async () => {
@@ -623,6 +625,39 @@ test("delayed transfer detection cannot overwrite a category chosen during the r
   assert.deepEqual(retry, ["ack"])
   assert.deepEqual(late, [900])
   assert.equal(sqlite.prepare(`SELECT count(*) n ${categoryRows} AND category_id = 'manual' AND transfer_id IS NULL`).get().n, 92)
+})
+
+test("a sync checks transfers only near the days it fetched, and a retry pairs what a crashed attempt saved", async () => {
+  const dayAgo = (days) => new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10)
+  const row = (dedupeKey, days, amountMinor, description) => ({ dedupeKey, date: dayAgo(days), amountMinor, currency: "EUR", description })
+  const account = (externalId, transactions) => ({ externalId, name: externalId, kind: "checking", currency: "EUR", balanceMinor: 0, transactions })
+  const paired = () => sqlite.prepare(`SELECT t.dedupe_key k FROM "transaction" t JOIN financial_account a ON a.id = t.account_id
+    WHERE a.connection_id = 'c1' AND t.transfer_id IS NOT NULL ORDER BY 1`).all().map(({ k }) => k)
+  const history = Array.from({ length: 200 }, (_, i) => row(`old-${i}`, 60 + i, -100 - i, "Shop"))
+  const deposit = row("in", 9, 5000, "Deposit")
+  world.bank = async () => ({ accounts: [account("savings", [...history, deposit])] })
+  await inlineSync("c1", "schedule")
+
+  // The worker dies right after saving the payment, before it looks for transfers.
+  world.bank = async () => ({ accounts: [account("current", [row("out", 6, -5000, "Transfer to my savings")])] })
+  await dispatchSync("c1", "schedule")
+  const [message] = world.messages
+  world.afterBatch = async () => {
+    if (!sqlite.prepare(`SELECT 1 FROM "transaction" WHERE dedupe_key = 'out'`).get()) return
+    world.afterBatch = undefined
+    sqlite.exec("UPDATE vitehub_leases SET expires_at = 0")
+    throw new Error("Worker crashed")
+  }
+  await deliveryAction(message, 1)
+  assert.equal(sqlite.prepare(`SELECT count(*) n FROM "transaction" WHERE dedupe_key = 'out'`).get().n, 1)
+  assert.deepEqual(paired(), [])
+
+  world.transferRows = 0
+  sqlite.exec("DELETE FROM vitehub_leases")
+  assert.deepEqual(await deliveryAction(message, 2), ["ack"])
+  assert.deepEqual(paired(), ["in", "out"])
+  // Two rows, read again with more days because the deposit is older than anything this sync fetched.
+  assert.ok(world.transferRows <= 4, `older months stay unread, got ${world.transferRows} rows`)
 })
 
 for (const [sure, count] of [[true, 101], [false, 101], [true, 60], [false, 60]]) {

@@ -83,8 +83,9 @@ async function findPairs(householdId: string, transfers: string, from: string, t
  * such a move (a currency exchange, a top-up, a broker deposit) get the transfer category on their own. Rows someone
  * categorized by hand are never touched. Runs after every sync and import; safe to run again.
  *
- * `added` is the first and last date of rows just imported: only days close enough to pair with them are read, and more
- * while a pair sits next to unread days, whose rows may be the better match. The nightly run covers the whole window.
+ * `added` is the first and last date of rows just synced or imported: only days close enough to pair with them are read,
+ * and more while a pair sits next to unread days, whose rows may be the better match. The nightly run covers the whole
+ * window.
  */
 export async function detectTransfers(householdId: string, currentDelivery?: SQL, added?: { from: string; to: string }) {
   const transfers = await transferCategory(householdId)
