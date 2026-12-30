@@ -543,6 +543,9 @@ for (const [label, priorKey, reference] of [
       { id: original.id, amount_minor: -325, note: "Keep this" },
     ])
     if (reference) assert.equal(bankRows()[0].dedupe_key, `bank:${reference}`)
+    accounts.acc[0].transaction_id = "rotated"
+    assert.equal(await sync(), true)
+    assert.deepEqual(bankRows().map(row => row.id), [original.id])
   })
 }
 
@@ -563,6 +566,7 @@ test("a repeated bank detail id cannot claim a purchase already matched in the r
 })
 
 for (const [label, other] of [
+  ["merchant", { ...bankCharge("lunch", "shared"), creditor: { name: "Deli" }, remittance_information: ["Lunch"] }],
   ["amount", { ...bankCharge("shoes", "shared", "42.00"), remittance_information: ["Shoes"] }],
   ["currency", bankCharge("usd", "shared", "3.25", "USD")],
   ["date", { ...bankCharge("earlier", "shared"), booking_date: date(1) }],
@@ -574,7 +578,7 @@ for (const [label, other] of [
     assert.equal(await sync(), true)
     const original = bankRows()
     assert.equal(original.length, 2)
-    assert.ok(original.every(row => row.dedupe_key.startsWith("h:")))
+    assert.equal(original.filter(row => row.dedupe_key === "bank:shared").length, 1)
     accounts.acc.reverse()
     assert.equal(await sync(), true)
     assert.deepEqual(bankRows(), original)
@@ -714,4 +718,32 @@ test("fresh twin bank charges without references count twice on every read", asy
   accounts.acc = [bankCharge("changed"), bankCharge("changed")]
   assert.equal(await sync(), true)
   assert.deepEqual(bankRows(), original)
+})
+
+for (const overlap of [true, false]) {
+  test(`shared references survive changing sync windows (overlap=${overlap})`, async () => {
+    const first = bankCharge("first", "shared")
+    const second = { ...bankCharge("second", "shared"), booking_date: date(1) }
+    const accounts = { acc: [first] }
+    bankStatement(accounts)
+    assert.equal(await sync(), true)
+    const [original] = bankRows()
+    for (const window of [overlap ? [second, first] : [second], [second], [first, second]]) {
+      accounts.acc = window
+      assert.equal(await sync(), true)
+      assert.equal(bankRows().length, 2)
+      assert.deepEqual(bankRows().find(row => row.id === original.id), original)
+    }
+  })
+}
+
+test("a new reference and a rotated detail id promote the original hash booking", async () => {
+  const accounts = { acc: [bankCharge("old")] }
+  bankStatement(accounts)
+  assert.equal(await sync(), true)
+  sqlite.exec(`UPDATE "transaction" SET note = 'Keep'`)
+  const [original] = bankRows()
+  accounts.acc = [bankCharge("new", "stable")]
+  assert.equal(await sync(), true)
+  assert.deepEqual(bankRows(), [{ ...original, external_id: "stable", dedupe_key: "bank:stable" }])
 })
