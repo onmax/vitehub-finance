@@ -1,4 +1,5 @@
 import { and, eq, exists, inArray, like, min, notExists, sql, type SQL } from "drizzle-orm"
+import type { BatchItem } from "drizzle-orm/batch"
 import { createLogger, type RequestLogger } from "evlog"
 import type { Lease } from "vite-hub/runtime"
 import { db, useLeases } from "vite-hub/database"
@@ -100,7 +101,7 @@ async function matchLegacyBankRows(accountId: string, rows: KeyedTransaction[], 
   ))
   if (!legacy.length) return rows
 
-  const updates = []
+  const updates: BatchItem<"sqlite">[] = []
   const adopt = (previous: typeof legacy[number], row: KeyedTransaction) => {
     updates.push(db.update(transaction).set({ externalId: row.externalId, dedupeKey: row.dedupeKey }).where(and(
       eq(transaction.id, previous.id), eq(transaction.dedupeKey, previous.dedupeKey), currentDelivery,
