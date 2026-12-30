@@ -29,8 +29,8 @@ function fold(nodes: FlowNode[], max: number, other: Omit<FlowNode, "amountMinor
 }
 
 /**
- * Income categories are sources, at what came in minus what went out of them. Spending categories are uses, net of
- * refunds; one where refunds passed spending becomes a source. Uncategorized money counts on both sides as it moved.
+ * Each category goes on the side of its net flow. Excess income repayments are uses and excess spending refunds
+ * are sources. Uncategorized money counts on both sides as it moved.
  * When spending passed income the gap comes "From savings"; when income passed spending the rest is "Kept".
  */
 export function buildFlow(totals: CategoryTotals[], categories: Map<string, CategoryInfo>) {
@@ -47,9 +47,9 @@ export function buildFlow(totals: CategoryTotals[], categories: Map<string, Cate
       continue
     }
     const node = { id: row.categoryId!, name: info.name, categoryId: row.categoryId, color: info.color, icon: info.icon }
-    const net = info.kind === "income" ? row.inMinor - row.outMinor : row.outMinor - row.inMinor
-    if (net > 0) (info.kind === "income" ? sources : uses).push({ ...node, amountMinor: net, kind: info.kind })
-    else if (net < 0 && info.kind === "expense") sources.push({ ...node, name: `${info.name} refunds`, amountMinor: -net, kind: "income" })
+    const net = row.inMinor - row.outMinor
+    if (net > 0) sources.push({ ...node, name: info.kind === "expense" ? `${info.name} refunds` : info.name, amountMinor: net, kind: "income" })
+    else if (net < 0) uses.push({ ...node, amountMinor: -net, kind: "expense" })
   }
   const inMinor = sources.reduce((sum, node) => sum + node.amountMinor, 0)
   const outMinor = uses.reduce((sum, node) => sum + node.amountMinor, 0)
