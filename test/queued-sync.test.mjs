@@ -108,6 +108,7 @@ const hooks = registerHooks({
   },
 })
 const { dispatchSync: inlineSync } = await import("../server/dispatch/inline.ts")
+const { updateTransaction } = await import("../server/utils/transactions.ts")
 const { setMyInvestorUnits } = await import("../server/utils/myinvestor.ts")
 const { dispatchSync } = await import("../server/dispatch/queue.ts")
 const { default: queue } = await import("../server/queues/sync.ts")
@@ -543,6 +544,57 @@ for (const stage of ["account creation", "holdings replacement"]) {
     }
   })
 }
+
+test("bank sync applies a revised booking to the same transaction", async () => {
+  sqlite.exec("UPDATE connection SET provider = 'enable_banking'")
+  const account = { externalId: "card", name: "Card", kind: "credit", currency: "EUR" }
+  const movement = { externalId: "shop-1", description: "Shop" }
+  let booking = { date: "2026-06-02", amountMinor: -693, currency: "EUR" }
+  world.bank = async () => ({ accounts: [{ ...account, transactions: [{ ...movement, ...booking }] }] })
+  const sync = () => inlineSync("c1", "manual")
+  const read = () => sqlite.prepare(`SELECT id, date, amount_minor, currency, note, hidden FROM "transaction"`).all().map(row => ({ ...row }))
+
+  await sync()
+  const [{ id }] = read()
+  sqlite.prepare(`UPDATE "transaction" SET note = 'keep this', hidden = 1 WHERE id = ?`).run(id)
+  booking = { date: "2026-06-03", amountMinor: -719, currency: "JPY" }
+  await sync()
+  await sync()
+  const corrected = { id, date: booking.date, amount_minor: booking.amountMinor, currency: booking.currency, note: "keep this", hidden: 1 }
+  assert.deepEqual(read(), [corrected])
+
+  sqlite.prepare("INSERT INTO transaction_review (transaction_id, splits, revision) VALUES (?, ?, 'test')")
+    .run(id, JSON.stringify([{ categoryId: null, amountMinor: -500 }, { categoryId: null, amountMinor: -219 }]))
+  booking = { ...booking, amountMinor: -750 }
+  await sync()
+  assert.deepEqual(read(), [corrected])
+})
+
+test("a split validated before a bank revision cannot use the old amount", async () => {
+  sqlite.exec("UPDATE connection SET provider = 'enable_banking'")
+  const account = { externalId: "card", name: "Card", kind: "credit", currency: "EUR" }
+  let amountMinor = -693
+  world.bank = async () => ({ accounts: [{ ...account, transactions: [{
+    externalId: "shop-1", date: "2026-06-02", amountMinor, currency: "EUR", description: "Shop",
+  }] }] })
+  await inlineSync("c1", "manual")
+  const { id } = sqlite.prepare(`SELECT id FROM "transaction"`).get()
+
+  world.beforeBatch = async () => {
+    world.beforeBatch = undefined
+    amountMinor = -719
+    await inlineSync("c1", "manual")
+  }
+  try {
+    await assert.rejects(updateTransaction({ userId: "u1", householdId: "hh", via: "browser" }, id, {
+      splits: [{ categoryId: null, amountMinor: -500 }, { categoryId: null, amountMinor: -193 }],
+    }), { status: 409 })
+    assert.equal(sqlite.prepare(`SELECT amount_minor FROM "transaction" WHERE id = ?`).get(id).amount_minor, -719)
+    assert.equal(sqlite.prepare("SELECT splits FROM transaction_review WHERE transaction_id = ?").get(id), undefined)
+  } finally {
+    world.beforeBatch = undefined
+  }
+})
 
 for (const stage of ["insert", "update"]) {
   test(`delayed transaction ${stage} cannot change the retry's settled payments`, async () => {
