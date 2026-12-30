@@ -103,6 +103,7 @@ type BookingFacts = Pick<ProviderTransaction, "date" | "amountMinor" | "currency
 // Outside the overlap, require a nearby date and corroborating merchant or description.
 function matchesWindow(previous: { date: string; description: string | null; counterparty: string | null }, row: BookingFacts, since: string) {
   if (previous.date >= since || previous.date === row.date) return true
+  if (row.date >= since) return false
   if (row.date > addDays(previous.date, 10) || row.date < addDays(previous.date, -10)) return false
   return previous.counterparty && row.counterparty
     ? previous.counterparty === row.counterparty
@@ -174,7 +175,7 @@ async function matchBankRows(accountId: string, rows: KeyedTransaction[], read: 
   const updates: BatchItem<"sqlite">[] = []
   const claim = (previous: typeof stored[number], row?: KeyedTransaction) => {
     available.delete(previous.dedupeKey)
-    if (row?.dedupeKey.startsWith("bank:")) updates.push(db.update(transaction).set({ externalId: row.externalId, dedupeKey: row.dedupeKey }).where(and(
+    if (row && (row.dedupeKey.startsWith("bank:") || row.dedupeKey.startsWith("reused:"))) updates.push(db.update(transaction).set({ externalId: row.externalId, dedupeKey: row.dedupeKey }).where(and(
       eq(transaction.id, previous.id), eq(transaction.dedupeKey, previous.dedupeKey), currentDelivery,
     )))
   }

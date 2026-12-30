@@ -750,3 +750,24 @@ test("a reused reference outside the bank read window preserves both purchases",
   assert.deepEqual(bankRows().find(row => row.id === original.id), original)
   assert.deepEqual(bankRows().find(row => row.id === recent.id), { ...recent, amount_minor: -4300 })
 })
+
+for (const legacy of [false, true]) {
+  test(`same merchant across the read boundary keeps separate bookings (legacy: ${legacy})`, async () => {
+    const accounts = { acc: [{ ...bankCharge("old", "shared"), booking_date: date(12) }] }
+    bankStatement(accounts)
+    assert.equal(await sync(), true)
+    const [original] = bankRows()
+    if (legacy) sqlite.exec(`INSERT INTO "transaction" (id, household_id, account_id, external_id, dedupe_key, date, amount_minor, currency, description, note)
+      SELECT 'legacy', 'hh', id, 'detail', 'id:detail', '${date(5)}', -525, 'EUR', 'Coffee', 'Keep' FROM financial_account`)
+    accounts.acc = [{ ...bankCharge("detail", "shared", "5.25"), booking_date: date(5) }]
+    assert.equal(await sync(), true)
+    const recent = bankRows().find(row => row.id !== original.id)
+    assert.ok(recent)
+    if (legacy) assert.equal(recent.id, "legacy")
+    accounts.acc[0].transaction_amount.amount = "6.00"
+    assert.equal(await sync(), true)
+    assert.equal(bankRows().length, 2)
+    assert.deepEqual(bankRows().find(row => row.id === original.id), original)
+    assert.deepEqual(bankRows().find(row => row.id === recent.id), { ...recent, amount_minor: -600 })
+  })
+}
