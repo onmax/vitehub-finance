@@ -940,8 +940,9 @@ function reviewValues(who: Member, row: Pick<typeof transaction.$inferSelect, "i
     reviewedAt: change.reviewed === undefined ? review?.reviewedAt ?? null : change.reviewed ? new Date() : null,
     reviewedBy: change.reviewed === undefined ? review?.reviewedBy ?? null : change.reviewed ? who.userId : null,
     assignedTo: change.assignedTo === undefined ? (change.hidden ? null : review?.assignedTo ?? null) : change.assignedTo,
-    splits: change.splits === undefined ? review?.splits ?? null : change.splits,
-    reimbursementOf: change.reimbursementOf === undefined ? review?.reimbursementOf ?? null : change.reimbursementOf,
+    // Never replay a split or refund link removed while this edit was in flight.
+    splits: change.splits,
+    reimbursementOf: change.reimbursementOf,
     revision: crypto.randomUUID(),
   }
 }
@@ -1127,7 +1128,7 @@ export async function undoTransactionBulk(who: Member, token: string) {
     }
     writes.push(db.update(transaction).set({ categoryId: snapshot.categoryId, categoryLocked: snapshot.categoryLocked, categorySource: snapshot.categorySource, aiGuessId: snapshot.aiGuessId }).where(eq(transaction.id, snapshot.id)))
     const previous = snapshot.review
-    const restored = { transactionId: snapshot.id, accountId: entry.row.accountId, reviewedAt: previous?.reviewedAt ? new Date(previous.reviewedAt) : null, reviewedBy: previous?.reviewedBy ?? null, assignedTo: previous?.assignedTo ?? null, splits: previous?.splits ?? null, reimbursementOf: previous?.reimbursementOf ?? null, revision: crypto.randomUUID() }
+    const restored = { transactionId: snapshot.id, accountId: entry.row.accountId, reviewedAt: previous?.reviewedAt ? new Date(previous.reviewedAt) : null, reviewedBy: previous?.reviewedBy ?? null, assignedTo: previous?.assignedTo ?? null, revision: crypto.randomUUID() }
     writes.push(activityWrite(who, snapshot.id, "undone"))
     writes.push(db.insert(transactionReview).values(restored).onConflictDoUpdate({ target: transactionReview.transactionId, set: restored }))
   }

@@ -594,7 +594,7 @@ test("a split validated before a bank revision cannot use the old amount", async
   try {
     await assert.rejects(updateTransaction({ userId: "u1", householdId: "hh", via: "browser" }, id, {
       splits: [{ categoryId: null, amountMinor: -500 }, { categoryId: null, amountMinor: -193 }],
-    }), { status: 409 })
+    }), { status: 409, data: { code: "transactionUndoConflict" } })
     assert.equal(sqlite.prepare(`SELECT amount_minor FROM "transaction" WHERE id = ?`).get(id).amount_minor, -719)
     assert.equal(sqlite.prepare("SELECT splits FROM transaction_review WHERE transaction_id = ?").get(id), undefined)
   } finally {
@@ -641,7 +641,7 @@ for (const side of ["expense", "refund"]) {
     try {
       await assert.rejects(updateTransaction(bookingMember, repayment.id, {
         reimbursementOf: original.id, note: "Keep it together",
-      }), { status: 409 })
+      }), { status: 409, data: { code: "transactionUndoConflict" } })
       assert.equal(sqlite.prepare("SELECT count(*) n FROM transaction_review").get().n, 0)
       assert.equal(sqlite.prepare(`SELECT note FROM "transaction" WHERE id = ?`).get(repayment.id).note, null)
       assert.equal(sqlite.prepare("SELECT count(*) n FROM transaction_activity").get().n, 0)
@@ -1382,4 +1382,27 @@ test("only a household whose daily transfer check worked gets short checks from 
   // Households that can't be listed used to stop every sync of the day.
   assert.deepEqual(await run(() => { throw new Error("Database dropped") }), { failures: 1, dispatched: [["c1", false], ["c2", false]] })
   world.sweep = undefined
+})
+
+test("a concurrent note edit cannot restore a removed split after a correction", async (t) => {
+  startBankBookingTest(t)
+  const account = { externalId: "card", name: "Card", kind: "credit", currency: "EUR" }
+  const movement = { externalId: "shop", date: "2026-06-02", amountMinor: -500, currency: "EUR", description: "Shop" }
+  world.bank = async () => ({ accounts: [{ ...account, transactions: [movement] }] })
+  await inlineSync("c1", "manual")
+  const { id } = sqlite.prepare('SELECT id FROM "transaction"').get()
+  await updateTransaction(bookingMember, id, { splits: [{ categoryId: null, amountMinor: -300 }, { categoryId: null, amountMinor: -200 }] })
+  world.beforeBatch = async () => {
+    world.beforeBatch = undefined
+    await updateTransaction(bookingMember, id, { splits: null })
+    movement.amountMinor = -600
+    await inlineSync("c1", "manual")
+  }
+  try {
+    await updateTransaction(bookingMember, id, { note: "Keep" })
+    assert.equal(sqlite.prepare('SELECT amount_minor FROM "transaction" WHERE id = ?').get(id).amount_minor, -600)
+    assert.equal(sqlite.prepare("SELECT splits FROM transaction_review WHERE transaction_id = ?").get(id).splits, null)
+  } finally {
+    world.beforeBatch = undefined
+  }
 })

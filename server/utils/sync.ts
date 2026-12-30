@@ -44,9 +44,9 @@ export async function householdRules(householdId: string): Promise<Rule[]> {
 
 const settlementStatus = (payment: ProviderTransaction["payment"]): "pending" | "booked" => payment?.status === "pending" ? "pending" : "booked"
 
-// Probe the account's unique index in chunks. Return only positions, so an unchanged history
+// Probe the account's unique index in chunks. Return only changes, so an unchanged history
 // sends no rows back and never needs rules, generated ids, or writes.
-async function changedTransactions(accountId: string, rows: KeyedTransaction[], bank: boolean) {
+async function changedTransactions(accountId: string, rows: KeyedTransaction[], bank: boolean, since?: string | null) {
   const missing: KeyedTransaction[] = []
   const revised: KeyedTransaction[] = []
   for (let start = 0; start < rows.length; start += LOOKUP_ROWS) {
@@ -58,7 +58,7 @@ async function changedTransactions(accountId: string, rows: KeyedTransaction[], 
       booking: bank && dedupeKey.startsWith("bank:") ? { date, amountMinor, currency } : undefined,
     }))
     const changed = await db
-      .select({ position: sql<number>`incoming.key`, storedId: transaction.id })
+      .select({ position: sql<number>`incoming.key`, storedId: transaction.id, date: transaction.date, description: transaction.description, counterparty: transaction.counterparty })
       .from(sql`json_each(${JSON.stringify(keys)}) incoming`)
       .leftJoin(transaction, and(
         eq(transaction.accountId, accountId),
@@ -74,7 +74,20 @@ async function changedTransactions(accountId: string, rows: KeyedTransaction[], 
           or ${transaction.amountMinor} <> json_extract(incoming.value, '$.booking.amountMinor')
           or ${transaction.currency} <> json_extract(incoming.value, '$.booking.currency')
         ))` : sql``}`)
-    for (const { position, storedId } of changed) (storedId ? revised : missing).push(chunk[position]!)
+    for (const stored of changed) {
+      const row = chunk[stored.position]!
+      if (!stored.storedId) missing.push(row)
+      // Outside the overlap a reused reference can identify a new purchase. Only accept
+      // a nearby date correction corroborated by the merchant or booking description.
+      else if (bank && since && stored.date && stored.date < since && stored.date !== row.date && (
+        row.date > addDays(stored.date, 10) || row.date < addDays(stored.date, -10) ||
+        (stored.counterparty && row.counterparty
+          ? stored.counterparty !== row.counterparty
+          : !stored.description || stored.description !== row.description.slice(0, 500))
+      )) {
+        missing.push({ ...row, dedupeKey: `reused:${JSON.stringify([row.externalId, row.date, row.amountMinor, row.currency])}` })
+      } else revised.push(row)
+    }
   }
   return { missing, revised }
 }
@@ -202,7 +215,7 @@ export async function insertTransactions(
   rules: Rule[],
   transferCategoryId?: string,
   writer?: { who: Member; agent?: Agent },
-  delivery?: { current: SQL; bank: boolean },
+  delivery?: { current: SQL; bank: boolean; since?: string | null },
 ) {
   const currentDelivery = delivery?.current
   const bank = delivery?.bank ?? false
@@ -210,7 +223,7 @@ export async function insertTransactions(
   const keyed = await keyTransactions(valid, bank)
   // The same key twice in one batch (a bank repeating an id) would abort the whole insert otherwise.
   const unique = [...new Map(keyed.map((row) => [row.dedupeKey, row] as const)).values()]
-  const { missing, revised } = writer ? { missing: unique, revised: [] } : await changedTransactions(account.id, unique, bank)
+  const { missing, revised } = writer ? { missing: unique, revised: [] } : await changedTransactions(account.id, unique, bank, delivery?.since)
   const fresh = delivery?.bank ? await matchBankRows(account.id, missing, unique, delivery.current) : missing
   const pending = [...fresh, ...revised]
   // Imports pass one JSON parameter per statement. Bound the text and activity payloads separately.
@@ -326,7 +339,7 @@ interface Context {
 }
 
 /** One provider account into the database: the account row, its holdings, balance, snapshot, and new transactions. */
-async function applyAccount(context: Context, remote: ProviderAccount, checkLease: () => Promise<void>) {
+async function applyAccount(context: Context, remote: ProviderAccount, checkLease: () => Promise<void>, since: string | null) {
   const { row, household, currentDelivery } = context
   const hasHoldings = remote.holdings !== undefined
   const holdings = hasHoldings ? await valueHoldings(remote.holdings!, household.currency) : []
@@ -404,7 +417,7 @@ async function applyAccount(context: Context, remote: ProviderAccount, checkLeas
     hasHoldings,
     history,
     added: rows.length ? await insertTransactions(account, rows, context.rules, transfers, undefined, {
-      current: currentDelivery, bank: row.provider === "enable_banking",
+      current: currentDelivery, bank: row.provider === "enable_banking", since,
     }) : 0,
   }
 }
@@ -740,7 +753,7 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
         continue
       }
       try {
-        const outcome = await applyAccount(context, remote, checkLease)
+        const outcome = await applyAccount(context, remote, checkLease, accountSince(remote.externalId))
         added += outcome.added
         touched.push(outcome.accountId)
         if ((initial || neverRead(remote.externalId)) && !outcome.hasHoldings) backfill.push(outcome.accountId)

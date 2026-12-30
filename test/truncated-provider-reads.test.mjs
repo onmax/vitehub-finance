@@ -731,3 +731,16 @@ test("a referenced bank revision takes precedence over an equal legacy charge", 
     { id: original.id, external_id: "permanent", amount_minor: -525, note: null },
   ])
 })
+
+test("a reused reference outside the bank read window preserves both purchases", async () => {
+  const accounts = { acc: [{ ...bankCharge("old", "shared"), booking_date: date(60) }] }
+  bankStatement(accounts)
+  assert.equal(await sync(), true)
+  const [original] = bankRows()
+  accounts.acc = [{ ...bankCharge("new", "shared", "42.00"), remittance_information: ["Shoes"] }]
+  assert.equal(await sync(), true)
+  assert.equal(await sync(), true)
+  assert.equal(bankRows().length, 2)
+  assert.deepEqual(bankRows().find(row => row.id === original.id), original)
+  assert.equal(bankRows().find(row => row.id !== original.id).amount_minor, -4200)
+})
