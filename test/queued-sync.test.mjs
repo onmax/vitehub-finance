@@ -546,12 +546,13 @@ for (const stage of ["account creation", "holdings replacement"]) {
   })
 }
 
-function startBankBookingTest() {
+function startBankBookingTest(t) {
   sqlite.exec("DELETE FROM financial_account; UPDATE connection SET provider = 'enable_banking'")
+  t.after(() => sqlite.exec("DELETE FROM financial_account WHERE connection_id = 'c1'"))
 }
 
-test("bank sync applies a revised booking to the same transaction", async () => {
-  startBankBookingTest()
+test("bank sync applies a revised booking to the same transaction", async (t) => {
+  startBankBookingTest(t)
   const account = { externalId: "card", name: "Card", kind: "credit", currency: "EUR" }
   const movement = { externalId: "shop-1", description: "Shop" }
   let booking = { date: "2026-06-02", amountMinor: -693, currency: "EUR" }
@@ -575,8 +576,8 @@ test("bank sync applies a revised booking to the same transaction", async () => 
   assert.deepEqual(read(), [corrected])
 })
 
-test("a split validated before a bank revision cannot use the old amount", async () => {
-  startBankBookingTest()
+test("a split validated before a bank revision cannot use the old amount", async (t) => {
+  startBankBookingTest(t)
   const account = { externalId: "card", name: "Card", kind: "credit", currency: "EUR" }
   let amountMinor = -693
   world.bank = async () => ({ accounts: [{ ...account, transactions: [{
@@ -603,8 +604,8 @@ test("a split validated before a bank revision cannot use the old amount", async
 
 const bookingMember = { userId: "u1", householdId: "hh", via: "browser" }
 
-async function bankRefundFixture() {
-  startBankBookingTest()
+async function bankRefundFixture(t) {
+  startBankBookingTest(t)
   sqlite.exec("INSERT OR IGNORE INTO category (id, household_id, name, kind) VALUES ('shopping', 'hh', 'Shopping', 'expense')")
   const account = { externalId: "card", name: "Card", kind: "credit", currency: "EUR" }
   const expense = { externalId: "expense", date: "2026-06-02", amountMinor: -300, currency: "EUR", description: "Shop" }
@@ -618,8 +619,8 @@ async function bankRefundFixture() {
   return { expense, refund, original, repayment, bookings, sync }
 }
 
-test("bank revisions leave both sides of a linked refund consistent", async () => {
-  const { expense, refund, original, repayment, bookings, sync } = await bankRefundFixture()
+test("bank revisions leave both sides of a linked refund consistent", async (t) => {
+  const { expense, refund, original, repayment, bookings, sync } = await bankRefundFixture(t)
   await updateTransaction(bookingMember, repayment.id, { reimbursementOf: original.id })
 
   expense.amountMinor = -200
@@ -629,8 +630,8 @@ test("bank revisions leave both sides of a linked refund consistent", async () =
 })
 
 for (const side of ["expense", "refund"]) {
-  test(`linking a refund checks whether the ${side} changed before save`, async () => {
-    const { expense, refund, original, repayment, sync } = await bankRefundFixture()
+  test(`linking a refund checks whether the ${side} changed before save`, async (t) => {
+    const { expense, refund, original, repayment, sync } = await bankRefundFixture(t)
     world.beforeBatch = async () => {
       world.beforeBatch = undefined
       if (side === "expense") expense.amountMinor = -200
@@ -650,8 +651,8 @@ for (const side of ["expense", "refund"]) {
   })
 }
 
-async function bankTransferFixture() {
-  startBankBookingTest()
+async function bankTransferFixture(t) {
+  startBankBookingTest(t)
   const date = new Date().toISOString().slice(0, 10)
   const out = { externalId: "out", date, amountMinor: -300, currency: "EUR", description: "Transfer to my savings" }
   const into = { externalId: "in", date, amountMinor: 300, currency: "EUR", description: "Deposit" }
@@ -663,8 +664,8 @@ async function bankTransferFixture() {
   return { out, read }
 }
 
-test("a bank revision keeps an already paired transfer balanced", async () => {
-  const { out, read } = await bankTransferFixture()
+test("a bank revision keeps an already paired transfer balanced", async (t) => {
+  const { out, read } = await bankTransferFixture(t)
   const original = read()
   assert.ok(original[0].transfer_id)
   assert.equal(original[0].transfer_id, original[1].transfer_id)
@@ -674,8 +675,8 @@ test("a bank revision keeps an already paired transfer balanced", async () => {
   assert.deepEqual(read(), original)
 })
 
-test("both transfer bookings must still match when the pair is saved", async () => {
-  const { read } = await bankTransferFixture()
+test("both transfer bookings must still match when the pair is saved", async (t) => {
+  const { read } = await bankTransferFixture(t)
   sqlite.exec(`UPDATE "transaction" SET transfer_id = NULL`)
   world.beforeBatch = () => {
     world.beforeBatch = undefined
