@@ -742,5 +742,11 @@ test("a reused reference outside the bank read window preserves both purchases",
   assert.equal(await sync(), true)
   assert.equal(bankRows().length, 2)
   assert.deepEqual(bankRows().find(row => row.id === original.id), original)
-  assert.equal(bankRows().find(row => row.id !== original.id).amount_minor, -4200)
+  const recent = bankRows().find(row => row.id !== original.id)
+  assert.equal(recent.amount_minor, -4200)
+  accounts.acc[0].transaction_amount.amount = "43.00"
+  assert.equal(await sync(), true)
+  assert.equal(bankRows().length, 2)
+  assert.deepEqual(bankRows().find(row => row.id === original.id), original)
+  assert.deepEqual(bankRows().find(row => row.id === recent.id), { ...recent, amount_minor: -4300 })
 })

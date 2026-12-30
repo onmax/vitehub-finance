@@ -54,10 +54,20 @@ export async function remapReviewCategories(householdId: string, mapping: Map<st
   const writes: Array<BatchItem<"sqlite">> = []
   for (const review of rows) {
     if (!review.splits?.length) continue
-    const splits = review.splits.map(part => ({ ...part, categoryId: part.categoryId && mapping.has(part.categoryId) ? mapping.get(part.categoryId) ?? null : part.categoryId }))
-    if (JSON.stringify(splits) !== JSON.stringify(review.splits))
-      writes.push(db.update(transactionReview).set({ splits, revision: crypto.randomUUID() }).where(eq(transactionReview.transactionId, review.transactionId)))
-    writes.push(db.update(transaction).set({ categoryLocked: true, categorySource: "manual", aiGuessId: null }).where(eq(transaction.id, review.transactionId)))
+    // Map the live split in SQLite so a concurrent edit cannot be overwritten with old amounts.
+    const current = and(eq(transactionReview.transactionId, review.transactionId), isNotNull(transactionReview.splits))
+    if (review.splits.some(part => part.categoryId && mapping.has(part.categoryId) && mapping.get(part.categoryId) !== part.categoryId)) {
+      const replacements = JSON.stringify(Object.fromEntries(mapping))
+      writes.push(db.update(transactionReview).set({
+        splits: sql`(select json_group_array(json_set(part.value, '$.categoryId',
+          case when replacement.key is null then part.value ->> '$.categoryId' else replacement.value end))
+          from json_each(${transactionReview.splits}) part
+          left join json_each(${replacements}) replacement on replacement.key = (part.value ->> '$.categoryId'))`,
+        revision: crypto.randomUUID(),
+      }).where(current))
+    }
+    writes.push(db.update(transaction).set({ categoryLocked: true, categorySource: "manual", aiGuessId: null })
+      .where(and(eq(transaction.id, review.transactionId), sql`exists (select 1 from ${transactionReview} where ${current})`)))
   }
   await writeBatches(writes)
 }

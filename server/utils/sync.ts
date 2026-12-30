@@ -77,15 +77,20 @@ async function changedTransactions(accountId: string, rows: KeyedTransaction[], 
     for (const stored of changed) {
       const row = chunk[stored.position]!
       if (!stored.storedId) missing.push(row)
-      // Outside the overlap a reused reference can identify a new purchase. Only accept
-      // a nearby date correction corroborated by the merchant or booking description.
-      else if (bank && since && stored.date && stored.date < since && stored.date !== row.date && (
-        row.date > addDays(stored.date, 10) || row.date < addDays(stored.date, -10) ||
-        (stored.counterparty && row.counterparty
-          ? stored.counterparty !== row.counterparty
-          : !stored.description || stored.description !== row.description.slice(0, 500))
-      )) {
-        missing.push({ ...row, dedupeKey: `reused:${JSON.stringify([row.externalId, row.date, row.amountMinor, row.currency])}` })
+      else if (bank && since && stored.date && !matchesWindow({ ...stored, date: stored.date }, row, since)) {
+        // The first occurrence keeps its bank key. Later occurrences need their own
+        // stable keys so a corrected amount or booking day does not create another row.
+        const occurrences = await db.select({
+          dedupeKey: transaction.dedupeKey, date: transaction.date, amountMinor: transaction.amountMinor,
+          currency: transaction.currency, description: transaction.description, counterparty: transaction.counterparty,
+        }).from(transaction).where(and(eq(transaction.accountId, accountId),
+          eq(transaction.externalId, row.externalId!), like(transaction.dedupeKey, "reused:%")))
+        if (occurrences.some(previous => sameBookingValue(previous, row))) continue
+        const candidates = occurrences.filter(previous => matchesWindow(previous, row, since))
+        const sameDay = candidates.filter(previous => previous.date === row.date)
+        const matches = sameDay.length ? sameDay : candidates
+        if (matches.length === 1) revised.push({ ...row, dedupeKey: matches[0]!.dedupeKey })
+        else missing.push({ ...row, dedupeKey: `reused:${crypto.randomUUID()}` })
       } else revised.push(row)
     }
   }
@@ -94,6 +99,15 @@ async function changedTransactions(accountId: string, rows: KeyedTransaction[], 
 
 type KeyedTransaction = ProviderTransaction & { dedupeKey: string }
 type BookingFacts = Pick<ProviderTransaction, "date" | "amountMinor" | "currency" | "description" | "counterparty">
+
+// Outside the overlap, require a nearby date and corroborating merchant or description.
+function matchesWindow(previous: { date: string; description: string | null; counterparty: string | null }, row: BookingFacts, since: string) {
+  if (previous.date >= since || previous.date === row.date) return true
+  if (row.date > addDays(previous.date, 10) || row.date < addDays(previous.date, -10)) return false
+  return previous.counterparty && row.counterparty
+    ? previous.counterparty === row.counterparty
+    : Boolean(previous.description && previous.description === row.description.slice(0, 500))
+}
 
 function sameBookingValue(previous: BookingFacts, row: BookingFacts) {
   return previous.date === row.date && previous.amountMinor === row.amountMinor && previous.currency === row.currency
@@ -298,7 +312,7 @@ export async function insertTransactions(
     }
     const updates = batchRows.flatMap((row) => {
       if (newKeys.has(row.dedupeKey)) return []
-      const booking = bank && row.dedupeKey.startsWith("bank:") ? { date: row.date, amountMinor: row.amountMinor, currency: row.currency } : undefined
+      const booking = bank && (row.dedupeKey.startsWith("bank:") || row.dedupeKey.startsWith("reused:")) ? { date: row.date, amountMinor: row.amountMinor, currency: row.currency } : undefined
       const settlement = row.payment && { payment: row.payment, status: settlementStatus(row.payment) }
       if (!booking && !settlement) return []
       // Existing transfers, refunds and splits depend on the booking's facts.
