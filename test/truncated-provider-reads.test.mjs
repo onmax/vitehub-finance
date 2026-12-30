@@ -895,3 +895,34 @@ for (const together of [true, false]) {
     }
   })
 }
+
+test("a second purchase at the same merchant on another day survives a reused reference", async () => {
+  const accounts = { acc: [bankCharge("first", "shared")] }
+  bankStatement(accounts)
+  assert.equal(await sync(), true)
+  const [original] = bankRows()
+  accounts.acc = [{ ...bankCharge("second", "shared", "9.00"), booking_date: date(1) }]
+  assert.equal(await sync(), true)
+  assert.equal(bankRows().length, 2)
+  assert.deepEqual(bankRows().find(row => row.id === original.id), original)
+})
+
+for (const identical of [false, true]) {
+  test(`a correction follows its detail id among shared purchases (identical: ${identical})`, async () => {
+    const first = bankCharge("first", "shared")
+    const second = bankCharge("second", "shared", identical ? "3.25" : "4.00")
+    const accounts = { acc: [first, second] }
+    bankStatement(accounts)
+    assert.equal(await sync(), true)
+    sqlite.exec(`UPDATE "transaction" SET note = bank_detail_id`)
+    const original = bankRows()
+    accounts.acc.reverse()
+    assert.equal(await sync(), true)
+    accounts.acc.reverse()
+    assert.equal(await sync(), true)
+    assert.equal(rows(`SELECT count(*) n FROM "transaction" WHERE note != bank_detail_id`)[0].n, 0)
+    accounts.acc = [bankCharge("second", "shared", "8.00")]
+    assert.equal(await sync(), true)
+    assert.deepEqual(bankRows(), original.map(row => row.note === "second" ? { ...row, amount_minor: -800 } : row))
+  })
+}

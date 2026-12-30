@@ -136,8 +136,15 @@ async function keyTransactions(accountId: string, rows: ProviderTransaction[], b
       }
 
       // Reserve unchanged purchases first, independent of statement order.
-      const exact = Map.groupBy(occurrences, bookingFacts)
+      const byDetail = Map.groupBy(occurrences, item => JSON.stringify([bookingFacts(item), item.detailId]))
       for (const row of group) {
+        if (!row.detailId) continue
+        const previous = byDetail.get(JSON.stringify([bookingFacts(row), row.detailId]))?.pop()
+        if (previous) assign(row, previous)
+      }
+      const exact = Map.groupBy(available, bookingFacts)
+      for (const row of group) {
+        if (keys.has(row)) continue
         const previous = exact.get(bookingFacts(row))?.pop()
         if (previous) assign(row, previous)
       }
@@ -152,14 +159,15 @@ async function keyTransactions(accountId: string, rows: ProviderTransaction[], b
           }
         }
       }
-      reconcile((item, row) => sameBookingValue(item, row) && Boolean(
-        (row.detailId && row.detailId === item.detailId && (!row.counterparty || !item.counterparty))
-        || (row.counterparty && row.counterparty === item.counterparty)))
+      const inWindow = (item: Stored, row: ProviderTransaction) => !since || matchesWindow(item, row, since)
+      reconcile((item, row) => Boolean(item.detailId && item.detailId === row.detailId)
+        && (sameBookingValue(item, row)
+          ? !row.counterparty || !item.counterparty || row.counterparty === item.counterparty
+          : inWindow(item, row)))
       reconcile((item, row) => {
-        if (sameBookingValue(item, row) || (since && !matchesWindow(item, row, since))) return false
-        if (item.detailId && item.detailId === row.detailId) return true
-        // Rotating detail ids need merchant evidence. A different day alone may be a repeat purchase.
-        if (item.detailId && item.amountMinor === row.amountMinor && item.currency === row.currency) return false
+        // A rotating detail id on a different day may mean another purchase at the same merchant.
+        if (item.date !== row.date && (item.detailId || row.detailId)) return false
+        if (!inWindow(item, row)) return false
         return item.counterparty && row.counterparty
           ? item.counterparty === row.counterparty
           : item.description === row.description.slice(0, 500)
