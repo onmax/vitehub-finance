@@ -18,7 +18,7 @@ test("a bank cycling between page keys returns each page once per account", asyn
       calls.push(key)
       return Response.json({
         transactions: [{
-          transaction_id: key ?? "first",
+          entry_reference: key ?? "first",
           booking_date: "2026-01-01",
           transaction_amount: { amount: "12.50", currency: "EUR" },
         }],

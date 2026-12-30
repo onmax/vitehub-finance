@@ -71,6 +71,48 @@ async function changedTransactions<T extends ProviderTransaction & { dedupeKey: 
   return changed
 }
 
+type KeyedTransaction = ProviderTransaction & { dedupeKey: string }
+
+function bookingFacts(row: Pick<ProviderTransaction, "date" | "amountMinor" | "currency" | "description" | "counterparty">) {
+  return JSON.stringify([row.date, row.amountMinor, row.currency, row.description.slice(0, 500), row.counterparty || null])
+}
+
+/** Match legacy bank rows once per occurrence. Only a one-to-one match can adopt a stable reference. */
+async function matchLegacyBankRows(accountId: string, rows: KeyedTransaction[], currentDelivery: SQL) {
+  if (!rows.length) return rows
+  const days = [...new Set(rows.map(row => row.date))]
+  const legacy = await db.select({
+    id: transaction.id, dedupeKey: transaction.dedupeKey, date: transaction.date, amountMinor: transaction.amountMinor,
+    currency: transaction.currency, description: transaction.description, counterparty: transaction.counterparty,
+  }).from(transaction).where(and(
+    eq(transaction.accountId, accountId),
+    like(transaction.dedupeKey, "id:%"),
+    inArray(transaction.date, sql`(select value from json_each(${JSON.stringify(days)}))`),
+  ))
+  if (!legacy.length) return rows
+
+  const priorByFacts = Map.groupBy(legacy, bookingFacts)
+  const insert: KeyedTransaction[] = []
+  const updates = []
+  for (const [facts, incoming] of Map.groupBy(rows, bookingFacts)) {
+    const prior = priorByFacts.get(facts) ?? []
+    const [row] = incoming
+    const [previous] = prior
+    if (row?.externalId && previous && prior.length === 1 && incoming.length === 1) {
+      updates.push(db.update(transaction).set({ externalId: row.externalId, dedupeKey: row.dedupeKey }).where(and(
+        eq(transaction.id, previous.id), eq(transaction.dedupeKey, previous.dedupeKey), currentDelivery,
+      )))
+    }
+    // Equal legacy bookings may lack evidence to pick a reference for either row.
+    insert.push(...incoming.slice(prior.length))
+  }
+  for (let start = 0; start < updates.length; start += INSERT_BATCH_ROWS) {
+    const [first, ...rest] = updates.slice(start, start + INSERT_BATCH_ROWS)
+    if (first) await db.batch([first, ...rest])
+  }
+  return insert
+}
+
 /**
  * Inserts the rows this account doesn't have yet (by dedupe key) with categories from the rules, and returns how many were
  * new. A row the provider calls a transfer gets `transferCategoryId` when no rule matches; an excluding rule excludes
@@ -82,14 +124,19 @@ export async function insertTransactions(
   rules: Rule[],
   transferCategoryId?: string,
   writer?: { who: Member; agent?: Agent },
-  currentDelivery?: SQL,
+  delivery?: { current: SQL; bank: boolean },
 ) {
+  const currentDelivery = delivery?.current
   const valid = rows.filter((row) => isDate(row.date) && Number.isSafeInteger(row.amountMinor))
   const computed = await dedupeKeys(valid)
-  const keyed = valid.map((row, index) => ({ ...row, dedupeKey: row.dedupeKey ?? computed[index]! }))
+  const keyed = valid.map((row, index) => ({
+    ...row,
+    dedupeKey: delivery?.bank && row.externalId ? `bank:${row.externalId}` : row.dedupeKey ?? computed[index]!,
+  }))
   // The same key twice in one batch (a bank repeating an id) would abort the whole insert otherwise.
   const unique = [...new Map(keyed.map((row) => [row.dedupeKey, row] as const)).values()]
-  const pending = writer ? unique : await changedTransactions(account.id, unique)
+  const changed = writer ? unique : await changedTransactions(account.id, unique)
+  const pending = delivery?.bank ? await matchLegacyBankRows(account.id, changed, delivery.current) : changed
   // Imports pass one JSON parameter per statement. Bound the text and activity payloads separately.
   const chunkSize = writer ? 250 : TRANSACTION_CHUNK
   const batchSize = writer ? 1000 : INSERT_BATCH_ROWS
@@ -274,7 +321,9 @@ async function applyAccount(context: Context, remote: ProviderAccount, checkLeas
     accountId: account.id,
     hasHoldings,
     history,
-    added: rows.length ? await insertTransactions(account, rows, context.rules, transfers, undefined, currentDelivery) : 0,
+    added: rows.length ? await insertTransactions(account, rows, context.rules, transfers, undefined, {
+      current: currentDelivery, bank: row.provider === "enable_banking",
+    }) : 0,
   }
 }
 

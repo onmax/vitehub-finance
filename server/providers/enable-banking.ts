@@ -2,7 +2,6 @@
 // credentials naming the session and its accounts) and turns account reads into the sync engine's rows.
 import { readAccounts, type BankAccount, type Institution } from "@vitehub-finance/banking"
 import { enableBanking as enableBankingClient } from "@vitehub-finance/banking/enable-banking"
-import { dedupeKeys } from "./dedupe"
 import { asProviderError, mapped, ProviderError, USER_AGENT, type FetchOptions, type ProviderAccount, type ProviderResult } from "./types"
 
 export interface EnableBankingConfig {
@@ -84,12 +83,11 @@ export function enableBanking(config: EnableBankingConfig) {
         result.push({ ...base, error: read.error.message })
         continue
       }
-      const keys = await dedupeKeys(read.transactions)
       result.push({
         ...base,
         currency: read.balance?.currency ?? base.currency,
         balanceMinor: read.balance?.amountMinor,
-        transactions: read.transactions.map((row, index) => ({ ...row, dedupeKey: keys[index] })),
+        transactions: read.transactions,
       })
     }
     return { accounts: result }
