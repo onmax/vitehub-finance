@@ -546,6 +546,9 @@ for (const [label, priorKey, reference] of [
     accounts.acc[0].transaction_id = "rotated"
     assert.equal(await sync(), true)
     assert.deepEqual(bankRows().map(row => row.id), [original.id])
+    accounts.acc[0].entry_reference = reference ?? "promoted"
+    assert.equal(await sync(), true)
+    assert.deepEqual(bankRows().map(row => row.id), [original.id])
   })
 }
 
@@ -746,4 +749,29 @@ test("a new reference and a rotated detail id promote the original hash booking"
   accounts.acc = [bankCharge("new", "stable")]
   assert.equal(await sync(), true)
   assert.deepEqual(bankRows(), [{ ...original, external_id: "stable", dedupe_key: "bank:stable" }])
+})
+
+for (const [label, first, second] of [
+  ["currency", bankCharge("a"), bankCharge("b", undefined, "3.25", "USD")],
+  ["merchant", { ...bankCharge("a"), creditor: { name: "Cafe" } }, { ...bankCharge("b"), creditor: { name: "Deli" } }],
+  ["description", bankCharge("a", "shared"), { ...bankCharge("b", "shared"), remittance_information: ["Lunch"] }],
+]) {
+  test(`separate bank reads preserve purchases differing by ${label}`, async () => {
+    const accounts = { acc: [first] }
+    bankStatement(accounts)
+    assert.equal(await sync(), true)
+    accounts.acc = [second]
+    assert.equal(await sync(), true)
+    assert.equal(bankRows().length, 2)
+  })
+}
+
+test("missing references preserve both established identities", async () => {
+  const accounts = { acc: [bankCharge("a", "shared"), bankCharge("b", "shared", "5.25")] }
+  bankStatement(accounts)
+  assert.equal(await sync(), true)
+  const original = bankRows()
+  accounts.acc = [bankCharge("a"), bankCharge("b", undefined, "5.25")]
+  assert.equal(await sync(), true)
+  assert.deepEqual(bankRows(), original)
 })

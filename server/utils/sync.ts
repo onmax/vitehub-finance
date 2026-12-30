@@ -100,7 +100,7 @@ async function keyTransactions(accountId: string, rows: ProviderTransaction[], b
       const match = previous
         ? group.find(row => bookingFacts(row) === bookingFacts(previous))
           ?? group.find(row => sameBookingValue(previous, row)
-            && (!row.counterparty || !previous.counterparty || row.counterparty === previous.counterparty))
+            && row.counterparty && row.counterparty === previous.counterparty)
         : group[0]
       if (match) keys.set(match, key)
       // Number identical occurrences independently for each reference.
@@ -110,7 +110,7 @@ async function keyTransactions(accountId: string, rows: ProviderTransaction[], b
       others.forEach((row, index) => keys.set(row, `shared:${JSON.stringify([reference, hashes[index]])}`))
     }
   }
-  const computed = await dedupeKeys(rows)
+  const computed = await dedupeKeys(bank ? rows.map(row => row.externalId ? row : { ...row, description: bookingFacts(row) }) : rows)
   return rows.map((row, index) => {
     const dedupeKey = row.dedupeKey ?? computed[index]!
     if (!bank) return { ...row, dedupeKey }
@@ -139,28 +139,49 @@ function detailBookingKey(id: string | null | undefined, row: BookingFacts) {
 async function matchBankRows(accountId: string, rows: KeyedTransaction[], read: KeyedTransaction[], currentDelivery: SQL) {
   if (!rows.length) return rows
   const days = [...new Set(rows.map(row => row.date))]
+  const missingReference = rows.some(row => !row.externalId || row.dedupeKey.startsWith("h:"))
   const stored = await db.select({
     id: transaction.id, dedupeKey: transaction.dedupeKey, date: transaction.date, amountMinor: transaction.amountMinor,
     currency: transaction.currency, description: transaction.description, counterparty: transaction.counterparty, externalId: transaction.externalId,
   }).from(transaction).where(and(
     eq(transaction.accountId, accountId),
     inArray(transaction.date, sql`(select value from json_each(${JSON.stringify(days)}))`),
-    or(like(transaction.dedupeKey, "id:%"), like(transaction.dedupeKey, "h:%")),
+    or(like(transaction.dedupeKey, "id:%"), like(transaction.dedupeKey, "h:%"),
+      missingReference ? or(like(transaction.dedupeKey, "bank:%"), like(transaction.dedupeKey, "shared:%")) : undefined),
   ))
   if (!stored.length) return rows
 
   // A row returned under its own key has already answered for that occurrence in this read.
   const readKeys = new Set(read.map(row => row.dedupeKey))
   const available = new Map(stored.filter(row => !readKeys.has(row.dedupeKey)).map(row => [row.dedupeKey, row]))
+  // Only reference-free rows may consume an established booking under a different key.
+  const established = new Map<string, number>()
+  for (const [key, previous] of available) {
+    if (!key.startsWith("bank:") && !key.startsWith("shared:")) continue
+    const facts = bookingFacts(previous)
+    established.set(facts, (established.get(facts) ?? 0) + 1)
+    available.delete(key)
+  }
   const updates: BatchItem<"sqlite">[] = []
   const claim = (previous: typeof stored[number], row?: KeyedTransaction) => {
     available.delete(previous.dedupeKey)
-    if (row) updates.push(db.update(transaction).set({ externalId: row.externalId ?? null, dedupeKey: row.dedupeKey }).where(and(
+    if (row) updates.push(db.update(transaction).set({
+      externalId: row.externalId ?? null, dedupeKey: row.dedupeKey,
+      description: row.description.slice(0, 500), counterparty: row.counterparty || null,
+    }).where(and(
       eq(transaction.id, previous.id), eq(transaction.dedupeKey, previous.dedupeKey), currentDelivery,
     )))
   }
   const unmatched: KeyedTransaction[] = []
   for (const row of rows) {
+    if (row.dedupeKey.startsWith("h:")) {
+      const facts = bookingFacts(row)
+      const remaining = established.get(facts) ?? 0
+      if (remaining) {
+        established.set(facts, remaining - 1)
+        continue
+      }
+    }
     const previous = row.dedupeKey.startsWith("bank:") ? available.get(`id:${row.externalId}`) : undefined
     if (!previous || !agreesWithLegacyReference(previous, row)) {
       unmatched.push(row)
