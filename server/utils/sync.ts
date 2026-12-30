@@ -121,52 +121,59 @@ async function keyTransactions(accountId: string, rows: ProviderTransaction[], b
     const byReference = Map.groupBy(stored, row => row.externalId)
     const updates: BatchItem<"sqlite">[] = []
     for (const [reference, group] of groups) {
-      let key = `bank:${reference}`
       const occurrences = byReference.get(reference) ?? []
-      const primary = occurrences.find(row => row.dedupeKey === key)
-      let previous = primary
-      // Prefer exact evidence before allowing a single booking to be renamed.
-      let match = primary
-        ? group.find(row => bookingFacts(row) === bookingFacts(primary))
-          ?? group.find(row => sameBookingValue(primary, row)
-            && ((row.detailId && row.detailId === primary.detailId && (!row.counterparty || !primary.counterparty))
-              || (row.counterparty && row.counterparty === primary.counterparty)))
-        : group[0]
-      // A repeated reference alone cannot identify one of several purchases.
-      // Prefer an exact occurrence, then a unique candidate in the read window.
-      if (!match && group.length === 1) {
-        const row = group[0]!
-        const exact = occurrences.filter(item => bookingFacts(item) === bookingFacts(row))
-        const candidates = exact.length ? exact : occurrences.filter(item => {
-          if (sameBookingValue(item, row) || (since && !matchesWindow(item, row, since))) return false
-          // A different detail id and day alone can also mean a second identical purchase.
-          return item.date === row.date || item.amountMinor !== row.amountMinor || item.currency !== row.currency
-            || !item.detailId || item.detailId === row.detailId
-        })
-        if (candidates.length === 1) {
-          previous = candidates[0]!
-          key = previous.dedupeKey
-          match = row
+      const available = new Set(occurrences)
+      type Stored = typeof occurrences[number]
+      function assign(row: ProviderTransaction, previous: Stored) {
+        keys.set(row, previous.dedupeKey)
+        available.delete(previous)
+        if (sameBookingValue(previous, row) && (bookingFacts(row) !== bookingFacts(previous)
+          || (row.detailId && row.detailId !== previous.detailId))) {
+          updates.push(db.update(transaction).set({
+            bankDetailId: row.detailId, description: row.description.slice(0, 500), counterparty: row.counterparty || null,
+          }).where(and(eq(transaction.accountId, accountId), eq(transaction.dedupeKey, previous.dedupeKey), bank)))
         }
       }
-      if (match) keys.set(match, key)
-      if (match && previous && sameBookingValue(previous, match) && (bookingFacts(match) !== bookingFacts(previous)
-        || (match.detailId && match.detailId !== previous.detailId))) {
-        updates.push(db.update(transaction).set({
-          bankDetailId: match.detailId, description: match.description.slice(0, 500), counterparty: match.counterparty || null,
-        }).where(and(eq(transaction.accountId, accountId), eq(transaction.dedupeKey, key), bank)))
+
+      // Reserve unchanged purchases first, independent of statement order.
+      const exact = Map.groupBy(occurrences, bookingFacts)
+      for (const row of group) {
+        const previous = exact.get(bookingFacts(row))?.pop()
+        if (previous) assign(row, previous)
       }
+      function reconcile(agrees: (item: Stored, row: ProviderTransaction) => boolean) {
+        if (!available.size) return
+        const unmatched = group.filter(row => !keys.has(row))
+        for (const row of unmatched) {
+          const candidates = [...available].filter(item => agrees(item, row))
+          const [item] = candidates
+          if (item && candidates.length === 1 && !unmatched.some(other => other !== row && agrees(item, other))) {
+            assign(row, item)
+          }
+        }
+      }
+      reconcile((item, row) => sameBookingValue(item, row) && Boolean(
+        (row.detailId && row.detailId === item.detailId && (!row.counterparty || !item.counterparty))
+        || (row.counterparty && row.counterparty === item.counterparty)))
+      reconcile((item, row) => {
+        if (sameBookingValue(item, row) || (since && !matchesWindow(item, row, since))) return false
+        if (item.detailId && item.detailId === row.detailId) return true
+        // Rotating detail ids need merchant evidence. A different day alone may be a repeat purchase.
+        if (item.detailId && item.amountMinor === row.amountMinor && item.currency === row.currency) return false
+        return item.counterparty && row.counterparty
+          ? item.counterparty === row.counterparty
+          : item.description === row.description.slice(0, 500)
+      })
+      if (!occurrences.length) keys.set(group[0]!, `bank:${reference}`)
       // Number identical occurrences independently for each reference.
-      const others = group.filter(row => row !== match)
+      const others = group.filter(row => !keys.has(row))
       if (!others.length) continue
       const hashes = await dedupeKeys(others.map(row => ({ ...row, externalId: null, description: bookingFacts(row) })))
       // A corrected shared booking still has the key assigned before its revision.
-      const remaining = Map.groupBy(occurrences.filter(item => item !== previous), bookingFacts)
       const used = new Set(occurrences.map(item => item.dedupeKey))
       others.forEach((row, index) => {
-        const existing = remaining.get(bookingFacts(row))?.pop()
         const computed = `shared:${JSON.stringify([reference, hashes[index]])}`
-        keys.set(row, existing?.dedupeKey ?? (used.has(computed) ? `shared:${crypto.randomUUID()}` : computed))
+        keys.set(row, used.has(computed) ? `shared:${crypto.randomUUID()}` : computed)
       })
     }
     await updateBookings(updates)
@@ -386,7 +393,10 @@ export async function insertTransactions(
     }
     const updates = batchRows.flatMap((row) => {
       if (newKeys.has(row.dedupeKey)) return []
-      const booking = bank && isBankBooking(row.dedupeKey) ? { date: row.date, amountMinor: row.amountMinor, currency: row.currency } : undefined
+      const booking = bank && isBankBooking(row.dedupeKey) ? {
+        date: row.date, amountMinor: row.amountMinor, currency: row.currency,
+        bankDetailId: row.detailId ?? null, description: row.description.slice(0, 500), counterparty: row.counterparty || null,
+      } : undefined
       const settlement = row.payment && { payment: row.payment, status: settlementStatus(row.payment) }
       if (!booking && !settlement) return []
       // Existing transfers, refunds and splits depend on the booking's facts.

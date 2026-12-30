@@ -866,3 +866,32 @@ test("promoted statement imports remain idempotent and leave new references avai
   assert.equal(await sync(), true)
   assert.equal(bankRows().length, 3)
 })
+
+test("a reused reference with a different merchant and amount preserves both purchases", async () => {
+  const accounts = { acc: [bankCharge("coffee", "shared")] }
+  bankStatement(accounts)
+  assert.equal(await sync(), true)
+  const [original] = bankRows()
+  accounts.acc = [{ ...bankCharge("lunch", "shared", "9.00"), remittance_information: ["Lunch"] }]
+  assert.equal(await sync(), true)
+  assert.equal(bankRows().length, 2)
+  assert.deepEqual(bankRows().find(row => row.id === original.id), original)
+})
+
+for (const together of [true, false]) {
+  test(`a shared booking correction survives a repeat read (together: ${together})`, async () => {
+    const first = { ...bankCharge("first", "shared"), booking_date: date(60) }
+    const second = bankCharge("second", "shared", "5.00")
+    const accounts = { acc: [first, second] }
+    bankStatement(accounts)
+    assert.equal(await sync(), true)
+    const original = bankRows()
+    second.transaction_amount.amount = "6.00"
+    second.remittance_information = ["Coffee Madrid"]
+    accounts.acc = together ? [second, first] : [second]
+    for (let i = 0; i < 2; i++) {
+      assert.equal(await sync(), true)
+      assert.deepEqual(bankRows(), original.map(row => row.amount_minor === -500 ? { ...row, amount_minor: -600 } : row))
+    }
+  })
+}
