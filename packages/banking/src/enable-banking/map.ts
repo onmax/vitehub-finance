@@ -27,8 +27,8 @@ export interface EbBalance {
 }
 
 export interface EbTransaction {
-  entry_reference?: string | null
   transaction_id?: string | null
+  entry_reference?: string | null
   transaction_amount: { amount: string; currency: string }
   credit_debit_indicator?: "CRDT" | "DBIT" | string | null
   booking_date?: string | null
@@ -108,7 +108,8 @@ export function mapTransactions(rows: EbTransaction[]): BankTransaction[] {
       .filter(Boolean)
       .join(" ")
     mapped.push({
-      externalId: row.transaction_id || row.entry_reference || null,
+      externalId: row.entry_reference || null,
+      ...(row.transaction_id && { detailId: row.transaction_id }),
       date: date.slice(0, 10),
       amountMinor: debit ? -absolute : absolute,
       currency,

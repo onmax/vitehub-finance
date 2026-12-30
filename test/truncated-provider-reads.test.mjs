@@ -63,6 +63,7 @@ const hooks = registerHooks({
   },
 })
 const { default: queue } = await import("../server/queues/sync.ts")
+const { insertTransactions } = await import("../server/utils/sync.ts")
 hooks.deregister()
 
 sqlite.exec(`
@@ -408,7 +409,7 @@ for (const mode of ["inline", "queued"]) {
             windows[account] = from
             // One transaction every five days, as far back as asked and up to the day of this sync.
             const made = Array.from({ length: 90 }, (_, i) => i * 5 + 1).filter((ago) => ago >= days - elapsed && date(ago) >= from)
-            return { transactions: made.map((ago) => ({ transaction_id: `${account}-${ago}`, booking_date: date(ago), transaction_amount: { amount: "1.00", currency: "EUR" }, credit_debit_indicator: "CRDT" })), continuation_key: null }
+            return { transactions: made.map((ago) => ({ entry_reference: `${account}-${ago}`, booking_date: date(ago), transaction_amount: { amount: "1.00", currency: "EUR" }, credit_debit_indicator: "CRDT" })), continuation_key: null }
           }
           const next = async () => {
             windows = {}
@@ -486,3 +487,323 @@ for (const [provider, [address, make, answers]] of Object.entries(walletHistory)
           assert.equal(missed, Math.ceil((days - 1) / 5))
           assert.equal(await next(), healthy)
         })
+
+const bankCharge = (transactionId, reference, amount = "3.25", currency = "EUR") => ({
+  transaction_id: transactionId,
+  entry_reference: reference,
+  booking_date: date(0),
+  transaction_amount: { amount, currency },
+  credit_debit_indicator: "DBIT",
+  remittance_information: ["Coffee"],
+})
+
+function bankStatement(accounts) {
+  connect("enable_banking", { sessionId: "s", accounts: Object.keys(accounts) })
+  answer = url => url.pathname.endsWith("/balances")
+    ? { balances: [{ balance_type: "CLBD", balance_amount: { amount: "12.50", currency: "EUR" } }] }
+    : { transactions: accounts[url.pathname.split("/")[2]] }
+}
+
+const bankRows = () => rows(`SELECT t.id, a.external_id account, t.external_id, t.dedupe_key, t.amount_minor, t.note,
+  t.hidden, t.category_id, r.splits
+  FROM "transaction" t JOIN financial_account a ON a.id = t.account_id
+  LEFT JOIN transaction_review r ON r.transaction_id = t.id
+  ORDER BY a.external_id, t.id`)
+
+for (const reference of ["original-booking", undefined]) {
+  test(`bank sync ignores changing transaction detail ids ${reference ? "with a reference" : "without a reference"}`, async () => {
+    const accounts = { acc: [bankCharge("first-read", reference)] }
+    bankStatement(accounts)
+    assert.equal(await sync(), true)
+    const original = bankRows()
+    assert.equal(original.length, 1)
+    accounts.acc = [bankCharge("next-read", reference)]
+    assert.equal(await sync(), true)
+    assert.deepEqual(bankRows(), original)
+  })
+}
+
+for (const [label, priorKey, reference] of [
+  ["new hash", null, undefined],
+  ["new hash with a new reference", null, "booking"],
+  ["legacy id", "id:detail", undefined],
+  ["legacy id with a new reference", "id:detail", "booking"],
+]) {
+  test(`bank sync preserves a renamed purchase matched by its detail id (${label})`, async () => {
+    const accounts = { acc: priorKey ? [] : [bankCharge("detail")] }
+    bankStatement(accounts)
+    assert.equal(await sync(), true)
+    if (priorKey) sqlite.prepare(`INSERT INTO "transaction" (id, household_id, account_id, external_id, dedupe_key, date, amount_minor, currency, description)
+      SELECT 'original', 'hh', id, 'detail', ?, ?, -325, 'EUR', 'Coffee' FROM financial_account`).run(priorKey, date(0))
+    sqlite.exec(`UPDATE "transaction" SET note = 'Keep this'`)
+    const [original] = bankRows()
+
+    accounts.acc = [{ ...bankCharge("detail", reference), remittance_information: ["Coffee Madrid"] }]
+    assert.equal(await sync(), true)
+    assert.deepEqual(bankRows().map(({ id, amount_minor, note }) => ({ id, amount_minor, note })), [
+      { id: original.id, amount_minor: -325, note: "Keep this" },
+    ])
+    if (reference) assert.equal(bankRows()[0].dedupe_key, `bank:${reference}`)
+    accounts.acc[0].transaction_id = "rotated"
+    assert.equal(await sync(), true)
+    assert.deepEqual(bankRows().map(row => row.id), [original.id])
+    accounts.acc[0].entry_reference = reference ?? "promoted"
+    assert.equal(await sync(), true)
+    assert.deepEqual(bankRows().map(row => row.id), [original.id])
+  })
+}
+
+test("a repeated bank detail id cannot claim a purchase already matched in the read", async () => {
+  const first = bankCharge("reused")
+  const accounts = { acc: [first] }
+  bankStatement(accounts)
+  assert.equal(await sync(), true)
+  const [original] = bankRows()
+
+  const second = { ...first, remittance_information: ["Coffee Madrid"] }
+  for (const charges of [[second, first], [first, second]]) {
+    accounts.acc = charges
+    assert.equal(await sync(), true)
+    assert.equal(bankRows().length, 2)
+    assert.deepEqual(bankRows().find(row => row.id === original.id), original)
+  }
+})
+
+for (const [label, other] of [
+  ["merchant", { ...bankCharge("lunch", "shared"), creditor: { name: "Deli" }, remittance_information: ["Lunch"] }],
+  ["amount", { ...bankCharge("shoes", "shared", "42.00"), remittance_information: ["Shoes"] }],
+  ["currency", bankCharge("usd", "shared", "3.25", "USD")],
+  ["date", { ...bankCharge("earlier", "shared"), booking_date: date(1) }],
+]) {
+  test(`a shared bank reference preserves purchases with a different ${label} in either order`, async () => {
+    const first = bankCharge("coffee", "shared")
+    const accounts = { acc: [first, other] }
+    bankStatement(accounts)
+    assert.equal(await sync(), true)
+    const original = bankRows()
+    assert.equal(original.length, 2)
+    assert.equal(original.filter(row => row.dedupe_key === "bank:shared").length, 1)
+    accounts.acc.reverse()
+    assert.equal(await sync(), true)
+    assert.deepEqual(bankRows(), original)
+  })
+}
+
+test("a bank reference identifies a booking only within its own account", async () => {
+  const accounts = { checking: [bankCharge("first", "same-reference")], savings: [bankCharge("second", "same-reference")] }
+  bankStatement(accounts)
+  assert.equal(await sync(), true)
+  const original = bankRows()
+  assert.deepEqual(original.map(row => row.account), ["checking", "savings"])
+  accounts.checking = [bankCharge("second", "same-reference")]
+  accounts.savings = [bankCharge("first", "same-reference")]
+  assert.equal(await sync(), true)
+  assert.deepEqual(bankRows(), original)
+})
+
+for (const references of [["coffee-a", "coffee-b"], [undefined, undefined]]) {
+  test(`equal charges survive an upgrade and repeated reads ${references[0] ? "with references" : "without references"}`, async () => {
+    const accounts = { acc: [] }
+    bankStatement(accounts)
+    assert.equal(await sync(), true)
+    sqlite.exec(`INSERT OR IGNORE INTO category (id, household_id, name, kind) VALUES ('coffee-category', 'hh', 'Coffee', 'expense');
+      INSERT INTO "transaction" (id, household_id, account_id, external_id, dedupe_key, date, amount_minor, currency, description, note, hidden, category_id, category_locked)
+      SELECT 'original-' || n, 'hh', id, 'old-' || n, 'id:old-' || n, '${date(0)}', -325, 'EUR', 'Coffee', 'Note ' || n, n = 1, 'coffee-category', 1
+      FROM financial_account CROSS JOIN (SELECT 1 n UNION ALL SELECT 2);
+      INSERT INTO transaction_review (transaction_id, splits, revision) VALUES ('original-1', '[{"amountMinor":-325,"categoryId":"coffee-category"}]', 'saved')`)
+    const edited = () => bankRows().map(({ id, amount_minor, note, hidden, category_id, splits }) => ({ id, amount_minor, note, hidden, category_id, splits }))
+    const original = edited()
+    assert.equal(original.length, 2)
+    assert.equal(original[0].hidden, 1)
+
+    for (const prefix of ["upgrade", "retry"]) {
+      accounts.acc = references.map((reference, index) => bankCharge(`${prefix}-${index}`, reference)).reverse()
+      assert.equal(await sync(), true)
+      assert.deepEqual(edited(), original)
+    }
+  })
+}
+
+test("an unchanged legacy booking acquires the stable reference on the original row", async () => {
+  const accounts = { acc: [] }
+  bankStatement(accounts)
+  assert.equal(await sync(), true)
+  sqlite.exec(`INSERT INTO "transaction" (id, household_id, account_id, external_id, dedupe_key, date, amount_minor, currency, description, note)
+    SELECT 'original', 'hh', id, 'old', 'id:old', '${date(0)}', -325, 'EUR', 'Coffee', 'Keep this' FROM financial_account`)
+  accounts.acc = [bankCharge("different-details", "permanent")]
+  assert.equal(await sync(), true)
+  assert.deepEqual(bankRows().map(({ id, external_id, note }) => ({ id, external_id, note })), [
+    { id: "original", external_id: "permanent", note: "Keep this" },
+  ])
+})
+
+test("an existing bank reference survives a changed description on upgrade", async () => {
+  const accounts = { acc: [] }
+  bankStatement(accounts)
+  assert.equal(await sync(), true)
+  sqlite.exec(`INSERT INTO "transaction" (id, household_id, account_id, external_id, dedupe_key, date, amount_minor, currency, description, counterparty, note)
+    SELECT 'original', 'hh', id, 'coffee-ref', 'id:coffee-ref', '${date(0)}', -325, 'EUR', 'Original text', 'Cafe', 'Keep this' FROM financial_account`)
+
+  accounts.acc = [{ ...bankCharge(undefined, "coffee-ref"), creditor: { name: "Cafe" } }]
+  assert.equal(await sync(), true)
+  assert.deepEqual(bankRows().map(({ id, amount_minor, note }) => ({ id, amount_minor, note })), [
+    { id: "original", amount_minor: -325, note: "Keep this" },
+  ])
+})
+
+test("legacy twins with their own bank references leave a third purchase distinct", async () => {
+  const accounts = { acc: [] }
+  bankStatement(accounts)
+  assert.equal(await sync(), true)
+  sqlite.exec(`INSERT INTO "transaction" (id, household_id, account_id, external_id, dedupe_key, date, amount_minor, currency, description, note)
+    SELECT 'original-' || n, 'hh', id, 'coffee-' || n, 'id:coffee-' || n, '${date(0)}', -325, 'EUR', 'Coffee', 'Note ' || n
+    FROM financial_account CROSS JOIN (SELECT 1 n UNION ALL SELECT 2)`)
+  const original = bankRows().map(({ id, note }) => ({ id, note }))
+
+  accounts.acc = [bankCharge(undefined, "coffee-2"), bankCharge(undefined, "coffee-1")]
+  assert.equal(await sync(), true)
+  accounts.acc = [bankCharge(undefined, "coffee-3")]
+  assert.equal(await sync(), true)
+  assert.equal(bankRows().length, 3)
+  assert.deepEqual(bankRows().filter(row => row.note).map(({ id, note }) => ({ id, note })), original)
+  assert.equal(bankRows().find(row => !row.note).external_id, "coffee-3")
+})
+
+for (const [label, amount, counterparty] of [["amount", "5.25", "Cafe"], ["counterparty", "3.25", "Bakery"]]) {
+  test(`a legacy detail id that equals another bank reference cannot merge a distinct ${label}`, async () => {
+    const accounts = { acc: [] }
+    bankStatement(accounts)
+    assert.equal(await sync(), true)
+    sqlite.exec(`INSERT INTO "transaction" (id, household_id, account_id, external_id, dedupe_key, date, amount_minor, currency, description, counterparty, note)
+      SELECT 'original', 'hh', id, 'colliding', 'id:colliding', '${date(0)}', -325, 'EUR', 'Coffee', 'Cafe', 'Original purchase' FROM financial_account`)
+    const [original] = bankRows()
+
+    accounts.acc = [{ ...bankCharge(undefined, "colliding", amount), creditor: { name: counterparty } }]
+    assert.equal(await sync(), true)
+    const purchases = bankRows()
+    assert.equal(purchases.length, 2)
+    assert.deepEqual(purchases.find(row => row.id === original.id), original)
+    assert.equal(purchases.find(row => row.id !== original.id).dedupe_key, "bank:colliding")
+  })
+}
+
+test("equal amounts in different currencies are distinct bank bookings", async () => {
+  const accounts = { acc: [] }
+  bankStatement(accounts)
+  assert.equal(await sync(), true)
+  sqlite.exec(`INSERT INTO "transaction" (id, household_id, account_id, external_id, dedupe_key, date, amount_minor, currency, description)
+    SELECT 'original', 'hh', id, 'old', 'id:old', '${date(0)}', -325, 'EUR', 'Coffee' FROM financial_account`)
+  accounts.acc = [bankCharge("new", "permanent", "3.25", "USD")]
+  assert.equal(await sync(), true)
+  assert.equal(bankRows().length, 2)
+})
+
+test("a reused detail id cannot replace a different bank charge", async () => {
+  const accounts = { acc: [bankCharge("reused", "first-charge")] }
+  bankStatement(accounts)
+  assert.equal(await sync(), true)
+  const [original] = bankRows()
+  assert.equal(original.amount_minor, -325)
+
+  accounts.acc = [bankCharge("reused", "second-charge", "5.25")]
+  assert.equal(await sync(), true)
+  const read = bankRows()
+  assert.deepEqual(read.map(row => row.amount_minor).sort(), [-325, -525])
+  assert.deepEqual(read.find(row => row.id === original.id), original)
+})
+
+test("fresh twin bank charges without references count twice on every read", async () => {
+  const accounts = { acc: [bankCharge("reused"), bankCharge("reused")] }
+  bankStatement(accounts)
+  assert.equal(await sync(), true)
+  const original = bankRows()
+  assert.equal(original.length, 2)
+
+  accounts.acc = [bankCharge("changed"), bankCharge("changed")]
+  assert.equal(await sync(), true)
+  assert.deepEqual(bankRows(), original)
+})
+
+for (const overlap of [true, false]) {
+  test(`shared references survive changing sync windows (overlap=${overlap})`, async () => {
+    const first = bankCharge("first", "shared")
+    const second = { ...bankCharge("second", "shared"), booking_date: date(1) }
+    const accounts = { acc: [first] }
+    bankStatement(accounts)
+    assert.equal(await sync(), true)
+    const [original] = bankRows()
+    for (const window of [overlap ? [second, first] : [second], [second], [first, second]]) {
+      accounts.acc = window
+      assert.equal(await sync(), true)
+      assert.equal(bankRows().length, 2)
+      assert.deepEqual(bankRows().find(row => row.id === original.id), original)
+    }
+  })
+}
+
+test("a new reference and a rotated detail id promote the original hash booking", async () => {
+  const accounts = { acc: [bankCharge("old")] }
+  bankStatement(accounts)
+  assert.equal(await sync(), true)
+  sqlite.exec(`UPDATE "transaction" SET note = 'Keep'`)
+  const [original] = bankRows()
+  accounts.acc = [bankCharge("new", "stable")]
+  assert.equal(await sync(), true)
+  assert.deepEqual(bankRows(), [{ ...original, external_id: "stable", dedupe_key: "bank:stable" }])
+})
+
+for (const [label, first, second] of [
+  ["currency", bankCharge("a"), bankCharge("b", undefined, "3.25", "USD")],
+  ["merchant", { ...bankCharge("a"), creditor: { name: "Cafe" } }, { ...bankCharge("b"), creditor: { name: "Deli" } }],
+  ["description", bankCharge("a", "shared"), { ...bankCharge("b", "shared"), remittance_information: ["Lunch"] }],
+]) {
+  test(`separate bank reads preserve purchases differing by ${label}`, async () => {
+    const accounts = { acc: [first] }
+    bankStatement(accounts)
+    assert.equal(await sync(), true)
+    accounts.acc = [second]
+    assert.equal(await sync(), true)
+    assert.equal(bankRows().length, 2)
+  })
+}
+
+test("missing references preserve both established identities", async () => {
+  const accounts = { acc: [bankCharge("a", "shared"), bankCharge("b", "shared", "5.25")] }
+  bankStatement(accounts)
+  assert.equal(await sync(), true)
+  const original = bankRows()
+  accounts.acc = [bankCharge("a"), bankCharge("b", undefined, "5.25")]
+  assert.equal(await sync(), true)
+  assert.deepEqual(bankRows(), original)
+})
+
+test("a stable reference and detail id corroborate a rename", async () => {
+  const accounts = { acc: [bankCharge("detail", "stable")] }
+  bankStatement(accounts)
+  assert.equal(await sync(), true)
+  const original = bankRows()
+  accounts.acc[0].remittance_information = ["Coffee Madrid"]
+  assert.equal(await sync(), true)
+  accounts.acc[0].transaction_id = "rotated"
+  assert.equal(await sync(), true)
+  assert.deepEqual(bankRows(), original)
+})
+
+test("promoted statement imports remain idempotent and leave new references available", async () => {
+  const accounts = { acc: [] }
+  bankStatement(accounts)
+  assert.equal(await sync(), true)
+  const [account] = rows("SELECT id, household_id householdId FROM financial_account")
+  const coffee = { date: date(0), amountMinor: -325, currency: "EUR", description: "Coffee" }
+  const repeat = () => insertTransactions(account, [coffee, { ...coffee }], [], undefined, {
+    who: { userId: "u1", householdId: "hh", role: "owner", via: "browser" },
+  })
+  assert.equal(await repeat(), 2)
+  accounts.acc = [bankCharge("one", "a"), bankCharge("two", "b")]
+  assert.equal(await sync(), true)
+  assert.deepEqual(bankRows().map(row => row.external_id).sort(), ["a", "b"])
+  assert.equal(await repeat(), 0)
+  accounts.acc = [bankCharge("three", "c")]
+  assert.equal(await sync(), true)
+  assert.equal(bankRows().length, 3)
+})

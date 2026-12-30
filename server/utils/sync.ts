@@ -1,4 +1,5 @@
-import { and, eq, exists, inArray, like, min, notExists, sql, type SQL } from "drizzle-orm"
+import { and, eq, exists, inArray, like, min, notExists, or, sql, type SQL } from "drizzle-orm"
+import type { BatchItem } from "drizzle-orm/batch"
 import { createLogger, type RequestLogger } from "evlog"
 import type { Lease } from "vite-hub/runtime"
 import { db, useLeases } from "vite-hub/database"
@@ -71,6 +72,169 @@ async function changedTransactions<T extends ProviderTransaction & { dedupeKey: 
   return changed
 }
 
+type KeyedTransaction = ProviderTransaction & { dedupeKey: string }
+type BookingFacts = Pick<ProviderTransaction, "date" | "amountMinor" | "currency" | "description" | "counterparty">
+
+function sameBookingValue(previous: BookingFacts, row: BookingFacts) {
+  return previous.date === row.date && previous.amountMinor === row.amountMinor && previous.currency === row.currency
+}
+
+async function keyTransactions(accountId: string, rows: ProviderTransaction[], bank?: SQL): Promise<KeyedTransaction[]> {
+  const keys = new Map<ProviderTransaction, string>()
+  if (bank) {
+    const groups = Map.groupBy(rows.filter(row => row.externalId), row => row.externalId!)
+    // A reference can become ambiguous even when the two purchases never appear in the same window.
+    const references = [...groups.keys()].map(reference => `bank:${reference}`)
+    const stored = references.length ? await db.select({
+      detailId: transaction.bankDetailId, dedupeKey: transaction.dedupeKey, date: transaction.date, amountMinor: transaction.amountMinor,
+      currency: transaction.currency, description: transaction.description, counterparty: transaction.counterparty,
+    }).from(transaction).where(and(
+      eq(transaction.accountId, accountId),
+      inArray(transaction.dedupeKey, sql`(select value from json_each(${JSON.stringify(references)}))`),
+    )) : []
+    const primary = new Map(stored.map(row => [row.dedupeKey, row]))
+    const updates: BatchItem<"sqlite">[] = []
+    for (const [reference, group] of groups) {
+      const key = `bank:${reference}`
+      const previous = primary.get(key)
+      // Prefer exact evidence before allowing a single booking to be renamed.
+      const match = previous
+        ? group.find(row => bookingFacts(row) === bookingFacts(previous))
+          ?? group.find(row => sameBookingValue(previous, row)
+            && ((row.detailId && row.detailId === previous.detailId && (!row.counterparty || !previous.counterparty))
+              || (row.counterparty && row.counterparty === previous.counterparty)))
+        : group[0]
+      if (match) keys.set(match, key)
+      if (match && previous && (bookingFacts(match) !== bookingFacts(previous)
+        || (match.detailId && match.detailId !== previous.detailId))) {
+        updates.push(db.update(transaction).set({
+          bankDetailId: match.detailId, description: match.description.slice(0, 500), counterparty: match.counterparty || null,
+        }).where(and(eq(transaction.accountId, accountId), eq(transaction.dedupeKey, key), bank)))
+      }
+      // Number identical occurrences independently for each reference.
+      const others = group.filter(row => row !== match)
+      if (!others.length) continue
+      const hashes = await dedupeKeys(others.map(row => ({ ...row, externalId: null, description: bookingFacts(row) })))
+      others.forEach((row, index) => keys.set(row, `shared:${JSON.stringify([reference, hashes[index]])}`))
+    }
+    await updateBookings(updates)
+  }
+  const computed = await dedupeKeys(bank ? rows.map(row => row.externalId ? row : { ...row, description: bookingFacts(row) }) : rows)
+  return rows.map((row, index) => {
+    const dedupeKey = row.dedupeKey ?? computed[index]!
+    if (!bank) return { ...row, dedupeKey }
+    if (!row.externalId) return { ...row, externalId: row.detailId, dedupeKey }
+    return { ...row, dedupeKey: keys.get(row)! }
+  })
+}
+
+function bookingFacts(row: BookingFacts) {
+  return JSON.stringify([row.date, row.amountMinor, row.currency, row.description.slice(0, 500), row.counterparty || null])
+}
+
+// Old keys could hold either kind of bank identifier. Require matching booking facts before trusting a reused key.
+function agreesWithLegacyReference(previous: BookingFacts, row: BookingFacts) {
+  return sameBookingValue(previous, row) && (
+    (previous.counterparty && previous.counterparty === row.counterparty) ||
+    (previous.description === row.description.slice(0, 500) && (!previous.counterparty || !row.counterparty))
+  )
+}
+
+function detailBookingKey(id: string | null | undefined, row: BookingFacts) {
+  return id ? JSON.stringify([id, row.date, row.amountMinor, row.currency]) : null
+}
+
+/** Use corroborated legacy references and booking facts before considering a bank's reusable detail id. */
+async function matchBankRows(accountId: string, rows: KeyedTransaction[], read: KeyedTransaction[], currentDelivery: SQL) {
+  if (!rows.length) return rows
+  const days = [...new Set(rows.map(row => row.date))]
+  const missingReference = rows.some(row => !row.externalId || row.dedupeKey.startsWith("h:"))
+  const stored = await db.select({
+    id: transaction.id, dedupeKey: transaction.dedupeKey, date: transaction.date, amountMinor: transaction.amountMinor,
+    currency: transaction.currency, description: transaction.description, counterparty: transaction.counterparty, externalId: transaction.externalId,
+  }).from(transaction).where(and(
+    eq(transaction.accountId, accountId),
+    inArray(transaction.date, sql`(select value from json_each(${JSON.stringify(days)}))`),
+    or(like(transaction.dedupeKey, "id:%"), like(transaction.dedupeKey, "h:%"),
+      missingReference ? or(like(transaction.dedupeKey, "bank:%"), like(transaction.dedupeKey, "shared:%")) : undefined),
+  ))
+  if (!stored.length) return rows
+
+  // A row returned under its own key has already answered for that occurrence in this read.
+  const readKeys = new Set(read.map(row => row.dedupeKey))
+  const available = new Map(stored.filter(row => !readKeys.has(row.dedupeKey)).map(row => [row.dedupeKey, row]))
+  // Only reference-free rows may consume an established booking under a different key.
+  const established = new Map<string, number>()
+  for (const [key, previous] of available) {
+    if (!key.startsWith("bank:") && !key.startsWith("shared:")) continue
+    const facts = bookingFacts(previous)
+    established.set(facts, (established.get(facts) ?? 0) + 1)
+    available.delete(key)
+  }
+  const updates: BatchItem<"sqlite">[] = []
+  const claim = (previous: typeof stored[number], row: KeyedTransaction) => {
+    available.delete(previous.dedupeKey)
+    updates.push(db.update(transaction).set({
+      bankDetailId: row.detailId,
+      importKey: previous.dedupeKey.startsWith("h:") ? sql`coalesce(${transaction.importKey}, ${previous.dedupeKey})` : undefined,
+      externalId: row.externalId ?? null, dedupeKey: row.dedupeKey,
+      description: row.description.slice(0, 500), counterparty: row.counterparty || null,
+    }).where(and(
+      eq(transaction.id, previous.id), eq(transaction.dedupeKey, previous.dedupeKey), currentDelivery,
+    )))
+  }
+  const unmatched: KeyedTransaction[] = []
+  for (const row of rows) {
+    if (row.dedupeKey.startsWith("h:")) {
+      const facts = bookingFacts(row)
+      const remaining = established.get(facts) ?? 0
+      if (remaining) {
+        established.set(facts, remaining - 1)
+        continue
+      }
+    }
+    const previous = row.dedupeKey.startsWith("bank:") ? available.get(`id:${row.externalId}`) : undefined
+    if (!previous || !agreesWithLegacyReference(previous, row)) {
+      unmatched.push(row)
+      continue
+    }
+    claim(previous, row)
+  }
+
+  const priorByFacts = Map.groupBy(available.values(), bookingFacts)
+  const unmatchedByFacts: KeyedTransaction[] = []
+  for (const [facts, incoming] of Map.groupBy(unmatched, bookingFacts)) {
+    const prior = priorByFacts.get(facts) ?? []
+    // Consume each occurrence once so later windows cannot reuse it for another reference.
+    const matched = Math.min(prior.length, incoming.length)
+    for (let i = 0; i < matched; i++) claim(prior[i]!, incoming[i]!)
+    unmatchedByFacts.push(...incoming.slice(matched))
+  }
+
+  const priorByDetail = Map.groupBy(available.values(), row => detailBookingKey(row.externalId, row))
+  const insert: KeyedTransaction[] = []
+  for (const [detail, incoming] of Map.groupBy(unmatchedByFacts, row => detailBookingKey(row.detailId, row))) {
+    const prior = detail ? priorByDetail.get(detail) : undefined
+    const [row] = incoming
+    const previous = prior?.[0]
+    if (incoming.length === 1 && prior?.length === 1 && previous && row
+      && (!previous.counterparty || !row.counterparty || previous.counterparty === row.counterparty)) {
+      claim(previous, row)
+    } else {
+      insert.push(...incoming)
+    }
+  }
+  await updateBookings(updates)
+  return insert
+}
+
+async function updateBookings(updates: BatchItem<"sqlite">[]) {
+  for (let start = 0; start < updates.length; start += INSERT_BATCH_ROWS) {
+    const [first, ...rest] = updates.slice(start, start + INSERT_BATCH_ROWS)
+    if (first) await db.batch([first, ...rest])
+  }
+}
+
 /**
  * Inserts the rows this account doesn't have yet (by dedupe key) with categories from the rules, and returns how many were
  * new. A row the provider calls a transfer gets `transferCategoryId` when no rule matches; an excluding rule excludes
@@ -82,14 +246,15 @@ export async function insertTransactions(
   rules: Rule[],
   transferCategoryId?: string,
   writer?: { who: Member; agent?: Agent },
-  currentDelivery?: SQL,
+  delivery?: { current: SQL; bank: boolean },
 ) {
+  const currentDelivery = delivery?.current
   const valid = rows.filter((row) => isDate(row.date) && Number.isSafeInteger(row.amountMinor))
-  const computed = await dedupeKeys(valid)
-  const keyed = valid.map((row, index) => ({ ...row, dedupeKey: row.dedupeKey ?? computed[index]! }))
+  const keyed = await keyTransactions(account.id, valid, delivery?.bank ? delivery.current : undefined)
   // The same key twice in one batch (a bank repeating an id) would abort the whole insert otherwise.
   const unique = [...new Map(keyed.map((row) => [row.dedupeKey, row] as const)).values()]
-  const pending = writer ? unique : await changedTransactions(account.id, unique)
+  const changed = writer ? unique : await changedTransactions(account.id, unique)
+  const pending = delivery?.bank ? await matchBankRows(account.id, changed, unique, delivery.current) : changed
   // Imports pass one JSON parameter per statement. Bound the text and activity payloads separately.
   const chunkSize = writer ? 250 : TRANSACTION_CHUNK
   const batchSize = writer ? 1000 : INSERT_BATCH_ROWS
@@ -108,6 +273,7 @@ export async function insertTransactions(
           accountId: account.id,
           // Undefined, not null: drizzle writes a literal NULL instead of binding a parameter.
           externalId: row.externalId || undefined,
+          bankDetailId: row.detailId,
           dedupeKey: row.dedupeKey,
           date: row.date,
           amountMinor: row.amountMinor,
@@ -132,13 +298,17 @@ export async function insertTransactions(
         continue
       }
       statements.push(db.all<{ dedupeKey: string }>(sql`
-        insert into ${transaction} (id, household_id, account_id, external_id, dedupe_key, date, amount_minor,
+        insert into ${transaction} (id, household_id, account_id, external_id, bank_detail_id, dedupe_key, date, amount_minor,
           payment, status, currency, description, counterparty, category_id, category_source, excluded, exclude_source)
-        select value ->> 'id', ${account.householdId}, ${account.id}, value ->> 'externalId', value ->> 'dedupeKey',
+        select value ->> 'id', ${account.householdId}, ${account.id}, value ->> 'externalId', value ->> 'bankDetailId', value ->> 'dedupeKey',
           value ->> 'date', value ->> 'amountMinor', value ->> 'payment', value ->> 'status', value ->> 'currency',
           value ->> 'description', value ->> 'counterparty', value ->> 'categoryId', value ->> 'categorySource',
           coalesce(value ->> 'excluded', 0), value ->> 'excludeSource'
         from json_each(${JSON.stringify(values)}) where ${currentDelivery ?? sql`true`}
+          ${writer ? sql`and not exists (
+            select 1 from ${transaction} where ${transaction.accountId} = ${account.id}
+              and ${transaction.importKey} = (value ->> 'dedupeKey')
+          )` : undefined}
         on conflict(account_id, dedupe_key) do nothing returning dedupe_key as dedupeKey
       `))
       if (!writer) continue
@@ -274,7 +444,9 @@ async function applyAccount(context: Context, remote: ProviderAccount, checkLeas
     accountId: account.id,
     hasHoldings,
     history,
-    added: rows.length ? await insertTransactions(account, rows, context.rules, transfers, undefined, currentDelivery) : 0,
+    added: rows.length ? await insertTransactions(account, rows, context.rules, transfers, undefined, {
+      current: currentDelivery, bank: row.provider === "enable_banking",
+    }) : 0,
   }
 }
 

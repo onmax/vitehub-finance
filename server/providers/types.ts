@@ -16,6 +16,7 @@ export const USER_AGENT = "ViteHubFinance/0.1 (+https://github.com/onmax/vitehub
 export interface ProviderTransaction {
   payment?: PaymentLedger
   externalId?: string | null
+  detailId?: string
   /** What decides whether a row is new. Providers with flaky ids compute it (see dedupe.ts); the engine fills missing ones. */
   dedupeKey?: string
   date: string
