@@ -142,12 +142,6 @@ async function keyTransactions(accountId: string, rows: ProviderTransaction[], b
         const previous = byDetail.get(JSON.stringify([bookingFacts(row), row.detailId]))?.pop()
         if (previous) assign(row, previous)
       }
-      const exact = Map.groupBy(available, bookingFacts)
-      for (const row of group) {
-        if (keys.has(row)) continue
-        const previous = exact.get(bookingFacts(row))?.pop()
-        if (previous) assign(row, previous)
-      }
       function reconcile(agrees: (item: Stored, row: ProviderTransaction) => boolean) {
         if (!available.size) return
         const unmatched = group.filter(row => !keys.has(row))
@@ -161,12 +155,19 @@ async function keyTransactions(accountId: string, rows: ProviderTransaction[], b
       }
       const inWindow = (item: Stored, row: ProviderTransaction) => !since || matchesWindow(item, row, since)
       reconcile((item, row) => Boolean(item.detailId && item.detailId === row.detailId)
-        && (sameBookingValue(item, row)
-          ? !row.counterparty || !item.counterparty || row.counterparty === item.counterparty
-          : inWindow(item, row)))
+        && (!row.counterparty || !item.counterparty || row.counterparty === item.counterparty)
+        && inWindow(item, row))
+      const exact = Map.groupBy(available, bookingFacts)
+      for (const row of group) {
+        if (keys.has(row)) continue
+        const previous = exact.get(bookingFacts(row))?.pop()
+        if (previous) assign(row, previous)
+      }
       reconcile((item, row) => {
-        // A rotating detail id on a different day may mean another purchase at the same merchant.
-        if (item.date !== row.date && (item.detailId || row.detailId)) return false
+        // Inside the overlap, a different day needs a matching detail id. Historical
+        // corrections outside it also have to pass the proximity and merchant checks.
+        if (item.date !== row.date && (item.detailId || row.detailId || !since
+          || item.date >= since || row.date >= since)) return false
         if (!inWindow(item, row)) return false
         return item.counterparty && row.counterparty
           ? item.counterparty === row.counterparty
