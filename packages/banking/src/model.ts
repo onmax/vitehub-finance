@@ -39,6 +39,8 @@ export interface Money {
 export interface BankTransaction {
   /** The bank's stable booking reference, when available. */
   externalId: string | null
+  /** A detail lookup identifier that the bank may change or reuse. */
+  detailId?: string
   /** `YYYY-MM-DD`, the booking date. */
   date: string
   /** Negative for money out. */

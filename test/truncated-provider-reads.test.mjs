@@ -522,6 +522,65 @@ for (const reference of ["original-booking", undefined]) {
   })
 }
 
+for (const [label, priorKey, reference] of [
+  ["new hash", null, undefined],
+  ["new hash with a new reference", null, "booking"],
+  ["legacy id", "id:detail", undefined],
+  ["legacy id with a new reference", "id:detail", "booking"],
+]) {
+  test(`bank sync preserves a renamed purchase matched by its detail id (${label})`, async () => {
+    const accounts = { acc: priorKey ? [] : [bankCharge("detail")] }
+    bankStatement(accounts)
+    assert.equal(await sync(), true)
+    if (priorKey) sqlite.prepare(`INSERT INTO "transaction" (id, household_id, account_id, external_id, dedupe_key, date, amount_minor, currency, description)
+      SELECT 'original', 'hh', id, 'detail', ?, ?, -325, 'EUR', 'Coffee' FROM financial_account`).run(priorKey, date(0))
+    sqlite.exec(`UPDATE "transaction" SET note = 'Keep this'`)
+    const [original] = bankRows()
+
+    accounts.acc = [{ ...bankCharge("detail", reference), remittance_information: ["Coffee Madrid"] }]
+    assert.equal(await sync(), true)
+    assert.deepEqual(bankRows().map(({ id, amount_minor, note }) => ({ id, amount_minor, note })), [
+      { id: original.id, amount_minor: -325, note: "Keep this" },
+    ])
+    if (reference) assert.equal(bankRows()[0].dedupe_key, `bank:${reference}`)
+  })
+}
+
+test("a repeated bank detail id cannot claim a purchase already matched in the read", async () => {
+  const first = bankCharge("reused")
+  const accounts = { acc: [first] }
+  bankStatement(accounts)
+  assert.equal(await sync(), true)
+  const [original] = bankRows()
+
+  const second = { ...first, remittance_information: ["Coffee Madrid"] }
+  for (const charges of [[second, first], [first, second]]) {
+    accounts.acc = charges
+    assert.equal(await sync(), true)
+    assert.equal(bankRows().length, 2)
+    assert.deepEqual(bankRows().find(row => row.id === original.id), original)
+  }
+})
+
+for (const [label, other] of [
+  ["amount", { ...bankCharge("shoes", "shared", "42.00"), remittance_information: ["Shoes"] }],
+  ["currency", bankCharge("usd", "shared", "3.25", "USD")],
+  ["date", { ...bankCharge("earlier", "shared"), booking_date: date(1) }],
+]) {
+  test(`a shared bank reference preserves purchases with a different ${label} in either order`, async () => {
+    const first = bankCharge("coffee", "shared")
+    const accounts = { acc: [first, other] }
+    bankStatement(accounts)
+    assert.equal(await sync(), true)
+    const original = bankRows()
+    assert.equal(original.length, 2)
+    assert.ok(original.every(row => row.dedupe_key.startsWith("h:")))
+    accounts.acc.reverse()
+    assert.equal(await sync(), true)
+    assert.deepEqual(bankRows(), original)
+  })
+}
+
 test("a bank reference identifies a booking only within its own account", async () => {
   const accounts = { checking: [bankCharge("first", "same-reference")], savings: [bankCharge("second", "same-reference")] }
   bankStatement(accounts)
