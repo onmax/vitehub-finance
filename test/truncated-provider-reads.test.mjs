@@ -63,6 +63,7 @@ const hooks = registerHooks({
   },
 })
 const { default: queue } = await import("../server/queues/sync.ts")
+const { insertTransactions } = await import("../server/utils/sync.ts")
 hooks.deregister()
 
 sqlite.exec(`
@@ -774,4 +775,35 @@ test("missing references preserve both established identities", async () => {
   accounts.acc = [bankCharge("a"), bankCharge("b", undefined, "5.25")]
   assert.equal(await sync(), true)
   assert.deepEqual(bankRows(), original)
+})
+
+test("a stable reference and detail id corroborate a rename", async () => {
+  const accounts = { acc: [bankCharge("detail", "stable")] }
+  bankStatement(accounts)
+  assert.equal(await sync(), true)
+  const original = bankRows()
+  accounts.acc[0].remittance_information = ["Coffee Madrid"]
+  assert.equal(await sync(), true)
+  accounts.acc[0].transaction_id = "rotated"
+  assert.equal(await sync(), true)
+  assert.deepEqual(bankRows(), original)
+})
+
+test("promoted statement imports remain idempotent and leave new references available", async () => {
+  const accounts = { acc: [] }
+  bankStatement(accounts)
+  assert.equal(await sync(), true)
+  const [account] = rows("SELECT id, household_id householdId FROM financial_account")
+  const coffee = { date: date(0), amountMinor: -325, currency: "EUR", description: "Coffee" }
+  const repeat = () => insertTransactions(account, [coffee, { ...coffee }], [], undefined, {
+    who: { userId: "u1", householdId: "hh", role: "owner", via: "browser" },
+  })
+  assert.equal(await repeat(), 2)
+  accounts.acc = [bankCharge("one", "a"), bankCharge("two", "b")]
+  assert.equal(await sync(), true)
+  assert.deepEqual(bankRows().map(row => row.external_id).sort(), ["a", "b"])
+  assert.equal(await repeat(), 0)
+  accounts.acc = [bankCharge("three", "c")]
+  assert.equal(await sync(), true)
+  assert.equal(bankRows().length, 3)
 })

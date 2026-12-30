@@ -221,6 +221,8 @@ export const transaction = sqliteTable(
     // The provider's id when it sends one; banks often don't, so `dedupeKey` decides what's new.
     externalId: text("external_id"),
     dedupeKey: text("dedupe_key").notNull(),
+    bankDetailId: text("bank_detail_id"),
+    importKey: text("import_key"),
     payment: text("payment", { mode: "json" }).$type<PaymentLedger>(),
     date: text("date").notNull(),
     amountMinor: integer("amount_minor").notNull(),
@@ -255,6 +257,7 @@ export const transaction = sqliteTable(
     uniqueIndex("transaction_account_dedupe_idx").on(table.accountId, table.dedupeKey),
     index("transaction_household_date_idx").on(table.householdId, table.date),
     index("transaction_account_date_idx").on(table.accountId, table.date),
+    index("transaction_account_import_idx").on(table.accountId, table.importKey),
     index("transaction_transfer_idx").on(table.transferId),
     // SQLite looks for the rows that point at a deleted category, once per column. Without these it reads every
     // household's transactions each time.
