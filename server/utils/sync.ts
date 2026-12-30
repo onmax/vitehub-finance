@@ -1,9 +1,9 @@
-import { and, eq, exists, inArray, like, min, notExists, or, sql, type SQL } from "drizzle-orm"
+import { and, eq, exists, inArray, isNotNull, isNull, like, min, notExists, or, sql, type SQL } from "drizzle-orm"
 import type { BatchItem } from "drizzle-orm/batch"
 import { createLogger, type RequestLogger } from "evlog"
 import type { Lease } from "vite-hub/runtime"
 import { db, useLeases } from "vite-hub/database"
-import { balanceSnapshot, connection, financialAccount, householdSettings, rule, syncRun, transaction, transactionActivity } from "../databases/default"
+import { balanceSnapshot, connection, financialAccount, householdSettings, rule, syncRun, transaction, transactionActivity, transactionReview } from "../databases/default"
 import { dedupeKeys, isDate, ruleActions, type Rule } from "../providers/dedupe"
 import { sessionDigest, type EnableBankingCredentials } from "../providers/enable-banking"
 import { providerFor, WALLET_PROVIDERS } from "../providers/index"
@@ -46,30 +46,37 @@ const settlementStatus = (payment: ProviderTransaction["payment"]): "pending" | 
 
 // Probe the account's unique index in chunks. Return only positions, so an unchanged history
 // sends no rows back and never needs rules, generated ids, or writes.
-async function changedTransactions<T extends ProviderTransaction & { dedupeKey: string }>(accountId: string, rows: T[]) {
-  const changed: T[] = []
+async function changedTransactions(accountId: string, rows: KeyedTransaction[], bank: boolean) {
+  const missing: KeyedTransaction[] = []
+  const revised: KeyedTransaction[] = []
   for (let start = 0; start < rows.length; start += LOOKUP_ROWS) {
     const chunk = rows.slice(start, start + LOOKUP_ROWS)
-    const keys = chunk.map(({ dedupeKey, payment }) => ({
+    const keys = chunk.map(({ dedupeKey, payment, date, amountMinor, currency }) => ({
       dedupeKey,
       payment: JSON.stringify(payment),
       status: payment && settlementStatus(payment),
+      booking: bank && dedupeKey.startsWith("bank:") ? { date, amountMinor, currency } : undefined,
     }))
-    const missing = await db
-      .select({ position: sql<number>`incoming.key` })
+    const changed = await db
+      .select({ position: sql<number>`incoming.key`, storedId: transaction.id })
       .from(sql`json_each(${JSON.stringify(keys)}) incoming`)
-      .where(sql`not exists (
-        select 1 from ${transaction}
-        where ${transaction.accountId} = ${accountId}
-          and ${transaction.dedupeKey} = json_extract(incoming.value, '$.dedupeKey')
-          and (json_extract(incoming.value, '$.payment') is null or (
-            ${transaction.payment} = json_extract(incoming.value, '$.payment')
-            and ${transaction.status} = json_extract(incoming.value, '$.status')
-          ))
-      )`)
-    for (const { position } of missing) changed.push(chunk[position]!)
+      .leftJoin(transaction, and(
+        eq(transaction.accountId, accountId),
+        eq(transaction.dedupeKey, sql`json_extract(incoming.value, '$.dedupeKey')`),
+      ))
+      .where(sql`${transaction.id} is null
+        or (json_extract(incoming.value, '$.payment') is not null and (
+          ${transaction.payment} is not json_extract(incoming.value, '$.payment')
+          or ${transaction.status} <> json_extract(incoming.value, '$.status')
+        ))
+        ${bank ? sql`or (json_extract(incoming.value, '$.booking') is not null and (
+          ${transaction.date} <> json_extract(incoming.value, '$.booking.date')
+          or ${transaction.amountMinor} <> json_extract(incoming.value, '$.booking.amountMinor')
+          or ${transaction.currency} <> json_extract(incoming.value, '$.booking.currency')
+        ))` : sql``}`)
+    for (const { position, storedId } of changed) (storedId ? revised : missing).push(chunk[position]!)
   }
-  return changed
+  return { missing, revised }
 }
 
 type KeyedTransaction = ProviderTransaction & { dedupeKey: string }
@@ -187,7 +194,7 @@ async function matchBankRows(accountId: string, rows: KeyedTransaction[], read: 
 /**
  * Inserts the rows this account doesn't have yet (by dedupe key) with categories from the rules, and returns how many were
  * new. A row the provider calls a transfer gets `transferCategoryId` when no rule matches; an excluding rule excludes
- * it. Existing rows keep people's edits; processor settlement metadata alone can be refreshed.
+ * it. Existing rows keep people's edits. Refresh processor settlements and a bank's revisions to identified bookings.
  */
 export async function insertTransactions(
   account: Pick<AccountRow, "id" | "householdId">,
@@ -198,12 +205,14 @@ export async function insertTransactions(
   delivery?: { current: SQL; bank: boolean },
 ) {
   const currentDelivery = delivery?.current
+  const bank = delivery?.bank ?? false
   const valid = rows.filter((row) => isDate(row.date) && Number.isSafeInteger(row.amountMinor))
-  const keyed = await keyTransactions(valid, delivery?.bank ?? false)
+  const keyed = await keyTransactions(valid, bank)
   // The same key twice in one batch (a bank repeating an id) would abort the whole insert otherwise.
   const unique = [...new Map(keyed.map((row) => [row.dedupeKey, row] as const)).values()]
-  const changed = writer ? unique : await changedTransactions(account.id, unique)
-  const pending = delivery?.bank ? await matchBankRows(account.id, changed, unique, delivery.current) : changed
+  const { missing, revised } = writer ? { missing: unique, revised: [] } : await changedTransactions(account.id, unique, bank)
+  const fresh = delivery?.bank ? await matchBankRows(account.id, missing, unique, delivery.current) : missing
+  const pending = [...fresh, ...revised]
   // Imports pass one JSON parameter per statement. Bound the text and activity payloads separately.
   const chunkSize = writer ? 250 : TRANSACTION_CHUNK
   const batchSize = writer ? 1000 : INSERT_BATCH_ROWS
@@ -274,19 +283,25 @@ export async function insertTransactions(
       added += inserted.length
       for (const row of inserted) newKeys.add(row.dedupeKey)
     }
-    // A processor owns its ledger metadata and settlement state. Categories, notes, exclusions, and privacy stay with
-    // the person; bank rows keep their existing insert-only semantics.
-    const updates = batchRows
-      .filter((row) => row.payment && !newKeys.has(row.dedupeKey))
-      .map((row) =>
-        db
-          .update(transaction)
-          .set({
-            payment: row.payment,
-            status: settlementStatus(row.payment),
-          })
-          .where(and(eq(transaction.accountId, account.id), eq(transaction.dedupeKey, row.dedupeKey), currentDelivery)),
-      )
+    const updates = batchRows.flatMap((row) => {
+      if (newKeys.has(row.dedupeKey)) return []
+      const booking = bank && row.dedupeKey.startsWith("bank:") ? { date: row.date, amountMinor: row.amountMinor, currency: row.currency } : undefined
+      const settlement = row.payment && { payment: row.payment, status: settlementStatus(row.payment) }
+      if (!booking && !settlement) return []
+      // Existing transfers, refunds and splits depend on the booking's facts.
+      const canReviseBooking = booking && and(isNull(transaction.transferId), notExists(
+        db.select({ id: transactionReview.transactionId }).from(transactionReview).where(or(
+          eq(transactionReview.reimbursementOf, transaction.id),
+          and(eq(transactionReview.transactionId, transaction.id), or(
+            isNotNull(transactionReview.reimbursementOf),
+            isNotNull(transactionReview.splits),
+          )),
+        )),
+      ))
+      return [db.update(transaction).set({ ...booking, ...settlement }).where(and(
+        eq(transaction.accountId, account.id), eq(transaction.dedupeKey, row.dedupeKey), currentDelivery, canReviseBooking,
+      ))]
+    })
     const [firstUpdate, ...restUpdates] = updates
     if (firstUpdate) await db.batch([firstUpdate, ...restUpdates])
   }

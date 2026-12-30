@@ -108,6 +108,8 @@ const hooks = registerHooks({
   },
 })
 const { dispatchSync: inlineSync } = await import("../server/dispatch/inline.ts")
+const { updateTransaction } = await import("../server/utils/transactions.ts")
+const { detectTransfers } = await import("../server/utils/transfers.ts")
 const { setMyInvestorUnits } = await import("../server/utils/myinvestor.ts")
 const { dispatchSync } = await import("../server/dispatch/queue.ts")
 const { default: queue } = await import("../server/queues/sync.ts")
@@ -543,6 +545,149 @@ for (const stage of ["account creation", "holdings replacement"]) {
     }
   })
 }
+
+function startBankBookingTest() {
+  sqlite.exec("DELETE FROM financial_account; UPDATE connection SET provider = 'enable_banking'")
+}
+
+test("bank sync applies a revised booking to the same transaction", async () => {
+  startBankBookingTest()
+  const account = { externalId: "card", name: "Card", kind: "credit", currency: "EUR" }
+  const movement = { externalId: "shop-1", description: "Shop" }
+  let booking = { date: "2026-06-02", amountMinor: -693, currency: "EUR" }
+  world.bank = async () => ({ accounts: [{ ...account, transactions: [{ ...movement, ...booking }] }] })
+  const sync = () => inlineSync("c1", "manual")
+  const read = () => sqlite.prepare(`SELECT id, date, amount_minor, currency, note, hidden FROM "transaction"`).all().map(row => ({ ...row }))
+
+  await sync()
+  const [{ id }] = read()
+  sqlite.prepare(`UPDATE "transaction" SET note = 'keep this', hidden = 1 WHERE id = ?`).run(id)
+  booking = { date: "2026-06-03", amountMinor: -719, currency: "JPY" }
+  await sync()
+  await sync()
+  const corrected = { id, date: booking.date, amount_minor: booking.amountMinor, currency: booking.currency, note: "keep this", hidden: 1 }
+  assert.deepEqual(read(), [corrected])
+
+  sqlite.prepare("INSERT INTO transaction_review (transaction_id, splits, revision) VALUES (?, ?, 'test')")
+    .run(id, JSON.stringify([{ categoryId: null, amountMinor: -500 }, { categoryId: null, amountMinor: -219 }]))
+  booking = { ...booking, amountMinor: -750 }
+  await sync()
+  assert.deepEqual(read(), [corrected])
+})
+
+test("a split validated before a bank revision cannot use the old amount", async () => {
+  startBankBookingTest()
+  const account = { externalId: "card", name: "Card", kind: "credit", currency: "EUR" }
+  let amountMinor = -693
+  world.bank = async () => ({ accounts: [{ ...account, transactions: [{
+    externalId: "shop-1", date: "2026-06-02", amountMinor, currency: "EUR", description: "Shop",
+  }] }] })
+  await inlineSync("c1", "manual")
+  const { id } = sqlite.prepare(`SELECT id FROM "transaction"`).get()
+
+  world.beforeBatch = async () => {
+    world.beforeBatch = undefined
+    amountMinor = -719
+    await inlineSync("c1", "manual")
+  }
+  try {
+    await assert.rejects(updateTransaction({ userId: "u1", householdId: "hh", via: "browser" }, id, {
+      splits: [{ categoryId: null, amountMinor: -500 }, { categoryId: null, amountMinor: -193 }],
+    }), { status: 409 })
+    assert.equal(sqlite.prepare(`SELECT amount_minor FROM "transaction" WHERE id = ?`).get(id).amount_minor, -719)
+    assert.equal(sqlite.prepare("SELECT splits FROM transaction_review WHERE transaction_id = ?").get(id), undefined)
+  } finally {
+    world.beforeBatch = undefined
+  }
+})
+
+const bookingMember = { userId: "u1", householdId: "hh", via: "browser" }
+
+async function bankRefundFixture() {
+  startBankBookingTest()
+  sqlite.exec("INSERT OR IGNORE INTO category (id, household_id, name, kind) VALUES ('shopping', 'hh', 'Shopping', 'expense')")
+  const account = { externalId: "card", name: "Card", kind: "credit", currency: "EUR" }
+  const expense = { externalId: "expense", date: "2026-06-02", amountMinor: -300, currency: "EUR", description: "Shop" }
+  const refund = { externalId: "refund", date: "2026-06-03", amountMinor: 250, currency: "EUR", description: "Refund from Shop" }
+  world.bank = async () => ({ accounts: [{ ...account, transactions: [expense, refund] }] })
+  const sync = () => inlineSync("c1", "manual")
+  await sync()
+  sqlite.exec(`UPDATE "transaction" SET category_id = 'shopping' WHERE external_id = 'expense'`)
+  const bookings = () => sqlite.prepare(`SELECT external_id, id, amount_minor FROM "transaction" ORDER BY external_id`).all()
+  const [original, repayment] = bookings()
+  return { expense, refund, original, repayment, bookings, sync }
+}
+
+test("bank revisions leave both sides of a linked refund consistent", async () => {
+  const { expense, refund, original, repayment, bookings, sync } = await bankRefundFixture()
+  await updateTransaction(bookingMember, repayment.id, { reimbursementOf: original.id })
+
+  expense.amountMinor = -200
+  refund.amountMinor = 350
+  await sync()
+  assert.deepEqual(bookings().map(row => row.amount_minor), [-300, 250])
+})
+
+for (const side of ["expense", "refund"]) {
+  test(`linking a refund checks whether the ${side} changed before save`, async () => {
+    const { expense, refund, original, repayment, sync } = await bankRefundFixture()
+    world.beforeBatch = async () => {
+      world.beforeBatch = undefined
+      if (side === "expense") expense.amountMinor = -200
+      else refund.amountMinor = 350
+      await sync()
+    }
+    try {
+      await assert.rejects(updateTransaction(bookingMember, repayment.id, {
+        reimbursementOf: original.id, note: "Keep it together",
+      }), { status: 409 })
+      assert.equal(sqlite.prepare("SELECT count(*) n FROM transaction_review").get().n, 0)
+      assert.equal(sqlite.prepare(`SELECT note FROM "transaction" WHERE id = ?`).get(repayment.id).note, null)
+      assert.equal(sqlite.prepare("SELECT count(*) n FROM transaction_activity").get().n, 0)
+    } finally {
+      world.beforeBatch = undefined
+    }
+  })
+}
+
+async function bankTransferFixture() {
+  startBankBookingTest()
+  const date = new Date().toISOString().slice(0, 10)
+  const out = { externalId: "out", date, amountMinor: -300, currency: "EUR", description: "Transfer to my savings" }
+  const into = { externalId: "in", date, amountMinor: 300, currency: "EUR", description: "Deposit" }
+  world.bank = async () => ({ accounts: [out, into].map((row, i) => ({
+    externalId: `account-${i}`, name: `Account ${i}`, kind: "checking", currency: "EUR", transactions: [row],
+  })) })
+  await inlineSync("c1", "manual")
+  const read = () => sqlite.prepare(`SELECT external_id, amount_minor, transfer_id FROM "transaction" ORDER BY external_id`).all()
+  return { out, read }
+}
+
+test("a bank revision keeps an already paired transfer balanced", async () => {
+  const { out, read } = await bankTransferFixture()
+  const original = read()
+  assert.ok(original[0].transfer_id)
+  assert.equal(original[0].transfer_id, original[1].transfer_id)
+
+  out.amountMinor = -450
+  await inlineSync("c1", "manual")
+  assert.deepEqual(read(), original)
+})
+
+test("both transfer bookings must still match when the pair is saved", async () => {
+  const { read } = await bankTransferFixture()
+  sqlite.exec(`UPDATE "transaction" SET transfer_id = NULL`)
+  world.beforeBatch = () => {
+    world.beforeBatch = undefined
+    sqlite.exec(`UPDATE "transaction" SET amount_minor = -450 WHERE external_id = 'out'`)
+  }
+  try {
+    await detectTransfers("hh")
+    assert.deepEqual(read().map(row => [row.amount_minor, row.transfer_id]), [[300, null], [-450, null]])
+  } finally {
+    world.beforeBatch = undefined
+  }
+})
 
 for (const stage of ["insert", "update"]) {
   test(`delayed transaction ${stage} cannot change the retry's settled payments`, async () => {

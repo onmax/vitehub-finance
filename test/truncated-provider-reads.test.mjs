@@ -715,3 +715,19 @@ test("fresh twin bank charges without references count twice on every read", asy
   assert.equal(await sync(), true)
   assert.deepEqual(bankRows(), original)
 })
+
+test("a referenced bank revision takes precedence over an equal legacy charge", async () => {
+  const accounts = { acc: [bankCharge("first-read", "permanent")] }
+  bankStatement(accounts)
+  assert.equal(await sync(), true)
+  const [original] = bankRows()
+  sqlite.exec(`INSERT INTO "transaction" (id, household_id, account_id, external_id, dedupe_key, date, amount_minor, currency, description, note)
+    SELECT 'legacy', 'hh', id, 'old', 'id:old', '${date(0)}', -525, 'EUR', 'Coffee', 'Another purchase' FROM financial_account`)
+  accounts.acc = [bankCharge("second-read", "permanent", "5.25")]
+  assert.equal(await sync(), true)
+  assert.deepEqual(bankRows().map(({ id, external_id, amount_minor, note }) => ({ id, external_id, amount_minor, note }))
+    .sort((a, b) => a.external_id.localeCompare(b.external_id)), [
+    { id: "legacy", external_id: "old", amount_minor: -525, note: "Another purchase" },
+    { id: original.id, external_id: "permanent", amount_minor: -525, note: null },
+  ])
+})
