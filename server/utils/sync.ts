@@ -72,12 +72,21 @@ async function changedTransactions<T extends ProviderTransaction & { dedupeKey: 
 }
 
 type KeyedTransaction = ProviderTransaction & { dedupeKey: string }
+type BookingFacts = Pick<ProviderTransaction, "date" | "amountMinor" | "currency" | "description" | "counterparty">
 
-function bookingFacts(row: Pick<ProviderTransaction, "date" | "amountMinor" | "currency" | "description" | "counterparty">) {
+function bookingFacts(row: BookingFacts) {
   return JSON.stringify([row.date, row.amountMinor, row.currency, row.description.slice(0, 500), row.counterparty || null])
 }
 
-/** Match legacy bank rows once per occurrence. Only a one-to-one match can adopt a stable reference. */
+// Old keys could hold either kind of bank identifier. Require matching booking facts before trusting a reused key.
+function agreesWithLegacyReference(previous: BookingFacts, row: BookingFacts) {
+  return previous.date === row.date && previous.amountMinor === row.amountMinor && previous.currency === row.currency && (
+    (previous.counterparty && previous.counterparty === row.counterparty) ||
+    (previous.description === row.description.slice(0, 500) && (!previous.counterparty || !row.counterparty))
+  )
+}
+
+/** Use corroborated references first, then match the remaining legacy rows once per occurrence. */
 async function matchLegacyBankRows(accountId: string, rows: KeyedTransaction[], currentDelivery: SQL) {
   if (!rows.length) return rows
   const days = [...new Set(rows.map(row => row.date))]
@@ -91,18 +100,31 @@ async function matchLegacyBankRows(accountId: string, rows: KeyedTransaction[], 
   ))
   if (!legacy.length) return rows
 
-  const priorByFacts = Map.groupBy(legacy, bookingFacts)
-  const insert: KeyedTransaction[] = []
   const updates = []
-  for (const [facts, incoming] of Map.groupBy(rows, bookingFacts)) {
+  const adopt = (previous: typeof legacy[number], row: KeyedTransaction) => {
+    updates.push(db.update(transaction).set({ externalId: row.externalId, dedupeKey: row.dedupeKey }).where(and(
+      eq(transaction.id, previous.id), eq(transaction.dedupeKey, previous.dedupeKey), currentDelivery,
+    )))
+  }
+  const priorByKey = new Map(legacy.map(row => [row.dedupeKey, row]))
+  const unmatched: KeyedTransaction[] = []
+  for (const row of rows) {
+    const previous = row.externalId ? priorByKey.get(`id:${row.externalId}`) : undefined
+    if (!previous || !agreesWithLegacyReference(previous, row)) {
+      unmatched.push(row)
+      continue
+    }
+    adopt(previous, row)
+    priorByKey.delete(previous.dedupeKey)
+  }
+
+  const priorByFacts = Map.groupBy(priorByKey.values(), bookingFacts)
+  const insert: KeyedTransaction[] = []
+  for (const [facts, incoming] of Map.groupBy(unmatched, bookingFacts)) {
     const prior = priorByFacts.get(facts) ?? []
     const [row] = incoming
     const [previous] = prior
-    if (row?.externalId && previous && prior.length === 1 && incoming.length === 1) {
-      updates.push(db.update(transaction).set({ externalId: row.externalId, dedupeKey: row.dedupeKey }).where(and(
-        eq(transaction.id, previous.id), eq(transaction.dedupeKey, previous.dedupeKey), currentDelivery,
-      )))
-    }
+    if (row?.externalId && previous && prior.length === 1 && incoming.length === 1) adopt(previous, row)
     // Equal legacy bookings may lack evidence to pick a reference for either row.
     insert.push(...incoming.slice(prior.length))
   }

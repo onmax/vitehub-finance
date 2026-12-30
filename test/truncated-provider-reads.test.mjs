@@ -570,6 +570,56 @@ test("an unchanged legacy booking acquires the stable reference on the original 
   ])
 })
 
+test("an existing bank reference survives a changed description on upgrade", async () => {
+  const accounts = { acc: [] }
+  bankStatement(accounts)
+  assert.equal(await sync(), true)
+  sqlite.exec(`INSERT INTO "transaction" (id, household_id, account_id, external_id, dedupe_key, date, amount_minor, currency, description, counterparty, note)
+    SELECT 'original', 'hh', id, 'coffee-ref', 'id:coffee-ref', '${date(0)}', -325, 'EUR', 'Original text', 'Cafe', 'Keep this' FROM financial_account`)
+
+  accounts.acc = [{ ...bankCharge(undefined, "coffee-ref"), creditor: { name: "Cafe" } }]
+  assert.equal(await sync(), true)
+  assert.deepEqual(bankRows().map(({ id, amount_minor, note }) => ({ id, amount_minor, note })), [
+    { id: "original", amount_minor: -325, note: "Keep this" },
+  ])
+})
+
+test("legacy twins with their own bank references leave a third purchase distinct", async () => {
+  const accounts = { acc: [] }
+  bankStatement(accounts)
+  assert.equal(await sync(), true)
+  sqlite.exec(`INSERT INTO "transaction" (id, household_id, account_id, external_id, dedupe_key, date, amount_minor, currency, description, note)
+    SELECT 'original-' || n, 'hh', id, 'coffee-' || n, 'id:coffee-' || n, '${date(0)}', -325, 'EUR', 'Coffee', 'Note ' || n
+    FROM financial_account CROSS JOIN (SELECT 1 n UNION ALL SELECT 2)`)
+  const original = bankRows().map(({ id, note }) => ({ id, note }))
+
+  accounts.acc = [bankCharge(undefined, "coffee-2"), bankCharge(undefined, "coffee-1")]
+  assert.equal(await sync(), true)
+  accounts.acc = [bankCharge(undefined, "coffee-3")]
+  assert.equal(await sync(), true)
+  assert.equal(bankRows().length, 3)
+  assert.deepEqual(bankRows().filter(row => row.note).map(({ id, note }) => ({ id, note })), original)
+  assert.equal(bankRows().find(row => !row.note).external_id, "coffee-3")
+})
+
+for (const [label, amount, counterparty] of [["amount", "5.25", "Cafe"], ["counterparty", "3.25", "Bakery"]]) {
+  test(`a legacy detail id that equals another bank reference cannot merge a distinct ${label}`, async () => {
+    const accounts = { acc: [] }
+    bankStatement(accounts)
+    assert.equal(await sync(), true)
+    sqlite.exec(`INSERT INTO "transaction" (id, household_id, account_id, external_id, dedupe_key, date, amount_minor, currency, description, counterparty, note)
+      SELECT 'original', 'hh', id, 'colliding', 'id:colliding', '${date(0)}', -325, 'EUR', 'Coffee', 'Cafe', 'Original purchase' FROM financial_account`)
+    const [original] = bankRows()
+
+    accounts.acc = [{ ...bankCharge(undefined, "colliding", amount), creditor: { name: counterparty } }]
+    assert.equal(await sync(), true)
+    const purchases = bankRows()
+    assert.equal(purchases.length, 2)
+    assert.deepEqual(purchases.find(row => row.id === original.id), original)
+    assert.equal(purchases.find(row => row.id !== original.id).dedupe_key, "bank:colliding")
+  })
+}
+
 test("equal amounts in different currencies are distinct bank bookings", async () => {
   const accounts = { acc: [] }
   bankStatement(accounts)
