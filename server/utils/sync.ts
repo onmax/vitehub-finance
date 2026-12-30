@@ -1,9 +1,9 @@
-import { and, eq, exists, inArray, like, min, notExists, or, sql, type SQL } from "drizzle-orm"
+import { and, eq, exists, inArray, isNotNull, isNull, like, min, notExists, or, sql, type SQL } from "drizzle-orm"
 import type { BatchItem } from "drizzle-orm/batch"
 import { createLogger, type RequestLogger } from "evlog"
 import type { Lease } from "vite-hub/runtime"
 import { db, useLeases } from "vite-hub/database"
-import { balanceSnapshot, connection, financialAccount, householdSettings, rule, syncRun, transaction, transactionActivity } from "../databases/default"
+import { balanceSnapshot, connection, financialAccount, householdSettings, rule, syncRun, transaction, transactionActivity, transactionReview } from "../databases/default"
 import { dedupeKeys, isDate, ruleActions, type Rule } from "../providers/dedupe"
 import { sessionDigest, type EnableBankingCredentials } from "../providers/enable-banking"
 import { providerFor, WALLET_PROVIDERS } from "../providers/index"
@@ -44,78 +44,146 @@ export async function householdRules(householdId: string): Promise<Rule[]> {
 
 const settlementStatus = (payment: ProviderTransaction["payment"]): "pending" | "booked" => payment?.status === "pending" ? "pending" : "booked"
 
-// Probe the account's unique index in chunks. Return only positions, so an unchanged history
+// Probe the account's unique index in chunks. Return only changes, so an unchanged history
 // sends no rows back and never needs rules, generated ids, or writes.
-async function changedTransactions<T extends ProviderTransaction & { dedupeKey: string }>(accountId: string, rows: T[]) {
-  const changed: T[] = []
+async function changedTransactions(accountId: string, rows: KeyedTransaction[], bank: boolean) {
+  const missing: KeyedTransaction[] = []
+  const revised: KeyedTransaction[] = []
   for (let start = 0; start < rows.length; start += LOOKUP_ROWS) {
     const chunk = rows.slice(start, start + LOOKUP_ROWS)
-    const keys = chunk.map(({ dedupeKey, payment }) => ({
+    const keys = chunk.map(({ dedupeKey, payment, date, amountMinor, currency }) => ({
       dedupeKey,
       payment: JSON.stringify(payment),
       status: payment && settlementStatus(payment),
+      booking: bank && isBankBooking(dedupeKey) ? { date, amountMinor, currency } : undefined,
     }))
-    const missing = await db
-      .select({ position: sql<number>`incoming.key` })
+    const changed = await db
+      .select({ position: sql<number>`incoming.key`, storedId: transaction.id, date: transaction.date, description: transaction.description, counterparty: transaction.counterparty })
       .from(sql`json_each(${JSON.stringify(keys)}) incoming`)
-      .where(sql`not exists (
-        select 1 from ${transaction}
-        where ${transaction.accountId} = ${accountId}
-          and ${transaction.dedupeKey} = json_extract(incoming.value, '$.dedupeKey')
-          and (json_extract(incoming.value, '$.payment') is null or (
-            ${transaction.payment} = json_extract(incoming.value, '$.payment')
-            and ${transaction.status} = json_extract(incoming.value, '$.status')
-          ))
-      )`)
-    for (const { position } of missing) changed.push(chunk[position]!)
+      .leftJoin(transaction, and(
+        eq(transaction.accountId, accountId),
+        eq(transaction.dedupeKey, sql`json_extract(incoming.value, '$.dedupeKey')`),
+      ))
+      .where(sql`${transaction.id} is null
+        or (json_extract(incoming.value, '$.payment') is not null and (
+          ${transaction.payment} is not json_extract(incoming.value, '$.payment')
+          or ${transaction.status} <> json_extract(incoming.value, '$.status')
+        ))
+        ${bank ? sql`or (json_extract(incoming.value, '$.booking') is not null and (
+          ${transaction.date} <> json_extract(incoming.value, '$.booking.date')
+          or ${transaction.amountMinor} <> json_extract(incoming.value, '$.booking.amountMinor')
+          or ${transaction.currency} <> json_extract(incoming.value, '$.booking.currency')
+        ))` : sql``}`)
+    for (const stored of changed) {
+      const row = chunk[stored.position]!
+      if (!stored.storedId) missing.push(row)
+      else revised.push(row)
+    }
   }
-  return changed
+  return { missing, revised }
 }
 
 type KeyedTransaction = ProviderTransaction & { dedupeKey: string }
 type BookingFacts = Pick<ProviderTransaction, "date" | "amountMinor" | "currency" | "description" | "counterparty">
 
+// Outside the overlap, require a nearby date and corroborating merchant or description.
+function matchesWindow(previous: { date: string; description: string | null; counterparty: string | null }, row: BookingFacts, since: string) {
+  if (previous.date >= since || previous.date === row.date) return true
+  if (row.date >= since) return false
+  if (row.date > addDays(previous.date, 10) || row.date < addDays(previous.date, -10)) return false
+  return previous.counterparty && row.counterparty
+    ? previous.counterparty === row.counterparty
+    : Boolean(previous.description && previous.description === row.description.slice(0, 500))
+}
+
 function sameBookingValue(previous: BookingFacts, row: BookingFacts) {
   return previous.date === row.date && previous.amountMinor === row.amountMinor && previous.currency === row.currency
 }
 
-async function keyTransactions(accountId: string, rows: ProviderTransaction[], bank?: SQL): Promise<KeyedTransaction[]> {
+function isBankBooking(key: string) {
+  return key.startsWith("bank:") || key.startsWith("shared:")
+}
+
+async function keyTransactions(accountId: string, rows: ProviderTransaction[], bank?: SQL, since?: string | null): Promise<KeyedTransaction[]> {
   const keys = new Map<ProviderTransaction, string>()
   if (bank) {
     const groups = Map.groupBy(rows.filter(row => row.externalId), row => row.externalId!)
     // A reference can become ambiguous even when the two purchases never appear in the same window.
-    const references = [...groups.keys()].map(reference => `bank:${reference}`)
+    const references = [...groups.keys()]
     const stored = references.length ? await db.select({
-      detailId: transaction.bankDetailId, dedupeKey: transaction.dedupeKey, date: transaction.date, amountMinor: transaction.amountMinor,
+      externalId: transaction.externalId, detailId: transaction.bankDetailId, dedupeKey: transaction.dedupeKey, date: transaction.date, amountMinor: transaction.amountMinor,
       currency: transaction.currency, description: transaction.description, counterparty: transaction.counterparty,
     }).from(transaction).where(and(
       eq(transaction.accountId, accountId),
-      inArray(transaction.dedupeKey, sql`(select value from json_each(${JSON.stringify(references)}))`),
+      inArray(transaction.externalId, sql`(select value from json_each(${JSON.stringify(references)}))`),
+      or(like(transaction.dedupeKey, "bank:%"), like(transaction.dedupeKey, "shared:%")),
     )) : []
-    const primary = new Map(stored.map(row => [row.dedupeKey, row]))
+    const byReference = Map.groupBy(stored, row => row.externalId)
     const updates: BatchItem<"sqlite">[] = []
     for (const [reference, group] of groups) {
-      const key = `bank:${reference}`
-      const previous = primary.get(key)
-      // Prefer exact evidence before allowing a single booking to be renamed.
-      const match = previous
-        ? group.find(row => bookingFacts(row) === bookingFacts(previous))
-          ?? group.find(row => sameBookingValue(previous, row)
-            && ((row.detailId && row.detailId === previous.detailId && (!row.counterparty || !previous.counterparty))
-              || (row.counterparty && row.counterparty === previous.counterparty)))
-        : group[0]
-      if (match) keys.set(match, key)
-      if (match && previous && (bookingFacts(match) !== bookingFacts(previous)
-        || (match.detailId && match.detailId !== previous.detailId))) {
-        updates.push(db.update(transaction).set({
-          bankDetailId: match.detailId, description: match.description.slice(0, 500), counterparty: match.counterparty || null,
-        }).where(and(eq(transaction.accountId, accountId), eq(transaction.dedupeKey, key), bank)))
+      const occurrences = byReference.get(reference) ?? []
+      const available = new Set(occurrences)
+      type Stored = typeof occurrences[number]
+      function assign(row: ProviderTransaction, previous: Stored) {
+        keys.set(row, previous.dedupeKey)
+        available.delete(previous)
+        if (sameBookingValue(previous, row) && (bookingFacts(row) !== bookingFacts(previous)
+          || (row.detailId && row.detailId !== previous.detailId))) {
+          updates.push(db.update(transaction).set({
+            bankDetailId: row.detailId, description: row.description.slice(0, 500), counterparty: row.counterparty || null,
+          }).where(and(eq(transaction.accountId, accountId), eq(transaction.dedupeKey, previous.dedupeKey), bank)))
+        }
       }
+
+      // Reserve unchanged purchases first, independent of statement order.
+      const byDetail = Map.groupBy(occurrences, item => JSON.stringify([bookingFacts(item), item.detailId]))
+      for (const row of group) {
+        if (!row.detailId) continue
+        const previous = byDetail.get(JSON.stringify([bookingFacts(row), row.detailId]))?.pop()
+        if (previous) assign(row, previous)
+      }
+      function reconcile(agrees: (item: Stored, row: ProviderTransaction) => boolean) {
+        if (!available.size) return
+        const unmatched = group.filter(row => !keys.has(row))
+        for (const row of unmatched) {
+          const candidates = [...available].filter(item => agrees(item, row))
+          const [item] = candidates
+          if (item && candidates.length === 1 && !unmatched.some(other => other !== row && agrees(item, other))) {
+            assign(row, item)
+          }
+        }
+      }
+      const inWindow = (item: Stored, row: ProviderTransaction) => !since || matchesWindow(item, row, since)
+      reconcile((item, row) => Boolean(item.detailId && item.detailId === row.detailId)
+        && (!row.counterparty || !item.counterparty || row.counterparty === item.counterparty)
+        && inWindow(item, row))
+      const exact = Map.groupBy(available, bookingFacts)
+      for (const row of group) {
+        if (keys.has(row)) continue
+        const previous = exact.get(bookingFacts(row))?.pop()
+        if (previous) assign(row, previous)
+      }
+      reconcile((item, row) => {
+        // Inside the overlap, a different day needs a matching detail id. Historical
+        // corrections outside it also have to pass the proximity and merchant checks.
+        if (item.date !== row.date && (item.detailId || row.detailId || !since
+          || item.date >= since || row.date >= since)) return false
+        if (!inWindow(item, row)) return false
+        return item.counterparty && row.counterparty
+          ? item.counterparty === row.counterparty
+          : item.description === row.description.slice(0, 500)
+      })
+      if (!occurrences.length) keys.set(group[0]!, `bank:${reference}`)
       // Number identical occurrences independently for each reference.
-      const others = group.filter(row => row !== match)
+      const others = group.filter(row => !keys.has(row))
       if (!others.length) continue
       const hashes = await dedupeKeys(others.map(row => ({ ...row, externalId: null, description: bookingFacts(row) })))
-      others.forEach((row, index) => keys.set(row, `shared:${JSON.stringify([reference, hashes[index]])}`))
+      // A corrected shared booking still has the key assigned before its revision.
+      const used = new Set(occurrences.map(item => item.dedupeKey))
+      others.forEach((row, index) => {
+        const computed = `shared:${JSON.stringify([reference, hashes[index]])}`
+        keys.set(row, used.has(computed) ? `shared:${crypto.randomUUID()}` : computed)
+      })
     }
     await updateBookings(updates)
   }
@@ -238,7 +306,7 @@ async function updateBookings(updates: BatchItem<"sqlite">[]) {
 /**
  * Inserts the rows this account doesn't have yet (by dedupe key) with categories from the rules, and returns how many were
  * new. A row the provider calls a transfer gets `transferCategoryId` when no rule matches; an excluding rule excludes
- * it. Existing rows keep people's edits; processor settlement metadata alone can be refreshed.
+ * it. Existing rows keep people's edits. Refresh processor settlements and a bank's revisions to identified bookings.
  */
 export async function insertTransactions(
   account: Pick<AccountRow, "id" | "householdId">,
@@ -246,15 +314,17 @@ export async function insertTransactions(
   rules: Rule[],
   transferCategoryId?: string,
   writer?: { who: Member; agent?: Agent },
-  delivery?: { current: SQL; bank: boolean },
+  delivery?: { current: SQL; bank: boolean; since?: string | null },
 ) {
   const currentDelivery = delivery?.current
+  const bank = delivery?.bank ?? false
   const valid = rows.filter((row) => isDate(row.date) && Number.isSafeInteger(row.amountMinor))
-  const keyed = await keyTransactions(account.id, valid, delivery?.bank ? delivery.current : undefined)
+  const keyed = await keyTransactions(account.id, valid, bank ? currentDelivery : undefined, delivery?.since)
   // The same key twice in one batch (a bank repeating an id) would abort the whole insert otherwise.
   const unique = [...new Map(keyed.map((row) => [row.dedupeKey, row] as const)).values()]
-  const changed = writer ? unique : await changedTransactions(account.id, unique)
-  const pending = delivery?.bank ? await matchBankRows(account.id, changed, unique, delivery.current) : changed
+  const { missing, revised } = writer ? { missing: unique, revised: [] } : await changedTransactions(account.id, unique, bank)
+  const fresh = delivery?.bank ? await matchBankRows(account.id, missing, unique, delivery.current) : missing
+  const pending = [...fresh, ...revised]
   // Imports pass one JSON parameter per statement. Bound the text and activity payloads separately.
   const chunkSize = writer ? 250 : TRANSACTION_CHUNK
   const batchSize = writer ? 1000 : INSERT_BATCH_ROWS
@@ -330,19 +400,28 @@ export async function insertTransactions(
       added += inserted.length
       for (const row of inserted) newKeys.add(row.dedupeKey)
     }
-    // A processor owns its ledger metadata and settlement state. Categories, notes, exclusions, and privacy stay with
-    // the person; bank rows keep their existing insert-only semantics.
-    const updates = batchRows
-      .filter((row) => row.payment && !newKeys.has(row.dedupeKey))
-      .map((row) =>
-        db
-          .update(transaction)
-          .set({
-            payment: row.payment,
-            status: settlementStatus(row.payment),
-          })
-          .where(and(eq(transaction.accountId, account.id), eq(transaction.dedupeKey, row.dedupeKey), currentDelivery)),
-      )
+    const updates = batchRows.flatMap((row) => {
+      if (newKeys.has(row.dedupeKey)) return []
+      const booking = bank && isBankBooking(row.dedupeKey) ? {
+        date: row.date, amountMinor: row.amountMinor, currency: row.currency,
+        bankDetailId: row.detailId ?? null, description: row.description.slice(0, 500), counterparty: row.counterparty || null,
+      } : undefined
+      const settlement = row.payment && { payment: row.payment, status: settlementStatus(row.payment) }
+      if (!booking && !settlement) return []
+      // Existing transfers, refunds and splits depend on the booking's facts.
+      const canReviseBooking = booking && and(isNull(transaction.transferId), notExists(
+        db.select({ id: transactionReview.transactionId }).from(transactionReview).where(or(
+          eq(transactionReview.reimbursementOf, transaction.id),
+          and(eq(transactionReview.transactionId, transaction.id), or(
+            isNotNull(transactionReview.reimbursementOf),
+            isNotNull(transactionReview.splits),
+          )),
+        )),
+      ))
+      return [db.update(transaction).set({ ...booking, ...settlement }).where(and(
+        eq(transaction.accountId, account.id), eq(transaction.dedupeKey, row.dedupeKey), currentDelivery, canReviseBooking,
+      ))]
+    })
     const [firstUpdate, ...restUpdates] = updates
     if (firstUpdate) await db.batch([firstUpdate, ...restUpdates])
   }
@@ -367,7 +446,7 @@ interface Context {
 }
 
 /** One provider account into the database: the account row, its holdings, balance, snapshot, and new transactions. */
-async function applyAccount(context: Context, remote: ProviderAccount, checkLease: () => Promise<void>) {
+async function applyAccount(context: Context, remote: ProviderAccount, checkLease: () => Promise<void>, since: string | null) {
   const { row, household, currentDelivery } = context
   const hasHoldings = remote.holdings !== undefined
   const holdings = hasHoldings ? await valueHoldings(remote.holdings!, household.currency) : []
@@ -445,7 +524,7 @@ async function applyAccount(context: Context, remote: ProviderAccount, checkLeas
     hasHoldings,
     history,
     added: rows.length ? await insertTransactions(account, rows, context.rules, transfers, undefined, {
-      current: currentDelivery, bank: row.provider === "enable_banking",
+      current: currentDelivery, bank: row.provider === "enable_banking", since,
     }) : 0,
   }
 }
@@ -781,7 +860,7 @@ async function runSync(connectionId: string, trigger: SyncTrigger, log: RequestL
         continue
       }
       try {
-        const outcome = await applyAccount(context, remote, checkLease)
+        const outcome = await applyAccount(context, remote, checkLease, accountSince(remote.externalId))
         added += outcome.added
         touched.push(outcome.accountId)
         if ((initial || neverRead(remote.externalId)) && !outcome.hasHoldings) backfill.push(outcome.accountId)

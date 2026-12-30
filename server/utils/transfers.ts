@@ -1,10 +1,11 @@
-import { and, eq, exists, gte, inArray, isNull, lte, notExists, or, type SQL } from "drizzle-orm"
+import { and, count, eq, exists, gte, inArray, isNull, lte, notExists, or, sql, type SQL } from "drizzle-orm"
 import { db } from "vite-hub/database"
 import { category, financialAccount, householdSettings, transaction, user as users } from "../databases/default"
 import { householdCurrency } from "./accounts"
 import { writeBatches } from "./batch"
 import { addDays, daysBetween, todayIso } from "./dates"
 import { converterTo } from "./fx"
+import { bookingMatches } from "./transaction-booking"
 import { looksLikeTransfer, PAIR_DAYS, pairTransfers } from "./transfers-core"
 
 /** Far enough back to cover a first sync's year of history. */
@@ -106,12 +107,14 @@ export async function detectTransfers(householdId: string, currentDelivery?: SQL
     margin *= 8
   } while (!settled)
   const { candidates, pairs } = found
-  const writes = pairs.map((pair) =>
-    db
+  const writes = pairs.map((pair) => {
+    const unchanged = db.select({ count: count() }).from(transaction)
+      .where(or(bookingMatches(pair.out), bookingMatches(pair.in)))
+    return db
       .update(transaction)
       .set({ transferId: crypto.randomUUID(), categoryId: transfers, categorySource: "rule" })
-      .where(and(inArray(transaction.id, [pair.out.id, pair.in.id]), currentDelivery)),
-  )
+      .where(and(inArray(transaction.id, [pair.out.id, pair.in.id]), sql`(${unchanged}) = 2`, currentDelivery))
+  })
   const paired = new Set(pairs.flatMap((pair) => [pair.out.id, pair.in.id]))
   const marked = candidates.filter((row) => !paired.has(row.id) && row.categoryId !== transfers && looksLikeTransfer(row))
   for (let index = 0; index < marked.length; index += 90)

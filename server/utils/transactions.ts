@@ -1,5 +1,6 @@
 import { HTTPError } from "./http-error"
 import { and, desc, eq, exists, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, not, notExists, or, sql, type SQL, type SQLWrapper, type WithSubquery } from "drizzle-orm"
+import type { BatchItem } from "drizzle-orm/batch"
 
 import { db } from "vite-hub/database"
 import { kv } from "vite-hub/kv"
@@ -24,6 +25,8 @@ import { detectRecurring } from "./recurring"
 import { requireCategory } from "./rule-input"
 import { unpairTransfer } from "./transfers"
 import { chunks } from "./finance-lifecycle"
+import { guardedRows } from "./batch"
+import { bookingMatches } from "./transaction-booking"
 
 interface TransactionFilters {
   scope?: Scope
@@ -485,8 +488,11 @@ export async function getTransaction(who: Member, id: string, scope: Scope = "ho
   return toTransaction(row, who, partner(row), linked.get(id) ?? null)
 }
 
-function activityWrite(who: Member, transactionId: string, action: "edited" | "undone", agent?: Agent) {
-  return db.insert(transactionActivity).values({ transactionId, userId: who.userId, event: transactionEvent(who, action, transactionId, agent) })
+function activityWrite(who: Member, transactionId: string, action: "edited" | "undone", agent?: Agent, guard?: SQL) {
+  const row = { transactionId, userId: who.userId, event: transactionEvent(who, action, transactionId, agent) }
+  if (!guard) return db.insert(transactionActivity).values(row)
+  const keys = ["transactionId", "userId", "event"] as const
+  return db.insert(transactionActivity, ...keys).select(guardedRows(transactionActivity, keys, [row], guard))
 }
 
 export const TransactionChangeSchema = v.object({
@@ -525,11 +531,8 @@ export async function updateTransaction(who: Member, id: string, change: Transac
     throw new HTTPError({ status: 403, statusText: "Only the account's owner can hide its transactions, from the browser." })
   await requireCategory(who.householdId, change.categoryId ?? null)
   const [review] = await db.select().from(transactionReview).where(eq(transactionReview.transactionId, id)).limit(1)
-  await validateReviewChange(who, row, account, review, change)
-  if (change.reimbursementOf) {
-    const original = await getTransaction(who, change.reimbursementOf)
-    change = { ...change, categoryId: original!.categoryId }
-  }
+  const refundOriginal = await validateReviewChange(who, row, account, review, change)
+  if (refundOriginal) change = { ...change, categoryId: refundOriginal.categoryId }
   const set: Partial<typeof transaction.$inferInsert> = {}
   if (change.categoryId !== undefined)
     Object.assign(set, { categoryId: change.categoryId, categoryLocked: true, categorySource: change.categoryId ? "manual" : null, aiGuessId: null })
@@ -539,8 +542,18 @@ export async function updateTransaction(who: Member, id: string, change: Transac
   if (change.excluded !== undefined) Object.assign(set, { excluded: change.excluded, excludeSource: "manual" })
   if (change.hidden !== undefined) set.hidden = change.hidden
   const nextReview = reviewValues(who, row, review, change)
-  const reviewWrite = db.insert(transactionReview).values(nextReview).onConflictDoUpdate({ target: transactionReview.transactionId, set: nextReview })
-  const writes = [reviewWrite, activityWrite(who, id, "edited", agent)]
+  const guard = and(
+    change.splits || refundOriginal ? exists(db.select({ id: transaction.id }).from(transaction)
+      .where(bookingMatches(row))) : undefined,
+    refundOriginal ? exists(db.select({ id: transaction.id }).from(transaction).where(bookingMatches(refundOriginal))) : undefined,
+  )
+  const reviewKeys = ["transactionId", "accountId", "reviewedAt", "reviewedBy", "assignedTo", "splits", "reimbursementOf", "revision"] as const
+  const reviewWrite = (guard
+    ? db.insert(transactionReview, ...reviewKeys).select(guardedRows(transactionReview, reviewKeys, [nextReview], guard))
+    : db.insert(transactionReview).values(nextReview))
+    .onConflictDoUpdate({ target: transactionReview.transactionId, set: nextReview })
+    .returning()
+  const writes: Array<BatchItem<"sqlite">> = [activityWrite(who, id, "edited", agent, guard)]
   const originals = new Set<string>()
   if (change.reimbursementOf !== undefined) {
     if (change.reimbursementOf) originals.add(change.reimbursementOf)
@@ -552,10 +565,16 @@ export async function updateTransaction(who: Member, id: string, change: Transac
   }
   for (const transactionId of originals) {
     const revision = crypto.randomUUID()
-    writes.push(db.insert(transactionReview).values({ transactionId, revision }).onConflictDoUpdate({ target: transactionReview.transactionId, set: { revision } }))
+    const values = { transactionId, revision }
+    const keys = ["transactionId", "revision"] as const
+    writes.push((guard
+      ? db.insert(transactionReview, ...keys).select(guardedRows(transactionReview, keys, [values], guard))
+      : db.insert(transactionReview).values(values))
+      .onConflictDoUpdate({ target: transactionReview.transactionId, set: { revision } }))
   }
-  if (Object.keys(set).length) await db.batch([db.update(transaction).set(set).where(eq(transaction.id, id)), ...writes])
-  else await db.batch([reviewWrite, ...writes.slice(1)])
+  const updated = Object.keys(set).length ? [db.update(transaction).set(set).where(and(eq(transaction.id, id), guard))] : []
+  const [saved] = await db.batch([reviewWrite, ...writes, ...updated])
+  if (!saved.length) throw new HTTPError({ status: 409, statusText: "The booking changed. Refresh before trying again." })
   // Someone said one side of a detected transfer is something else: the two rows stop being a pair.
   if (change.categoryId !== undefined && row.transferId && !(await isTransferCategory(change.categoryId))) await unpairTransfer(row.transferId)
 
@@ -892,6 +911,7 @@ async function validateReviewChange(
     }
     if (dependents.length) throw new HTTPError({ status: 400, statusText: "Unlink its refunds before splitting this transaction.", data: { code: "transactionSplitHasRefunds" } })
   }
+  let refundOriginal: typeof transaction.$inferSelect | undefined
   if (change.reimbursementOf) {
     const [original] = await selectVisible(selection(who, "household", [change.reimbursementOf])).limit(1)
     const audience = { ...audienceOf(current), hidden: change.hidden ?? row.hidden }
@@ -902,6 +922,7 @@ async function validateReviewChange(
     const paired = (await linkedRefunds(who, original)).filter((entry) => entry.row.id !== row.id)
     if (paired.reduce((sum, item) => sum + item.row.amountMinor, row.amountMinor) > -original.row.amountMinor)
       throw new HTTPError({ status: 400, statusText: "Refunds cannot exceed the original expense.", data: { code: "transactionRefundTooLarge" } })
+    refundOriginal = original.row
   }
   if (changingCategory) {
     if (dependents.length || (hasRefundLink && change.reimbursementOf !== null))
@@ -909,6 +930,7 @@ async function validateReviewChange(
   }
   if (change.categoryId !== undefined && review?.splits?.length && change.splits === undefined)
     throw new HTTPError({ status: 400, statusText: "Edit or remove the split before changing the category.", data: { code: "transactionEditSplitFirst" } })
+  return refundOriginal
 }
 
 function reviewValues(who: Member, row: Pick<typeof transaction.$inferSelect, "id" | "accountId">, review: ReviewRow | undefined, change: TransactionChange): typeof transactionReview.$inferInsert {
@@ -918,8 +940,9 @@ function reviewValues(who: Member, row: Pick<typeof transaction.$inferSelect, "i
     reviewedAt: change.reviewed === undefined ? review?.reviewedAt ?? null : change.reviewed ? new Date() : null,
     reviewedBy: change.reviewed === undefined ? review?.reviewedBy ?? null : change.reviewed ? who.userId : null,
     assignedTo: change.assignedTo === undefined ? (change.hidden ? null : review?.assignedTo ?? null) : change.assignedTo,
-    splits: change.splits === undefined ? review?.splits ?? null : change.splits,
-    reimbursementOf: change.reimbursementOf === undefined ? review?.reimbursementOf ?? null : change.reimbursementOf,
+    // Never replay a split or refund link removed while this edit was in flight.
+    splits: change.splits,
+    reimbursementOf: change.reimbursementOf,
     revision: crypto.randomUUID(),
   }
 }
@@ -1105,7 +1128,7 @@ export async function undoTransactionBulk(who: Member, token: string) {
     }
     writes.push(db.update(transaction).set({ categoryId: snapshot.categoryId, categoryLocked: snapshot.categoryLocked, categorySource: snapshot.categorySource, aiGuessId: snapshot.aiGuessId }).where(eq(transaction.id, snapshot.id)))
     const previous = snapshot.review
-    const restored = { transactionId: snapshot.id, accountId: entry.row.accountId, reviewedAt: previous?.reviewedAt ? new Date(previous.reviewedAt) : null, reviewedBy: previous?.reviewedBy ?? null, assignedTo: previous?.assignedTo ?? null, splits: previous?.splits ?? null, reimbursementOf: previous?.reimbursementOf ?? null, revision: crypto.randomUUID() }
+    const restored = { transactionId: snapshot.id, accountId: entry.row.accountId, reviewedAt: previous?.reviewedAt ? new Date(previous.reviewedAt) : null, reviewedBy: previous?.reviewedBy ?? null, assignedTo: previous?.assignedTo ?? null, revision: crypto.randomUUID() }
     writes.push(activityWrite(who, snapshot.id, "undone"))
     writes.push(db.insert(transactionReview).values(restored).onConflictDoUpdate({ target: transactionReview.transactionId, set: restored }))
   }
