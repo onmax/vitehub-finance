@@ -212,6 +212,26 @@ test("an agent's later pages sum again after an edit, a hidden row, another curr
   }
 })
 
+test("a cursor from #183 keeps its place, never its totals, and other malformed cursors still start the list again", async () => {
+  // As #183 made it for u2's first page of seven.
+  const legacy = "MjAyNi0wMy0wNHx0MDQ2.55000.46341.56.1798520147093.34783ee708031aee"
+  const args = { scope: "household", limit: 7 }
+  for (const totals of [true, false]) {
+    const read = async (cursor) => (await callSearch(u2, { ...args, totals, cursor })).page
+    const first = await read()
+    const second = await read(first.nextCursor)
+    assert.equal(legacy.split(".")[0], first.nextCursor)
+    assert.deepEqual(await read(legacy), second)
+    assert.deepEqual(await read(legacy.replace("55000.46341.56", "1.2.999999")), second)
+    assert.doesNotMatch(second.nextCursor, /\./)
+    const [position] = legacy.split(".")
+    for (const bad of ["", "nonsense", "a.b", `${position}.`, `${position}.1.2.3`, `${position}.x.2.3.4.34783ee708031aee`, `nonsense${legacy.slice(position.length)}`, legacy.slice(position.length)])
+      assert.deepEqual(await read(bad), first, bad)
+  }
+  // Someone else's cursor only gives a place in the reader's own list.
+  assert.deepEqual((await callSearch(u1, { ...args, cursor: legacy })).page, (await callSearch(u1, { ...args, cursor: legacy.split(".")[0] })).page)
+})
+
 test("assigned pages and totals look up open assignments by id and respect visibility", async () => {
   const assign = sqlite.prepare("INSERT INTO transaction_review (transaction_id, assigned_to, reviewed_at, revision) VALUES (?, ?, ?, 'rev')")
   assign.run("t000", "u2", null) // hidden by u1
