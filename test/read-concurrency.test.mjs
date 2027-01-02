@@ -220,7 +220,7 @@ test("setup counts reviews in one pass over visible accounts", async (t) => {
     const queries = reads.filter(query => query.includes('from "transaction"'))
     assert.equal(queries.length, 1)
     const plan = sqlite.prepare("EXPLAIN QUERY PLAN " + queries[0]).all()
-    assert.ok(plan.some(row => row.detail.includes("transaction_account_date_idx")))
+    assert.ok(plan.some(row => /SEARCH transaction USING (?:COVERING )?INDEX .*\(account_id=\?\)/.test(row.detail)))
     return [transactionCount, needsReview, assignedToMe]
   }
   assert.deepEqual(await counts("me"), [4, 2, 1])

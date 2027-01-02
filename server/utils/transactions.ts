@@ -561,7 +561,7 @@ export async function updateTransaction(who: Member, id: string, change: Transac
   if (change.splits !== undefined) writes.push(db.delete(transactionSplit).where(and(eq(transactionSplit.transactionId, id), guard)))
   if (change.splits && guard) {
     const keys = ["transactionId", "position", "categoryId", "amountMinor"] as const
-    const parts = change.splits.map((part, position) => ({ transactionId: id, position, ...part }))
+    const parts = change.splits.map((part, position) => ({ transactionId: id, position, categoryId: part.categoryId || null, amountMinor: part.amountMinor }))
     writes.push(db.insert(transactionSplit, ...keys).select(guardedRows(transactionSplit, keys, parts, guard)))
   }
   const originals = new Set<string>()

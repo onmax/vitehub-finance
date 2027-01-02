@@ -730,6 +730,8 @@ test("a bulk edit and its undo keep a transaction's split, and clearing the spli
     const splits = [half, amount_minor - half].map(amountMinor => ({ categoryId: null, amountMinor }))
     const saved = async () => (await searchTransactions(u1, { category: "none", limit: 200 })).items.find(row => row.id === "t000").review.splits
     await updateTransaction(u1, "t000", { splits })
+    await updateTransaction(u1, "t000", { splits: [{ ...splits[0], categoryId: "" }, splits[1]] })
+    assert.deepEqual(await saved(), splits)
     const { undoToken } = await bulkUpdateTransactions(u1, { ids: ["t000"], change: { reviewed: true } })
     assert.deepEqual(await saved(), splits)
     await undoTransactionBulk(u1, undoToken)
