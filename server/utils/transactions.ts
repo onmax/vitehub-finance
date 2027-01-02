@@ -5,10 +5,10 @@ import type { BatchItem } from "drizzle-orm/batch"
 import { db } from "vite-hub/database"
 import { kv } from "vite-hub/kv"
 import * as v from "valibot"
-import type { TransactionBulkResult } from "#shared/review"
+import type { TransactionBulkResult, TransactionSplit } from "#shared/review"
 import type { Agent } from "whoacted"
 import { transactionEvent } from "./transaction-author"
-import { transactionActivity, transactionReview } from "../databases/default/review"
+import { transactionActivity, transactionReview, transactionSplit } from "../databases/default/review"
 import { Minor } from "./input"
 import type { Transaction, TransactionPage } from "#shared/api"
 import { canEdit, canHide, canSeeTransaction } from "#shared/access"
@@ -49,11 +49,19 @@ const MAX_LIMIT = 200
 const SMALL_HISTORY = 2048
 const MAX_REVIEW_SCAN = 16_384
 const SMALL_CATEGORY_PAGE = 256
-const MAX_SPLIT_SCAN = 4096
 
-const columns = {
+const splitOf = sql`${transactionSplit} where ${transactionSplit.transactionId} = ${transaction.id}`
+const isSplit = sql`exists (select 1 from ${splitOf})`
+
+const withReview = {
   row: transaction,
   review: transactionReview,
+  splits: sql`(select json_group_array(json_object('categoryId', category_id, 'amountMinor', amount_minor))
+    from (select category_id, amount_minor from ${splitOf} order by position))`.mapWith((json): TransactionSplit[] => JSON.parse(String(json))).as("splits"),
+}
+
+const columns = {
+  ...withReview,
   accountName: financialAccount.name,
   ownerId: financialAccount.ownerId,
   visibility: financialAccount.visibility,
@@ -130,7 +138,7 @@ function toTransaction(row: Joined, who: Pick<Member, "userId" | "via">, transfe
       reviewedAt: row.review?.reviewedAt?.toISOString() ?? null,
       reviewedBy: row.review?.reviewedBy ?? null,
       assignedTo: row.review?.assignedTo ?? null,
-      splits: row.review?.splits ?? [],
+      splits: row.splits,
       reimbursementOf,
       revision: row.review?.revision ?? "",
     },
@@ -138,6 +146,9 @@ function toTransaction(row: Joined, who: Pick<Member, "userId" | "via">, transfe
     canHide: canHide(row, who.userId) && who.via === "browser",
   } satisfies Transaction
 }
+
+const hasCategory = (column: typeof transaction.categoryId | typeof transactionSplit.categoryId, category: string) =>
+  category === "none" ? isNull(column) : eq(column, category)
 
 /** The filters as SQL, after checking the account filter is one the caller may see. */
 async function filterConditions(who: Member, filters: TransactionFilters) {
@@ -155,8 +166,10 @@ async function filterConditions(who: Member, filters: TransactionFilters) {
     conditions.push(or(textMatches(q), sql`lower(coalesce(${transaction.note}, '')) like ${pattern} escape '\\'`)!)
   }
   if (filters.category) {
-    const categoryId = filters.category === "none" ? null : filters.category
-    conditions.push(sql`exists (select 1 from json_each(coalesce((select splits from transaction_review where transaction_id = ${transaction.id}), '[null]')) split where (case when split.value is null then ${transaction.categoryId} else json_extract(split.value, '$.categoryId') end) is ${categoryId})`)
+    conditions.push(or(
+      and(hasCategory(transaction.categoryId, filters.category), not(isSplit)),
+      sql`exists (select 1 from ${splitOf} and ${hasCategory(transactionSplit.categoryId, filters.category)})`,
+    )!)
   }
   if (filters.from && !isIsoDate(filters.from)) throw new HTTPError({ status: 400, statusText: "from must be YYYY-MM-DD." })
   if (filters.to && !isIsoDate(filters.to)) throw new HTTPError({ status: 400, statusText: "to must be YYYY-MM-DD." })
@@ -168,34 +181,23 @@ async function filterConditions(who: Member, filters: TransactionFilters) {
 }
 
 /**
- * Transactions that may match a category in a long history: their own category, or one of their splits mentions it.
+ * Transactions that may match a category in a long history: their own category, or one of their splits has it.
  * `small.ok` is whether few enough rows have it that reading them beats scanning the household; `ids` selects nothing
- * otherwise. Queries using `ids` need `ctes` in their `with`, and still check the exact category and access.
+ * otherwise. Queries using `ids` need `small` in their `with`, and still check the exact category and access.
  */
-function categoryCandidates(who: Pick<Member, "userId" | "householdId">, scope: Scope, category: string, limit: number) {
-  const household = sql`${transaction} where ${transaction.householdId} = ${who.householdId}`
+function categoryCandidates(householdId: string, category: string, limit: number) {
+  const household = sql`${transaction} where ${transaction.householdId} = ${householdId}`
   const own = category === "none" ? sql`${household} and ${transaction.categoryId} is null` : sql`${transaction} where ${transaction.categoryId} = ${category}`
-  // Reviews saved without their account may be anyone's: read them too, unless there are many.
-  const accounts = db.select({ id: financialAccount.id }).from(financialAccount).where(visibleAccounts(who, scope))
-  const split = sql`${transactionReview} where ${transactionReview.splits} is not null and ${transactionReview.accountId}`
-  const splits = sql`${split} in (select '' union all select id from ${accounts})`
+  const split = sql`${transactionSplit} where ${hasCategory(transactionSplit.categoryId, category)}`
   // D1 bills every row read: check once per query, and stop at the first answer. A big category answers soonest.
-  // Read every split when there are few (`most` -1). Otherwise stop once more than `limit` of them have the category.
-  const probe = db.$with("probe", { most: sql<number>`most`.as("most") }).as(sql`select case
-    when exists (select 1 from ${own} limit 1 offset ${limit}) then 0
-    when not exists (select 1 from ${household} limit 1 offset ${SMALL_HISTORY}) then 0
-    when not exists (select 1 from ${splits} limit 1 offset ${MAX_SPLIT_SCAN}) then -1
-    when exists (select 1 from ${split} = '' limit 1 offset ${MAX_SPLIT_SCAN}) then 0
-    else ${limit + 1} end as most`)
-  // SQLite would check `most` once per row it reads. Joining from it first reads nothing when it's 0.
-  const matches = db.$with("matches", { id: sql<string>`id`.as("id") }).as(sql`select ${transactionReview.transactionId} as id
-    from probe cross join ${splits} and probe.most <> 0
-      and instr(${transactionReview.splits}, ${category === "none" ? "null" : category}) > 0 limit (select most from probe)`)
-  const small = db.$with("small", { ok: sql<number>`ok`.as("ok") }).as(sql`select case most
-    when 0 then 0 when -1 then 1 else (select count(*) from matches) < most end as ok from probe`)
+  const small = db.$with("small", { ok: sql<number>`ok`.as("ok") }).as(sql`select
+    not exists (select 1 from ${own} limit 1 offset ${limit})
+    and exists (select 1 from ${household} limit 1 offset ${SMALL_HISTORY})
+    and not exists (select 1 from ${split} limit 1 offset ${limit}) as ok`)
+  // SQLite would check `ok` once per row it reads. Joining from it first reads nothing when it's 0.
   const ids = sql`select ${transaction.id} from small cross join ${own} and small.ok
-    union all select matches.id from small cross join matches where small.ok`
-  return { ids, ctes: [probe, matches, small] }
+    union all select ${transactionSplit.transactionId} from small cross join ${split} and small.ok`
+  return { ids, small }
 }
 
 /** Subqueries that say how to read the visible transactions: by household date order, or account by account. */
@@ -374,12 +376,12 @@ export async function searchTransactions(
   const category = filters.account || filters.review || filters.q?.trim() || dates ? undefined : filters.category
   const rowsQuery = () => {
     if (category) {
-      const { ids, ctes } = categoryCandidates(who, scope, category, SMALL_CATEGORY_PAGE)
+      const { ids, small } = categoryCandidates(who.householdId, category, SMALL_CATEGORY_PAGE)
       const household = sql`(select ${who.householdId} from small where not ok)`
       const newest = db.select({ id: transaction.id }).from(transaction).innerJoin(financialAccount, source.account)
         .where(and(eq(transaction.householdId, household), totalsSource.visible, where))
         .orderBy(desc(transaction.date), desc(transaction.id)).limit(limit + 1)
-      return selectVisible(selection(who, scope, sql`(${ids} union all select id from ${newest})`), where, ...ctes)
+      return selectVisible(selection(who, scope, sql`(${ids} union all select id from ${newest})`), where, small)
     }
     if (needsReview && cursor && options.totals === false && !conditions.length)
       return laterReviewPage(who, scope, limit, cursor.date, after, !!filters.hideExcluded)
@@ -420,8 +422,8 @@ export async function searchTransactions(
   const rowsPromise = queue?.then(({ rows }) => rows) ?? ordered().limit(limit + 1)
   const totalsQuery = () => {
     if (!category) return sumMatchRows(totalsSource, accountMatches, needsReview)
-    const { ids, ctes } = categoryCandidates(who, scope, category, SMALL_HISTORY)
-    return sumMatchRows(selection(who, scope, sql`(${ids})`), accountMatches, false, ...ctes)
+    const { ids, small } = categoryCandidates(who.householdId, category, SMALL_HISTORY)
+    return sumMatchRows(selection(who, scope, sql`(${ids})`), accountMatches, false, small)
       .unionAll(sumMatchRows(totalsSource, and(sql`not (select ok from small)`, accountMatches), false))
   }
   const totalsPromise =
@@ -515,13 +517,15 @@ export type TransactionChange = v.InferOutput<typeof TransactionChangeSchema>
  * for the person but never decide who sees what. Someone else's hidden transaction is a 404, like a private account's.
  */
 export async function updateTransaction(who: Member, id: string, change: TransactionChange, agent?: Agent) {
-  const [row] = await db
-    .select()
+  const [found] = await db
+    .select(withReview)
     .from(transaction)
+    .leftJoin(transactionReview, eq(transactionReview.transactionId, transaction.id))
     .where(and(eq(transaction.id, id), eq(transaction.householdId, who.householdId)))
     .limit(1)
   const notFound = new HTTPError({ status: 404, statusText: "No such transaction." })
-  if (!row) throw notFound
+  if (!found) throw notFound
+  const { row, review } = found
   const account = await requireAccount(who, row.accountId).catch(() => {
     throw notFound
   })
@@ -530,8 +534,8 @@ export async function updateTransaction(who: Member, id: string, change: Transac
   if (change.hidden !== undefined && (!canHide(account, who.userId) || who.via !== "browser"))
     throw new HTTPError({ status: 403, statusText: "Only the account's owner can hide its transactions, from the browser." })
   await requireCategory(who.householdId, change.categoryId ?? null)
-  const [review] = await db.select().from(transactionReview).where(eq(transactionReview.transactionId, id)).limit(1)
-  const refundOriginal = await validateReviewChange(who, row, account, review, change)
+  const current: Joined = { ...found, accountName: account.name, ownerName: "", ownerId: account.ownerId, visibility: account.visibility, householdPermission: account.householdPermission }
+  const refundOriginal = await validateReviewChange(who, current, change)
   if (refundOriginal) change = { ...change, categoryId: refundOriginal.categoryId }
   const set: Partial<typeof transaction.$inferInsert> = {}
   if (change.categoryId !== undefined)
@@ -541,25 +545,30 @@ export async function updateTransaction(who: Member, id: string, change: Transac
   // A person's call either way: rules stop excluding (or showing) it.
   if (change.excluded !== undefined) Object.assign(set, { excluded: change.excluded, excludeSource: "manual" })
   if (change.hidden !== undefined) set.hidden = change.hidden
-  const nextReview = reviewValues(who, row, review, change)
+  const nextReview = reviewValues(who, id, review, change)
   const guard = and(
     change.splits || refundOriginal ? exists(db.select({ id: transaction.id }).from(transaction)
       .where(bookingMatches(row))) : undefined,
     refundOriginal ? exists(db.select({ id: transaction.id }).from(transaction).where(bookingMatches(refundOriginal))) : undefined,
   )
-  const reviewKeys = ["transactionId", "accountId", "reviewedAt", "reviewedBy", "assignedTo", "splits", "reimbursementOf", "revision"] as const
+  const reviewKeys = ["transactionId", "reviewedAt", "reviewedBy", "assignedTo", "reimbursementOf", "revision"] as const
   const reviewWrite = (guard
     ? db.insert(transactionReview, ...reviewKeys).select(guardedRows(transactionReview, reviewKeys, [nextReview], guard))
     : db.insert(transactionReview).values(nextReview))
     .onConflictDoUpdate({ target: transactionReview.transactionId, set: nextReview })
     .returning()
   const writes: Array<BatchItem<"sqlite">> = [activityWrite(who, id, "edited", agent, guard)]
+  if (change.splits !== undefined) writes.push(db.delete(transactionSplit).where(and(eq(transactionSplit.transactionId, id), guard)))
+  if (change.splits && guard) {
+    const keys = ["transactionId", "position", "categoryId", "amountMinor"] as const
+    const parts = change.splits.map((part, position) => ({ transactionId: id, position, categoryId: part.categoryId || null, amountMinor: part.amountMinor }))
+    writes.push(db.insert(transactionSplit, ...keys).select(guardedRows(transactionSplit, keys, parts, guard)))
+  }
   const originals = new Set<string>()
   if (change.reimbursementOf !== undefined) {
     if (change.reimbursementOf) originals.add(change.reimbursementOf)
     if (review?.reimbursementOf) {
       const [previous] = await selectVisible(selection(who, "household", [review.reimbursementOf])).limit(1)
-      const current: Joined = { row, review: review ?? null, accountName: account.name, ownerName: "", ownerId: account.ownerId, visibility: account.visibility, householdPermission: account.householdPermission }
       if (previous && activeRefund(previous, current)) originals.add(previous.row.id)
     }
   }
@@ -603,9 +612,10 @@ async function isTransferCategory(categoryId: string | null) {
   return row?.kind === "transfer"
 }
 
-const allocationSource = sql`json_each(coalesce(${transactionReview.splits}, '[null]')) allocation`
-const allocationAmount = sql<number>`case when allocation.value is null then ${transaction.amountMinor} else json_extract(allocation.value, '$.amountMinor') end`
-const allocationCategory = sql<string | null>`case when allocation.value is null then ${transaction.categoryId} else json_extract(allocation.value, '$.categoryId') end`
+/** With `transaction_split` left-joined, each part of a split counts on its own, and an unsplit transaction counts once. */
+const allocation = eq(transactionSplit.transactionId, transaction.id)
+const allocationAmount = sql<number>`coalesce(${transactionSplit.amountMinor}, ${transaction.amountMinor})`
+const allocationCategory = sql<string | null>`case when ${transactionSplit.transactionId} is null then ${transaction.categoryId} else ${transactionSplit.categoryId} end`
 
 /** Money back in a spending category (a refund) lowers that category's spending; it isn't income. */
 const isRefund = sql`(${allocationAmount} > 0 and coalesce(${category.kind}, '') = 'expense')`
@@ -641,8 +651,7 @@ export async function readCashFlow(who: Member, options: FlowOptions) {
     })
     .from(transaction)
     .innerJoin(financialAccount, eq(financialAccount.id, transaction.accountId))
-    .leftJoin(transactionReview, eq(transactionReview.transactionId, transaction.id))
-    .leftJoin(allocationSource, sql`1 = 1`)
+    .leftJoin(transactionSplit, allocation)
     .leftJoin(category, eq(category.id, allocationCategory))
     .where(flowConditions(who, options))
     .groupBy(transaction.currency)
@@ -665,8 +674,7 @@ export async function readCashFlowSeries(who: Member, options: FlowOptions) {
     .select({ date: transaction.date, currency: transaction.currency, ...flowSums })
     .from(transaction)
     .innerJoin(financialAccount, eq(financialAccount.id, transaction.accountId))
-    .leftJoin(transactionReview, eq(transactionReview.transactionId, transaction.id))
-    .leftJoin(allocationSource, sql`1 = 1`)
+    .leftJoin(transactionSplit, allocation)
     .leftJoin(category, eq(category.id, allocationCategory))
     .where(flowConditions(who, options))
     .groupBy(transaction.date, transaction.currency)
@@ -715,8 +723,7 @@ export async function readMovedOut(who: Member, options: FlowOptions) {
     .select({ currency: transaction.currency, outMinor: sql<number>`coalesce(sum(-${allocationAmount}), 0)` })
     .from(transaction)
     .innerJoin(financialAccount, eq(financialAccount.id, transaction.accountId))
-    .leftJoin(transactionReview, eq(transactionReview.transactionId, transaction.id))
-    .leftJoin(allocationSource, sql`1 = 1`)
+    .leftJoin(transactionSplit, allocation)
     .innerJoin(category, eq(category.id, allocationCategory))
     .where(
       and(
@@ -746,8 +753,7 @@ export async function readSpendingByCategory(who: Member, options: FlowOptions) 
     })
     .from(transaction)
     .innerJoin(financialAccount, eq(financialAccount.id, transaction.accountId))
-    .leftJoin(transactionReview, eq(transactionReview.transactionId, transaction.id))
-    .leftJoin(allocationSource, sql`1 = 1`)
+    .leftJoin(transactionSplit, allocation)
     .leftJoin(category, eq(category.id, allocationCategory))
     .where(and(flowConditions(who, options), or(sql`${allocationAmount} < 0`, isRefund)))
     .groupBy(allocationCategory, transaction.currency)
@@ -772,8 +778,7 @@ export async function spendingByMonthCategory(who: Member, options: FlowOptions 
   return db.select({ month, categoryId: allocationCategory, currency: transaction.currency, outMinor: sql<number>`coalesce(sum(-${allocationAmount}), 0)`, personalMinor })
     .from(transaction)
     .innerJoin(financialAccount, eq(financialAccount.id, transaction.accountId))
-    .leftJoin(transactionReview, eq(transactionReview.transactionId, transaction.id))
-    .leftJoin(allocationSource, sql`1 = 1`)
+    .leftJoin(transactionSplit, allocation)
     .leftJoin(category, eq(category.id, allocationCategory))
     .where(and(flowConditions(who, options), or(sql`${allocationAmount} < 0`, isRefund)))
     .groupBy(...(singleMonth ? [] : [month]), allocationCategory, transaction.currency)
@@ -801,8 +806,7 @@ export async function readFlowByCategory(who: Member, options: FlowOptions) {
     })
     .from(transaction)
     .innerJoin(financialAccount, eq(financialAccount.id, transaction.accountId))
-    .leftJoin(transactionReview, eq(transactionReview.transactionId, transaction.id))
-    .leftJoin(allocationSource, sql`1 = 1`)
+    .leftJoin(transactionSplit, allocation)
     .leftJoin(category, eq(category.id, allocationCategory))
     .where(flowConditions(who, options))
     .groupBy(allocationCategory, transaction.currency)
@@ -835,8 +839,7 @@ export async function flowRows(who: Member, options: FlowOptions) {
     })
     .from(transaction)
     .innerJoin(financialAccount, eq(financialAccount.id, transaction.accountId))
-    .leftJoin(transactionReview, eq(transactionReview.transactionId, transaction.id))
-    .leftJoin(allocationSource, sql`1 = 1`)
+    .leftJoin(transactionSplit, allocation)
     .leftJoin(category, eq(category.id, allocationCategory))
     .where(flowConditions(who, options))
 }
@@ -855,7 +858,7 @@ function activeRefund(original: Joined, refund: Joined) {
     original.row.amountMinor < 0 && refund.row.amountMinor > 0 &&
     original.row.currency === refund.row.currency && original.row.date <= refund.row.date &&
     original.row.categoryId !== null && original.row.categoryId === refund.row.categoryId &&
-    !original.review?.splits?.length && !refund.review?.splits?.length
+    !original.splits.length && !refund.splits.length
 }
 /** The refunds pointing at these originals that the caller may see: link ids first, then the visible rows by id. */
 async function refundsOf(who: Member, originalIds: string[]) {
@@ -879,12 +882,10 @@ async function visibleReimbursements(who: Member, rows: Joined[]) {
 
 async function validateReviewChange(
   who: Member,
-  row: typeof transaction.$inferSelect,
-  account: Awaited<ReturnType<typeof requireAccount>>,
-  review: ReviewRow | undefined,
+  current: Joined,
   change: TransactionChange,
 ) {
-  const current: Joined = { row, review: review ?? null, accountName: account.name, ownerId: account.ownerId, ownerName: "", visibility: account.visibility, householdPermission: account.householdPermission }
+  const { row, review } = current
   const changingCategory = change.categoryId !== undefined && change.categoryId !== row.categoryId
   const checkLinks = change.splits || changingCategory
   const dependents = checkLinks ? await linkedRefunds(who, current) : []
@@ -893,7 +894,7 @@ async function validateReviewChange(
   if (change.assignedTo) {
     const [person] = await db.select({ id: member.userId }).from(member)
       .where(and(eq(member.userId, change.assignedTo), eq(member.organizationId, who.householdId))).limit(1)
-    if (!person || !canSeeTransaction(account, { hidden: change.hidden ?? row.hidden }, change.assignedTo) || !canEdit(account, change.assignedTo))
+    if (!person || !canSeeTransaction(current, { hidden: change.hidden ?? row.hidden }, change.assignedTo) || !canEdit(current, change.assignedTo))
       throw new HTTPError({ status: 400, statusText: "Choose a household member who can see this transaction.", data: { code: "transactionAssigneeUnavailable" } })
   }
   if (change.splits) {
@@ -915,7 +916,7 @@ async function validateReviewChange(
   if (change.reimbursementOf) {
     const [original] = await selectVisible(selection(who, "household", [change.reimbursementOf])).limit(1)
     const audience = { ...audienceOf(current), hidden: change.hidden ?? row.hidden }
-    if (!original || !sameAudience(audienceOf(original), audience) || row.amountMinor <= 0 || original.row.amountMinor >= 0 || original.row.date > row.date || original.row.currency !== row.currency || row.transferId || (change.splits === undefined ? review?.splits?.length : change.splits?.length) || original.review?.splits?.length || !original.row.categoryId)
+    if (!original || !sameAudience(audienceOf(original), audience) || row.amountMinor <= 0 || original.row.amountMinor >= 0 || original.row.date > row.date || original.row.currency !== row.currency || row.transferId || (change.splits === undefined ? current.splits : change.splits)?.length || original.splits.length || !original.row.categoryId)
       throw new HTTPError({ status: 400, statusText: "Choose an unsplit expense in the same currency and sharing audience for this refund.", data: { code: "transactionRefundInvalid" } })
     const [kind] = await db.select({ kind: category.kind }).from(category).where(eq(category.id, original.row.categoryId)).limit(1)
     if (kind?.kind !== "expense") throw new HTTPError({ status: 400, statusText: "Choose a spending transaction for this refund.", data: { code: "transactionRefundInvalid" } })
@@ -928,20 +929,18 @@ async function validateReviewChange(
     if (dependents.length || (hasRefundLink && change.reimbursementOf !== null))
       throw new HTTPError({ status: 400, statusText: "Unlink refunds before changing the category.", data: { code: "transactionUnlinkRefundFirst" } })
   }
-  if (change.categoryId !== undefined && review?.splits?.length && change.splits === undefined)
+  if (change.categoryId !== undefined && current.splits.length && change.splits === undefined)
     throw new HTTPError({ status: 400, statusText: "Edit or remove the split before changing the category.", data: { code: "transactionEditSplitFirst" } })
   return refundOriginal
 }
 
-function reviewValues(who: Member, row: Pick<typeof transaction.$inferSelect, "id" | "accountId">, review: ReviewRow | undefined, change: TransactionChange): typeof transactionReview.$inferInsert {
+function reviewValues(who: Member, transactionId: string, review: ReviewRow | null, change: TransactionChange): typeof transactionReview.$inferInsert {
   return {
-    transactionId: row.id,
-    accountId: row.accountId,
+    transactionId,
     reviewedAt: change.reviewed === undefined ? review?.reviewedAt ?? null : change.reviewed ? new Date() : null,
     reviewedBy: change.reviewed === undefined ? review?.reviewedBy ?? null : change.reviewed ? who.userId : null,
     assignedTo: change.assignedTo === undefined ? (change.hidden ? null : review?.assignedTo ?? null) : change.assignedTo,
-    // Never replay a split or refund link removed while this edit was in flight.
-    splits: change.splits,
+    // Never replay a refund link removed while this edit was in flight.
     reimbursementOf: change.reimbursementOf,
     revision: crypto.randomUUID(),
   }
@@ -958,7 +957,7 @@ export async function refundCandidates(who: Member, id: string) {
     lte(transaction.date, refund.row.date),
     eq(transaction.excluded, false),
     inArray(transaction.categoryId, db.select({ id: category.id }).from(category).where(and(eq(category.householdId, who.householdId), eq(category.kind, "expense")))),
-    isNull(transactionReview.splits),
+    not(isSplit),
   )).orderBy(desc(transaction.date)).limit(100)
   return rows.filter((row) => sameAudience(audienceOf(row), audienceOf(refund))).map((row) => toTransaction(row, who))
 }
@@ -1067,11 +1066,11 @@ export async function bulkUpdateTransactions(who: Member, input: v.InferOutput<t
     }
     if (input.change.categoryId !== undefined && input.change.categoryId !== entry.row.categoryId && refundBlocked.has(id))
       throw new HTTPError({ status: 400, statusText: "Unlink refunds before changing the category.", data: { code: "transactionUnlinkRefundFirst" } })
-    if (input.change.categoryId !== undefined && entry.review?.splits?.length)
+    if (input.change.categoryId !== undefined && entry.splits.length)
       throw new HTTPError({ status: 400, statusText: "Edit or remove the split before changing the category.", data: { code: "transactionEditSplitFirst" } })
     if (input.change.categoryId !== undefined && entry.row.transferId)
       throw new HTTPError({ status: 400, statusText: "Change detected transfers individually.", data: { code: "transactionBulkTransfer" } })
-    const next = reviewValues(who, entry.row, entry.review ?? undefined, input.change)
+    const next = reviewValues(who, id, entry.review, input.change)
     const after = input.change.categoryId === undefined ? entry.row : { ...entry.row, categoryId: input.change.categoryId, categoryLocked: true, categorySource: input.change.categoryId ? "manual" : null, aiGuessId: null } satisfies typeof transaction.$inferSelect
     snapshots.push({ after: transactionState(after), id, categoryId: entry.row.categoryId, categoryLocked: entry.row.categoryLocked, categorySource: entry.row.categorySource, aiGuessId: entry.row.aiGuessId, review: entry.review ? { ...entry.review, reviewedAt: entry.review.reviewedAt?.toISOString() ?? null } : null, revision: next.revision })
     if (input.change.categoryId !== undefined) writes.push(db.update(transaction).set({ categoryId: input.change.categoryId, categoryLocked: true, categorySource: input.change.categoryId ? "manual" : null, aiGuessId: null }).where(eq(transaction.id, id)))
@@ -1122,13 +1121,13 @@ export async function undoTransactionBulk(who: Member, token: string) {
         (!assignees.has(assignedTo) ||
           !canSeeTransaction(entry, { hidden: entry.row.hidden }, assignedTo) ||
           !canEdit(entry, assignedTo))) ||
-      (categoryChanged && (refundBlocked.has(snapshot.id) || Boolean(entry.review?.splits?.length)))
+      (categoryChanged && (refundBlocked.has(snapshot.id) || entry.splits.length > 0))
     ) {
       throw new HTTPError({ status: 409, statusText: "A transaction changed since this edit. Refresh before trying again.", data: { code: "transactionUndoConflict" } })
     }
     writes.push(db.update(transaction).set({ categoryId: snapshot.categoryId, categoryLocked: snapshot.categoryLocked, categorySource: snapshot.categorySource, aiGuessId: snapshot.aiGuessId }).where(eq(transaction.id, snapshot.id)))
     const previous = snapshot.review
-    const restored = { transactionId: snapshot.id, accountId: entry.row.accountId, reviewedAt: previous?.reviewedAt ? new Date(previous.reviewedAt) : null, reviewedBy: previous?.reviewedBy ?? null, assignedTo: previous?.assignedTo ?? null, revision: crypto.randomUUID() }
+    const restored = { transactionId: snapshot.id, reviewedAt: previous?.reviewedAt ? new Date(previous.reviewedAt) : null, reviewedBy: previous?.reviewedBy ?? null, assignedTo: previous?.assignedTo ?? null, revision: crypto.randomUUID() }
     writes.push(activityWrite(who, snapshot.id, "undone"))
     writes.push(db.insert(transactionReview).values(restored).onConflictDoUpdate({ target: transactionReview.transactionId, set: restored }))
   }

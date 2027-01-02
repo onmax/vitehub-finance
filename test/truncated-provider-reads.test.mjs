@@ -505,9 +505,9 @@ function bankStatement(accounts) {
 }
 
 const bankRows = () => rows(`SELECT t.id, a.external_id account, t.external_id, t.dedupe_key, t.amount_minor, t.note,
-  t.hidden, t.category_id, r.splits
+  t.hidden, t.category_id,
+  (SELECT json_group_array(json_array(s.category_id, s.amount_minor)) FROM transaction_split s WHERE s.transaction_id = t.id) splits
   FROM "transaction" t JOIN financial_account a ON a.id = t.account_id
-  LEFT JOIN transaction_review r ON r.transaction_id = t.id
   ORDER BY a.external_id, t.id`)
 
 for (const reference of ["original-booking", undefined]) {
@@ -610,7 +610,7 @@ for (const references of [["coffee-a", "coffee-b"], [undefined, undefined]]) {
       INSERT INTO "transaction" (id, household_id, account_id, external_id, dedupe_key, date, amount_minor, currency, description, note, hidden, category_id, category_locked)
       SELECT 'original-' || n, 'hh', id, 'old-' || n, 'id:old-' || n, '${date(0)}', -325, 'EUR', 'Coffee', 'Note ' || n, n = 1, 'coffee-category', 1
       FROM financial_account CROSS JOIN (SELECT 1 n UNION ALL SELECT 2);
-      INSERT INTO transaction_review (transaction_id, splits, revision) VALUES ('original-1', '[{"amountMinor":-325,"categoryId":"coffee-category"}]', 'saved')`)
+      INSERT INTO transaction_split (transaction_id, position, category_id, amount_minor) VALUES ('original-1', 0, 'coffee-category', -325)`)
     const edited = () => bankRows().map(({ id, amount_minor, note, hidden, category_id, splits }) => ({ id, amount_minor, note, hidden, category_id, splits }))
     const original = edited()
     assert.equal(original.length, 2)

@@ -3,7 +3,7 @@ import type { BatchItem } from "drizzle-orm/batch"
 import { createLogger, type RequestLogger } from "evlog"
 import type { Lease } from "vite-hub/runtime"
 import { db, useLeases } from "vite-hub/database"
-import { balanceSnapshot, connection, financialAccount, householdSettings, rule, syncRun, transaction, transactionActivity, transactionReview } from "../databases/default"
+import { balanceSnapshot, connection, financialAccount, householdSettings, rule, syncRun, transaction, transactionActivity, transactionReview, transactionSplit } from "../databases/default"
 import { dedupeKeys, isDate, ruleActions, type Rule } from "../providers/dedupe"
 import { sessionDigest, type EnableBankingCredentials } from "../providers/enable-banking"
 import { providerFor, WALLET_PROVIDERS } from "../providers/index"
@@ -409,15 +409,14 @@ export async function insertTransactions(
       const settlement = row.payment && { payment: row.payment, status: settlementStatus(row.payment) }
       if (!booking && !settlement) return []
       // Existing transfers, refunds and splits depend on the booking's facts.
-      const canReviseBooking = booking && and(isNull(transaction.transferId), notExists(
-        db.select({ id: transactionReview.transactionId }).from(transactionReview).where(or(
+      const canReviseBooking = booking && and(
+        isNull(transaction.transferId),
+        notExists(db.select({ id: transactionReview.transactionId }).from(transactionReview).where(or(
           eq(transactionReview.reimbursementOf, transaction.id),
-          and(eq(transactionReview.transactionId, transaction.id), or(
-            isNotNull(transactionReview.reimbursementOf),
-            isNotNull(transactionReview.splits),
-          )),
-        )),
-      ))
+          and(eq(transactionReview.transactionId, transaction.id), isNotNull(transactionReview.reimbursementOf)),
+        ))),
+        notExists(db.select({ id: transactionSplit.transactionId }).from(transactionSplit).where(eq(transactionSplit.transactionId, transaction.id))),
+      )
       return [db.update(transaction).set({ ...booking, ...settlement }).where(and(
         eq(transaction.accountId, account.id), eq(transaction.dedupeKey, row.dedupeKey), currentDelivery, canReviseBooking,
       ))]
