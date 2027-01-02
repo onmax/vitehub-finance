@@ -25,5 +25,6 @@
   "20261228165022_agent_last_seen_idx": "0023_agent_last_seen_idx.sql",
   "20261228201713_transaction_review_split_account": "0024_transaction_review_split_account.sql",
   "20261230094500_bank_booking_identity": "0025_bank_booking_identity.sql",
-  "20270102081438_transaction_split": "0026_transaction_split.sql"
+  "20270102081438_transaction_split": "0026_transaction_split.sql",
+  "20270102095027_auth_unique_indexes": "0027_auth_unique_indexes.sql"
 }

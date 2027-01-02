@@ -70,7 +70,10 @@ export const account = sqliteTable(
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
-  (table) => [index("account_user_idx").on(table.userId)],
+  (table) => [
+    index("account_user_idx").on(table.userId),
+    uniqueIndex("account_providerId_accountId_uidx").on(table.providerId, table.accountId),
+  ],
 )
 
 export const verification = sqliteTable(
@@ -160,7 +163,7 @@ export const passkey = sqliteTable(
     createdAt: integer("created_at", { mode: "timestamp_ms" }),
     aaguid: text("aaguid"),
   },
-  (table) => [index("passkey_user_idx").on(table.userId), index("passkey_credential_idx").on(table.credentialID)],
+  (table) => [index("passkey_user_idx").on(table.userId), uniqueIndex("passkey_credentialID_uidx").on(table.credentialID)],
 )
 
 export const twoFactor = sqliteTable(
