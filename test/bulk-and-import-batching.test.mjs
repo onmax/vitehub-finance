@@ -342,20 +342,25 @@ test("detectRecurring updates, inserts and removes series in one batch per accou
 })
 
 test("a deleted category leaves every split transaction in one batch", async () => {
-  const insReview = sqlite.prepare("INSERT INTO transaction_review (transaction_id, splits, revision) VALUES (?, ?, 'before')")
+  sqlite.exec("INSERT INTO category (id, household_id, name) VALUES ('cat-gone', 'hh', 'Gone')")
+  const insReview = sqlite.prepare("INSERT INTO transaction_review (transaction_id, revision) VALUES (?, 'before')")
+  const insSplit = sqlite.prepare("INSERT INTO transaction_split (transaction_id, position, category_id, amount_minor) VALUES (?, ?, ?, ?)")
   insTx.run("unsplit", "dk-unsplit", -1000, "No split", now)
-  insReview.run("unsplit", null)
+  insReview.run("unsplit")
   for (let i = 0; i < 40; i++) {
     insTx.run(`split-${i}`, `dk-split-${i}`, -1000, `Split ${i}`, now)
-    insReview.run(`split-${i}`, JSON.stringify([{ categoryId: "cat-food", amountMinor: -600 }, { categoryId: i % 2 ? "cat-gone" : "cat-work", amountMinor: -400 }]))
+    insReview.run(`split-${i}`)
+    insSplit.run(`split-${i}`, 0, "cat-food", -600)
+    insSplit.run(`split-${i}`, 1, i % 2 ? "cat-gone" : "cat-work", -400)
   }
   resetCounts()
   await remapReviewCategories("hh", new Map([["cat-gone", null]]))
-  assert.equal(d1Calls, 2)
-  assert.equal(rowsRead, 40, "only split reviews cross the database boundary")
-  const rows = sqlite.prepare("SELECT r.splits, r.revision, t.category_locked AS locked FROM transaction_review r JOIN \"transaction\" t ON t.id = r.transaction_id WHERE t.id LIKE 'split-%' ORDER BY t.rowid").all()
+  assert.equal(d1Calls, 1)
+  assert.equal(rowsRead, 0, "no split crosses the database boundary")
+  const parts = Map.groupBy(sqlite.prepare("SELECT * FROM transaction_split ORDER BY position").all(), part => part.transaction_id)
+  const rows = sqlite.prepare("SELECT t.id, r.revision, t.category_locked AS locked FROM transaction_review r JOIN \"transaction\" t ON t.id = r.transaction_id WHERE t.id LIKE 'split-%' ORDER BY t.rowid").all()
   rows.forEach((row, i) => {
-    assert.deepEqual(JSON.parse(row.splits).map((part) => part.categoryId), ["cat-food", i % 2 ? null : "cat-work"])
+    assert.deepEqual(parts.get(row.id).map((part) => [part.category_id, part.amount_minor]), [["cat-food", -600], [i % 2 ? null : "cat-work", -400]])
     assert.equal(row.revision !== "before", i % 2 === 1)
     assert.equal(row.locked, 1)
   })

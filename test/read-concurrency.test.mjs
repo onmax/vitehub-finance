@@ -711,7 +711,7 @@ test("one spending scan keeps partner refunds and activity out of personal budge
   `)
   reads.length = 0
   const joint = await listBudgets(who, "household", "2026-05")
-  assert.equal(reads.filter(query => query.includes("json_each") && query.includes("substr")).length, 1)
+  assert.equal(reads.filter(query => query.includes("transaction_split") && query.includes("substr")).length, 1)
   assert.deepEqual(joint.suggestions.household, [{ categoryId: "cat-food", amountMinor: 700, sampleMonths: ["2026-02", "2026-03", "2026-04"] }])
   assert.deepEqual(joint.suggestions.personal, [{ categoryId: "cat-food", amountMinor: 900, sampleMonths: ["2026-04"] }])
   assert.deepEqual((await listBudgets(who, "me", "2026-05")).suggestions.household, joint.suggestions.personal)

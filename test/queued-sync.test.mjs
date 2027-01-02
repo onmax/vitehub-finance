@@ -569,8 +569,7 @@ test("bank sync applies a revised booking to the same transaction", async (t) =>
   const corrected = { id, date: booking.date, amount_minor: booking.amountMinor, currency: booking.currency, note: "keep this", hidden: 1 }
   assert.deepEqual(read(), [corrected])
 
-  sqlite.prepare("INSERT INTO transaction_review (transaction_id, splits, revision) VALUES (?, ?, 'test')")
-    .run(id, JSON.stringify([{ categoryId: null, amountMinor: -500 }, { categoryId: null, amountMinor: -219 }]))
+  sqlite.prepare("INSERT INTO transaction_split (transaction_id, position, amount_minor) VALUES (?, 0, -500), (?, 1, -219)").run(id, id)
   booking = { ...booking, amountMinor: -750 }
   await sync()
   assert.deepEqual(read(), [corrected])
@@ -596,7 +595,8 @@ test("a split validated before a bank revision cannot use the old amount", async
       splits: [{ categoryId: null, amountMinor: -500 }, { categoryId: null, amountMinor: -193 }],
     }), { status: 409, data: { code: "transactionUndoConflict" } })
     assert.equal(sqlite.prepare(`SELECT amount_minor FROM "transaction" WHERE id = ?`).get(id).amount_minor, -719)
-    assert.equal(sqlite.prepare("SELECT splits FROM transaction_review WHERE transaction_id = ?").get(id), undefined)
+    assert.equal(sqlite.prepare("SELECT 1 FROM transaction_review WHERE transaction_id = ?").get(id), undefined)
+    assert.equal(sqlite.prepare("SELECT 1 FROM transaction_split WHERE transaction_id = ?").get(id), undefined)
   } finally {
     world.beforeBatch = undefined
   }
@@ -1401,7 +1401,7 @@ test("a concurrent note edit cannot restore a removed split after a correction",
   try {
     await updateTransaction(bookingMember, id, { note: "Keep" })
     assert.equal(sqlite.prepare('SELECT amount_minor FROM "transaction" WHERE id = ?').get(id).amount_minor, -600)
-    assert.equal(sqlite.prepare("SELECT splits FROM transaction_review WHERE transaction_id = ?").get(id).splits, null)
+    assert.equal(sqlite.prepare("SELECT 1 FROM transaction_split WHERE transaction_id = ?").get(id), undefined)
   } finally {
     world.beforeBatch = undefined
   }
